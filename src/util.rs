@@ -99,8 +99,17 @@ pub fn format_duration(duration: std::time::Duration) -> String {
     }
 }
 
+/// A number with its noun: "1 file", "2 matches", "3 entries".
 pub fn plural(count: usize, one: &str) -> String {
-    if count == 1 { format!("1 {one}") } else { format!("{count} {one}s") }
+    if count == 1 {
+        return format!("1 {one}");
+    }
+    let hisses = ["s", "x", "ch", "sh"].iter().any(|end| one.ends_with(end));
+    match one.strip_suffix('y') {
+        Some(stem) if !stem.ends_with(['a', 'e', 'o', 'u']) => format!("{count} {stem}ies"),
+        _ if hisses => format!("{count} {one}es"),
+        _ => format!("{count} {one}s"),
+    }
 }
 
 #[cfg(test)]
@@ -111,6 +120,10 @@ mod tests {
 
     #[test]
     fn formats() {
+        assert_eq!(plural(1, "match"), "1 match");
+        assert_eq!(plural(2, "match"), "2 matches");
+        assert_eq!(plural(0, "entry"), "0 entries");
+        assert_eq!(plural(3, "key"), "3 keys");
         assert_eq!(format_tokens(999), "999");
         assert_eq!(format_tokens(1_234), "1.2k");
         assert_eq!(format_tokens(45_600), "46k");

@@ -1,0 +1,467 @@
+//! `edit`: replaces exact pieces of text in a file and leaves everything else as it is, line ends
+//! and byte order mark included.
+
+use std::{ops::Range, path::Path};
+
+use async_trait::async_trait;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use unicode_normalization::UnicodeNormalization;
+
+use super::{
+    Tool, ToolContext, ToolOutput,
+    files::{diff, io_error, path_of, path_title, rename_path},
+    parse,
+};
+use crate::{paths, permissions::Access, types::ToolSpec, util::plural};
+
+pub struct EditTool;
+
+#[derive(Debug, Deserialize)]
+struct Args {
+    path: String,
+    edits: Vec<Edit>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Edit {
+    pub old_text: String,
+    pub new_text: String,
+    #[serde(default)]
+    pub all: bool,
+}
+
+#[async_trait]
+impl Tool for EditTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "edit".into(),
+            description: "Changes parts of a file by replacing exact text. Each oldText must occur exactly once in the file, unless all is set, so include enough surrounding lines to make it unique, but no more than that. Put several changes to one file into one call: every oldText is matched against the file as it was before the call, and either all edits are made or none.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Absolute, or relative to the working directory"},
+                    "edits": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "oldText": {"type": "string", "description": "The text to replace, with its exact whitespace and line breaks"},
+                                "newText": {"type": "string", "description": "The text to put there. Empty deletes oldText."},
+                                "all": {"type": "boolean", "description": "Replace every occurrence"},
+                            },
+                            "required": ["oldText", "newText"],
+                            "additionalProperties": false,
+                        },
+                    },
+                },
+                "required": ["path", "edits"],
+                "additionalProperties": false,
+            }),
+        }
+    }
+
+    fn prepare(&self, input: Value) -> Value {
+        let mut input = rename_path(input);
+        let Some(object) = input.as_object_mut() else {
+            return input;
+        };
+        rename_edit(object);
+        // One edit written directly into the call.
+        if !object.contains_key("edits") && object.contains_key("oldText") {
+            let mut edit = serde_json::Map::new();
+            for name in ["oldText", "newText", "all"] {
+                edit.extend(object.shift_remove(name).map(|value| (name.to_owned(), value)));
+            }
+            object.insert("edits".into(), json!([edit]));
+        }
+        if let Some(edits) = object.get_mut("edits") {
+            if let Some(parsed) = edits.as_str().and_then(|text| serde_json::from_str(text).ok()) {
+                *edits = parsed;
+            }
+            match edits {
+                Value::Array(edits) => {
+                    edits.iter_mut().filter_map(Value::as_object_mut).for_each(rename_edit);
+                }
+                Value::Object(edit) => rename_edit(edit),
+                _ => {}
+            }
+        }
+        input
+    }
+
+    fn access(&self, input: &Value, cwd: &Path) -> Result<Access, String> {
+        Ok(Access::Edit(vec![path_of(input, cwd)]))
+    }
+
+    fn title(&self, input: &Value, cwd: &Path) -> String {
+        path_title(input, cwd)
+    }
+
+    async fn run(&self, input: Value, cx: &ToolContext) -> ToolOutput {
+        let args: Args = match parse(input) {
+            Ok(args) => args,
+            Err(error) => return ToolOutput::error(error),
+        };
+        let path = paths::resolve(&cx.cwd, &args.path);
+        let _lock = cx.files.lock(&path).await;
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) => return io_error("edit", &args.path, &error),
+        };
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            return ToolOutput::error(format!(
+                "{} is not UTF-8 text, so editing it here would damage it. Change it with a script instead.",
+                args.path
+            ));
+        };
+        let stale = cx.files.changed_since_seen(&path, &bytes);
+        let edited = match apply(text, &args.edits) {
+            Ok(edited) => edited,
+            Err(problem) => {
+                let stale = if stale {
+                    " The file changed on disk since you last read it, so read it again."
+                } else {
+                    ""
+                };
+                return ToolOutput::error(format!(
+                    "Nothing was changed in {}: {problem}{stale}",
+                    args.path
+                ));
+            }
+        };
+        if let Err(error) = cx.files.write(&path, Some(&bytes), edited.text.as_bytes()) {
+            return io_error("write", &args.path, &error);
+        }
+        let mut message = format!("Edited {}: {}.", args.path, plural(edited.count, "replacement"));
+        if edited.loose {
+            message.push_str(
+                " Some oldText only matched after ignoring differences in quotes, dashes or spaces.",
+            );
+        }
+        if stale {
+            message.push_str(
+                " The file had changed on disk since you last read it; the edit was made to its current version.",
+            );
+        }
+        let mut details = diff(text, &edited.text);
+        details["path"] = path.to_string_lossy().into();
+        ToolOutput::text(message).with_details(details)
+    }
+}
+
+fn rename_edit(edit: &mut serde_json::Map<String, Value>) {
+    for (theirs, ours) in
+        [("old_string", "oldText"), ("new_string", "newText"), ("replace_all", "all")]
+    {
+        if let Some(value) = edit.shift_remove(theirs) {
+            edit.entry(ours).or_insert(value);
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Edited {
+    pub text: String,
+    pub count: usize,
+    /// An edit matched only after ignoring differences in typography.
+    pub loose: bool,
+}
+
+/// A rewritten text that knows where each of its bytes came from.
+struct View {
+    text: String,
+    /// For every byte of `text`, and for its end, the position in the original.
+    origin: Vec<usize>,
+}
+
+impl View {
+    /// Line ends become `\n`.
+    fn exact(original: &str) -> Self {
+        let mut view = Self { text: String::with_capacity(original.len()), origin: Vec::new() };
+        for (at, c) in original.char_indices() {
+            if c == '\r' && original[at + 1..].starts_with('\n') {
+                continue;
+            }
+            // A `\n` after a `\r` stands for both.
+            let at = if c == '\n' && original[..at].ends_with('\r') { at - 1 } else { at };
+            view.push(c, at);
+        }
+        view.origin.push(original.len());
+        view
+    }
+
+    /// In addition, typographic variants become plain, and spaces at line ends disappear.
+    fn loose(original: &str) -> Self {
+        let exact = Self::exact(original);
+        let mut view = Self { text: String::new(), origin: Vec::new() };
+        for (at, c) in exact.text.char_indices() {
+            if c == '\n' {
+                let kept = view.text.trim_end_matches([' ', '\t']).len();
+                view.text.truncate(kept);
+                view.origin.truncate(kept);
+            }
+            for plain in plain(c) {
+                view.push(plain, exact.origin[at]);
+            }
+        }
+        let kept = view.text.trim_end_matches([' ', '\t']).len();
+        view.text.truncate(kept);
+        view.origin.truncate(kept);
+        view.origin.push(original.len());
+        view
+    }
+
+    fn push(&mut self, c: char, at: usize) {
+        self.text.push(c);
+        self.origin.extend(std::iter::repeat_n(at, c.len_utf8()));
+    }
+
+    fn find(&self, needle: &str) -> Vec<Range<usize>> {
+        if needle.is_empty() {
+            return Vec::new();
+        }
+        let matches = self.text.match_indices(needle);
+        matches.map(|(at, found)| self.origin[at]..self.origin[at + found.len()]).collect()
+    }
+}
+
+/// The plain form of a character that people and models often swap for a typographic one.
+fn plain(c: char) -> impl Iterator<Item = char> {
+    let c = match c {
+        '\u{2018}'..='\u{201b}' => '\'',
+        '\u{201c}'..='\u{201f}' => '"',
+        '\u{2010}'..='\u{2015}' | '\u{2212}' => '-',
+        '\u{a0}' | '\u{2002}'..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}' => ' ',
+        c => c,
+    };
+    std::iter::once(c).nfkc()
+}
+
+/// Makes all edits, or none of them.
+pub fn apply(original: &str, edits: &[Edit]) -> Result<Edited, String> {
+    let exact = View::exact(original);
+    let mut loose_view = None;
+    let mut loose = false;
+    let mut replacements: Vec<(Range<usize>, usize)> = Vec::new();
+    for (index, edit) in edits.iter().enumerate() {
+        let name = || {
+            if edits.len() == 1 { "oldText".to_owned() } else { format!("edits[{index}].oldText") }
+        };
+        let old = edit.old_text.replace("\r\n", "\n");
+        if old.is_empty() {
+            return Err(format!("{} is empty. Use write to fill or replace a whole file.", name()));
+        }
+        if old == edit.new_text.replace("\r\n", "\n") {
+            return Err(format!("{} and newText are the same.", name()));
+        }
+        let mut found = exact.find(&old);
+        if found.is_empty() {
+            let view = loose_view.get_or_insert_with(|| View::loose(original));
+            found = view.find(&View::loose(&old).text);
+            loose |= !found.is_empty();
+        }
+        match found.len() {
+            0 => return Err(format!("{} was not found. {}", name(), hint(&exact.text, &old))),
+            1 => {}
+            _ if edit.all => {}
+            count => {
+                let lines: Vec<String> = found
+                    .iter()
+                    .take(5)
+                    .map(|range| line_of(original, range.start).to_string())
+                    .collect();
+                let more = if count > 5 { ", ..." } else { "" };
+                return Err(format!(
+                    "{} occurs {count} times, at lines {}{more}. Include more of the surrounding text, or set all to replace every one.",
+                    name(),
+                    lines.join(", ")
+                ));
+            }
+        }
+        replacements.extend(found.into_iter().map(|range| (range, index)));
+    }
+    replacements.sort_by_key(|(range, _)| (range.start, range.end));
+    for pair in replacements.windows(2) {
+        if pair[1].0.start < pair[0].0.end {
+            return Err(format!(
+                "edits[{}] and edits[{}] overlap. Merge them into one edit.",
+                pair[0].1.min(pair[1].1),
+                pair[0].1.max(pair[1].1)
+            ));
+        }
+    }
+    let windows_lines = original.find('\n').is_some_and(|at| original[..at].ends_with('\r'));
+    let mut text = String::with_capacity(original.len());
+    let mut done = 0;
+    for (range, index) in &replacements {
+        text.push_str(&original[done..range.start]);
+        let new = edits[*index].new_text.replace("\r\n", "\n");
+        text.push_str(&if windows_lines { new.replace('\n', "\r\n") } else { new });
+        done = range.end;
+    }
+    text.push_str(&original[done..]);
+    Ok(Edited { text, count: replacements.len(), loose })
+}
+
+fn line_of(text: &str, at: usize) -> usize {
+    text[..at].matches('\n').count() + 1
+}
+
+/// Says where a text that was not found starts to differ from the closest place in the file.
+fn hint(text: &str, old: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let wanted: Vec<&str> = old.trim_matches('\n').lines().collect();
+    let same = |a: &str, b: &str| a.trim() == b.trim();
+    let first = wanted.iter().position(|line| !line.trim().is_empty()).unwrap_or(0);
+    let best = (0..lines.len())
+        .filter(|at| wanted.get(first).is_some_and(|line| same(lines[*at], line)))
+        .map(|at| {
+            let pairs = lines[at..].iter().zip(&wanted[first..]);
+            (at, pairs.take_while(|(a, b)| same(a, b)).count())
+        })
+        .max_by_key(|(at, matching)| (*matching, std::cmp::Reverse(*at)));
+    let Some((at, matching)) = best else {
+        return "No line in the file matches its first line. Read the file again.".into();
+    };
+    let start = at + 1;
+    match (lines.get(at + matching), wanted.get(first + matching)) {
+        (_, None) => format!(
+            "The text at line {start} is the same except for whitespace. Copy its exact indentation."
+        ),
+        (Some(line), Some(wanted)) => format!(
+            "It matches from line {start}, but line {} is `{}`, not `{}`.",
+            start + matching,
+            crate::util::ellipsize(line, 200),
+            crate::util::ellipsize(wanted, 200)
+        ),
+        (None, Some(_)) => {
+            format!("It matches from line {start}, but the file ends before it does.")
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tools::testing::fixture;
+
+    fn edit(old: &str, new: &str) -> Edit {
+        Edit { old_text: old.into(), new_text: new.into(), all: false }
+    }
+
+    fn edited(original: &str, edits: &[Edit]) -> String {
+        apply(original, edits).unwrap().text
+    }
+
+    #[test]
+    fn keeps_line_ends_and_the_byte_order_mark() {
+        assert_eq!(
+            edited("\u{feff}a\r\nb\r\nc\r\n", &[edit("a\nb", "x\ny\nz")]),
+            "\u{feff}x\r\ny\r\nz\r\nc\r\n"
+        );
+        assert_eq!(edited("a\r\nb\r\n", &[edit("a\r\nb\r\n", "c\n")]), "c\r\n");
+        // Lines outside the edit keep their ends, even if the file mixes them.
+        assert_eq!(edited("a\r\nb\nc\r\nd", &[edit("d", "e\nf")]), "a\r\nb\nc\r\ne\r\nf");
+        assert_eq!(edited("a\nb\r\nc", &[edit("a", "x")]), "x\nb\r\nc");
+    }
+
+    #[test]
+    fn matches_typographic_variants_without_touching_other_lines() {
+        let original = "say \u{201c}hi\u{201d} \u{2014} ok  \nkeep \u{201c}this\u{201d}  \n";
+        let result = apply(original, &[edit("say \"hi\" - ok\n", "bye\n")]).unwrap();
+        assert!(result.loose);
+        assert_eq!(result.text, "bye\nkeep \u{201c}this\u{201d}  \n");
+        // An exact match wins over a loose one.
+        assert_eq!(edited("'a' \u{2018}a\u{2019}", &[edit("'a'", "b")]), "b \u{2018}a\u{2019}");
+    }
+
+    #[test]
+    fn all_edits_refer_to_the_original() {
+        let result = edited("one two three", &[edit("three", "one"), edit("one", "1")]);
+        assert_eq!(result, "1 two one");
+        let mut everywhere = edit("a", "bb");
+        everywhere.all = true;
+        assert_eq!(
+            apply("a-a-a", &[everywhere]).unwrap(),
+            Edited { text: "bb-bb-bb".into(), count: 3, loose: false }
+        );
+    }
+
+    #[test]
+    fn explains_why_nothing_was_changed() {
+        let fails = |original: &str, edits: &[Edit]| apply(original, edits).unwrap_err();
+        assert_eq!(
+            fails("a\nb\na\n", &[edit("b", "c"), edit("a", "c")]),
+            "edits[1].oldText occurs 2 times, at lines 1, 3. Include more of the surrounding text, or set all to replace every one."
+        );
+        assert!(fails("abc", &[edit("ab", "x"), edit("bc", "y")]).contains("overlap"));
+        assert!(fails("abc", &[edit("", "x")]).contains("is empty"));
+        assert!(fails("abc", &[edit("b", "b")]).contains("are the same"));
+        assert!(fails("abc", &[edit("x\ny", "z")]).contains("No line in the file"));
+        assert_eq!(
+            fails(
+                "fn a() {\n    one();\n    two();\n}",
+                &[edit("fn a() {\n    one();\n    2();", "")]
+            ),
+            "oldText was not found. It matches from line 1, but line 3 is `    two();`, not `    2();`."
+        );
+        assert!(
+            fails("\tif x {\n\t\ty();", &[edit("    if x {\n        y();", "")])
+                .contains("except for whitespace")
+        );
+    }
+
+    #[tokio::test]
+    async fn accepts_other_ways_to_write_the_call() {
+        for input in [
+            json!({"file_path": "a", "old_string": "1", "new_string": "2"}),
+            json!({"path": "a", "oldText": "1", "newText": "2"}),
+            json!({"path": "a", "edits": {"oldText": "1", "newText": "2"}}),
+            json!({"path": "a", "edits": r#"[{"oldText": "1", "newText": "2"}]"#}),
+        ] {
+            let f = fixture();
+            f.write("a", "x 1\n");
+            let output = f.run(&EditTool, input).await;
+            assert_eq!(output.plain(), "Edited a: 1 replacement.");
+            assert_eq!(f.read("a"), "x 2\n");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_edit_writes_nothing() {
+        let f = fixture();
+        f.write("a", "1 2");
+        let edits = json!([{"oldText": "1", "newText": "x"}, {"oldText": "3", "newText": "y"}]);
+        let output = f.run(&EditTool, json!({"path": "a", "edits": edits})).await;
+        assert!(
+            output.is_error && output.plain().starts_with("Nothing was changed in a: edits[1]")
+        );
+        assert_eq!(f.read("a"), "1 2");
+        assert!(f.cx.files.take_changes().is_empty());
+    }
+
+    #[tokio::test]
+    async fn gives_a_diff_for_people() {
+        let f = fixture();
+        f.write("a", "1\n2\n3\n");
+        let input = json!({"path": "a", "edits": [{"oldText": "2", "newText": "two"}]});
+        let details = f.run(&EditTool, input).await.details.unwrap();
+        assert_eq!(details["diff"], "@@ -1,3 +1,3 @@\n 1\n-2\n+two\n 3\n");
+        assert_eq!((&details["added"], &details["removed"]), (&json!(1), &json!(1)));
+    }
+
+    #[tokio::test]
+    async fn parallel_edits_to_one_file_all_survive() {
+        let f = fixture();
+        let names: Vec<String> = (0..20).map(|number| format!("<{number}>")).collect();
+        f.write("a", names.join(" "));
+        let calls = names.iter().map(|name| {
+            f.run(&EditTool, json!({"path": "a", "edits": [{"oldText": name, "newText": "x"}]}))
+        });
+        futures_util::future::join_all(calls).await;
+        assert_eq!(f.read("a"), vec!["x"; 20].join(" "));
+    }
+}

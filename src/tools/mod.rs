@@ -1,0 +1,218 @@
+//! The tools that the model can call.
+
+pub mod bash;
+pub mod edit;
+pub mod files;
+pub mod jobs;
+pub mod output;
+pub mod schema;
+pub mod search;
+pub mod web;
+
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+use async_trait::async_trait;
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+use tokio_util::sync::CancellationToken;
+
+use crate::{
+    checkpoints::Files,
+    permissions::{Access, rules::canonical_tool},
+    proc::Shell,
+    types::{ResultContent, ToolSpec},
+};
+
+#[async_trait]
+pub trait Tool: Send + Sync {
+    fn spec(&self) -> ToolSpec;
+
+    /// Repairs input from models that are used to another harness. Runs before the schema check.
+    fn prepare(&self, input: Value) -> Value {
+        input
+    }
+
+    /// What the call touches, for the permission check.
+    fn access(&self, input: &Value, cwd: &Path) -> Result<Access, String>;
+
+    /// The name that permission rules know the call by.
+    fn permission_name(&self, _input: &Value) -> String {
+        self.spec().name
+    }
+
+    /// The call in a few words, for people: a path, a command, a pattern.
+    fn title(&self, input: &Value, cwd: &Path) -> String;
+
+    /// Whether the call has to run alone, for example because it asks the user something.
+    fn runs_alone(&self) -> bool {
+        false
+    }
+
+    async fn run(&self, input: Value, cx: &ToolContext) -> ToolOutput;
+}
+
+/// What a tool can use while it runs.
+#[derive(Clone)]
+pub struct ToolContext {
+    pub call_id: String,
+    pub cwd: PathBuf,
+    pub shell: Arc<Shell>,
+    pub env: Arc<BTreeMap<String, String>>,
+    /// Where output goes that is too long for the model.
+    pub logs: PathBuf,
+    /// Whether the model can see images.
+    pub images: bool,
+    pub files: Arc<Files>,
+    /// Whether a rule forbids reading a file. Searches leave such files out.
+    pub hidden: Arc<dyn Fn(&Path) -> bool + Send + Sync>,
+    pub jobs: Arc<jobs::Jobs>,
+    /// Cancelled when the user stops the run. A tool that can report partial results should.
+    pub cancel: CancellationToken,
+    /// Shows output to the user while the tool still runs. The model does not get it.
+    pub progress: Arc<dyn Fn(String) + Send + Sync>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ToolOutput {
+    pub content: Vec<ResultContent>,
+    pub is_error: bool,
+    /// For front ends only.
+    pub details: Option<Value>,
+}
+
+impl ToolOutput {
+    pub fn text(text: impl Into<String>) -> Self {
+        Self { content: vec![ResultContent::text(text)], ..Self::default() }
+    }
+
+    pub fn error(text: impl Into<String>) -> Self {
+        Self { is_error: true, ..Self::text(text) }
+    }
+
+    pub fn with_details(mut self, details: Value) -> Self {
+        self.details = Some(details);
+        self
+    }
+}
+
+/// Reads a tool's arguments after the schema check.
+pub fn parse<T: DeserializeOwned>(input: Value) -> Result<T, String> {
+    serde_json::from_value(input).map_err(|error| error.to_string())
+}
+
+/// A string argument, for titles.
+pub fn text_arg<'a>(input: &'a Value, name: &str) -> &'a str {
+    input.get(name).and_then(Value::as_str).unwrap_or("")
+}
+
+/// The tools of a session, in the order in which the model sees them.
+#[derive(Clone, Default)]
+pub struct ToolBox {
+    tools: Vec<Arc<dyn Tool>>,
+}
+
+impl ToolBox {
+    /// The tools that need nothing but a [`ToolContext`].
+    pub fn builtin(shell: &Shell) -> Self {
+        let tools: Vec<Arc<dyn Tool>> = vec![
+            Arc::new(files::Read),
+            Arc::new(files::Write),
+            Arc::new(edit::EditTool),
+            Arc::new(bash::Bash::new(shell)),
+            Arc::new(search::Grep),
+            Arc::new(search::Glob),
+            Arc::new(web::WebFetch),
+            Arc::new(jobs::JobsTool),
+        ];
+        Self { tools }
+    }
+
+    /// Adds a tool, or replaces the one with the same name.
+    pub fn add(&mut self, tool: Arc<dyn Tool>) {
+        let name = tool.spec().name;
+        match self.tools.iter_mut().find(|old| old.spec().name == name) {
+            Some(old) => *old = tool,
+            None => self.tools.push(tool),
+        }
+    }
+
+    pub fn retain(&mut self, mut keep: impl FnMut(&str) -> bool) {
+        self.tools.retain(|tool| keep(&tool.spec().name));
+    }
+
+    /// Finds a tool. Accepts Claude Code's names as well, such as `Bash`.
+    pub fn get(&self, name: &str) -> Option<&Arc<dyn Tool>> {
+        let find = |name: &str| self.tools.iter().find(|tool| tool.spec().name == name);
+        find(name).or_else(|| find(&canonical_tool(name)))
+    }
+
+    pub fn specs(&self) -> Vec<ToolSpec> {
+        self.tools.iter().map(|tool| tool.spec()).collect()
+    }
+
+    pub fn names(&self) -> Vec<String> {
+        self.tools.iter().map(|tool| tool.spec().name).collect()
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::*;
+
+    pub struct Fixture {
+        _dir: tempfile::TempDir,
+        pub cx: ToolContext,
+    }
+
+    /// A context in an empty folder.
+    pub fn fixture() -> Fixture {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = crate::paths::real_path(dir.path()).join("work");
+        std::fs::create_dir(&cwd).unwrap();
+        let logs = dir.path().join("logs");
+        let cx = ToolContext {
+            call_id: "call".into(),
+            cwd,
+            shell: Arc::new(Shell::find(None)),
+            env: Arc::default(),
+            logs: logs.clone(),
+            images: true,
+            files: Arc::new(Files::new(Some(dir.path().join("checkpoints")))),
+            hidden: Arc::new(|_| false),
+            jobs: Arc::new(jobs::Jobs::new(Box::new(|_| {}))),
+            cancel: CancellationToken::new(),
+            progress: Arc::new(|_| {}),
+        };
+        Fixture { _dir: dir, cx }
+    }
+
+    impl Fixture {
+        pub fn write(&self, path: &str, content: impl AsRef<[u8]>) {
+            let path = self.cx.cwd.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        }
+
+        pub fn read(&self, path: &str) -> String {
+            String::from_utf8(std::fs::read(self.cx.cwd.join(path)).unwrap()).unwrap()
+        }
+
+        /// Runs a tool the way the agent does: repaired and checked against its schema.
+        pub async fn run(&self, tool: &dyn Tool, input: Value) -> ToolOutput {
+            let schema = tool.spec().input_schema;
+            let input = schema::coerce(&schema, tool.prepare(input));
+            schema::check(&schema, &input).unwrap();
+            tool.run(input, &self.cx).await
+        }
+    }
+
+    impl ToolOutput {
+        pub fn plain(&self) -> String {
+            crate::types::join_text(&self.content)
+        }
+    }
+}

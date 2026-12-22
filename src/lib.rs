@@ -1,5 +1,6 @@
 //! A coding-agent harness: pi's small core with Claude Code's safety and orchestration.
 
+pub mod checkpoints;
 pub mod config;
 pub mod hooks;
 pub mod mcp;
@@ -8,5 +9,6 @@ pub mod permissions;
 pub mod proc;
 pub mod provider;
 pub mod session;
+pub mod tools;
 pub mod types;
 pub mod util;
