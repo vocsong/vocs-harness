@@ -194,6 +194,17 @@ async fn pipes_and_files_are_part_of_the_prompt() {
 }
 
 #[tokio::test]
+async fn a_silent_pipe_does_not_stop_a_prompt() {
+    let world = World::new([Reply::text("Done")]).await;
+    let mut child = world.command(&["-p", "go"]).stdin(Stdio::piped()).spawn().unwrap();
+    let _never_closed = child.stdin.take();
+    let output = tokio::time::timeout(Duration::from_secs(30), child.wait_with_output()).await;
+    let output = output.expect("it does not wait forever").unwrap();
+    assert_eq!(stdout(&output), "Done\n");
+    assert!(stderr(&output).contains("Nothing came from the pipe"), "{}", stderr(&output));
+}
+
+#[tokio::test]
 async fn sessions_go_on_and_can_be_listed_and_deleted() {
     let world = World::new([
         Reply::text("one"),
@@ -414,6 +425,55 @@ impl Client {
             _ => Err(response["error"].as_str().unwrap().to_owned()),
         }
     }
+}
+
+const HELPER: &str = r#"
+export default (vh) => {
+  vh.registerTool({ name: "help", description: "Helps", parameters: { type: "object" }, execute: () => "ok" });
+  vh.registerCommand("greet", { description: "Greets", handler: (args) => ({ prompt: `Greet ${args}` }) });
+  vh.registerCommand("status", { description: "Says how it is", handler: (_, ctx) => ctx.ui.notify("All well") });
+};"#;
+
+#[tokio::test]
+async fn extensions_can_be_listed_and_used_from_the_command_line() {
+    let world = World::new([Reply::text("Hi Mo"), Reply::text("one"), Reply::text("two")]).await;
+    let nothing = world.run(&["extensions"]).await;
+    assert!(stdout(&nothing).starts_with("There are no extensions."));
+
+    let project = world.path(".vocs-harness/extensions");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(project.join("helper.mjs"), HELPER).unwrap();
+    let untrusted = world.run(&["extensions"]).await;
+    assert!(stdout(&untrusted).contains("you have not trusted this folder"));
+    assert!(!stdout(&untrusted).contains("/greet"));
+
+    let helper = world.path("helper.mjs");
+    std::fs::rename(project.join("helper.mjs"), &helper).unwrap();
+    let users = world.home().join("extensions");
+    std::fs::create_dir_all(&users).unwrap();
+    std::fs::write(users.join("broken.mjs"), "export default 1;").unwrap();
+    std::fs::copy(&helper, users.join("mine.mjs")).unwrap();
+    let list = world.run(&["extensions"]).await;
+    assert_eq!(list.status.code(), Some(1), "something is wrong with one of them");
+    assert!(stdout(&list).contains("tool: help; commands: /greet, /status"), "{}", stdout(&list));
+    assert!(stdout(&list).contains("The extension broken is off"));
+    let list = world.run(&["extensions", "--json"]).await;
+    let list: Value = serde_json::from_str(&stdout(&list)).unwrap();
+    assert_eq!(list["extensions"][0]["name"], "mine");
+    assert_eq!(list["extensions"][0]["adds"]["commands"][0]["name"], "greet");
+    assert_eq!(list["problems"].as_array().unwrap().len(), 1);
+
+    let only = ["-p", "--no-extensions", "-e", "helper.mjs"];
+    let greeting = world.run(&[&only[..], &["/greet Mo"]].concat()).await;
+    assert_eq!((stdout(&greeting).as_str(), stderr(&greeting).as_str()), ("Hi Mo\n", ""));
+    let status = world.run(&[&only[..], &["/status"]].concat()).await;
+    assert_eq!(stdout(&status), "All well\n");
+    let without = world.run(&["-p", "--no-extensions", "hello"]).await;
+    assert_eq!(stdout(&without), "one\n");
+    let with = world.run(&["-p", "hello"]).await;
+    assert!(stderr(&with).contains("The extension broken is off"));
+    let has_tool: Vec<bool> = world.api.calls().iter().map(|call| call.has_tool("help")).collect();
+    assert_eq!(has_tool, [true, false, true]);
 }
 
 #[tokio::test]

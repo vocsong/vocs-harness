@@ -236,12 +236,9 @@ impl Resources {
         self.agents.iter().find(|agent| agent.name == name)
     }
 
-    /// Turns `/name arguments` into the prompt that it stands for. `None` if there is no command or
-    /// skill with that name.
-    pub fn expand(&self, text: &str) -> Option<Result<String, String>> {
-        let line = text.trim().strip_prefix('/')?;
-        let (name, arguments) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
-        let arguments = arguments.trim();
+    /// Turns the name of a command or skill into the prompt that it stands for. `None` if there is
+    /// neither with that name.
+    pub fn expand(&self, name: &str, arguments: &str) -> Option<Result<String, String>> {
         let read = |path: &Path| {
             std::fs::read_to_string(path)
                 .map_err(|error| format!("Cannot read {}: {error}", paths::tilde(path)))
@@ -461,15 +458,15 @@ mod tests {
         );
         assert!(resources.agent("general-purpose").is_some());
 
-        let expand = |text: &str| resources.expand(text).map(Result::unwrap);
-        assert_eq!(expand("/git:fix the bug").as_deref(), Some("Fix the bug now"));
-        let skill = expand("/a this that").unwrap();
+        let expand =
+            |name: &str, arguments: &str| resources.expand(name, arguments).map(Result::unwrap);
+        assert_eq!(expand("git:fix", "the bug").as_deref(), Some("Fix the bug now"));
+        let skill = expand("a", "this that").unwrap();
         assert!(
             skill.starts_with("Use the skill \"a\".") && skill.ends_with("\n\nDo this."),
             "{skill}"
         );
-        assert_eq!(expand("/unknown"), None);
-        assert_eq!(expand("not a command"), None);
+        assert_eq!(expand("unknown", ""), None);
         assert!(Resources::load(&home, &cwd, false, false).instructions.is_empty());
     }
 

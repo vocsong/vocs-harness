@@ -33,6 +33,14 @@ const FRONT_END: &str = "front_end";
 const MCP_WAIT: Duration = Duration::from_secs(5);
 const CUT_OFF: &str = "Your reply was cut off because it reached the output limit. Go on exactly where it stopped, without repeating anything.";
 
+/// What became of a message from the user. For several messages, the highest one counts.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Admitted {
+    Handled,
+    Blocked,
+    Sent,
+}
+
 /// Why a request gave no reply.
 enum NoReply {
     Aborted,
@@ -100,8 +108,14 @@ impl Inner {
         cancel: &CancellationToken,
     ) -> Outcome {
         self.open_context().await;
-        if !incoming.is_empty() && !self.admit_all(incoming).await {
-            return Outcome::Stopped { reason: "a hook blocked the message".into() };
+        if !incoming.is_empty() {
+            match self.admit_all(incoming).await {
+                Admitted::Sent => {}
+                Admitted::Handled => return Outcome::Done,
+                Admitted::Blocked => {
+                    return Outcome::Stopped { reason: "a hook blocked the message".into() };
+                }
+            }
         }
         let mut turns = 0;
         let mut cut_offs = 0;
@@ -215,6 +229,9 @@ impl Inner {
 
     /// Makes sure that the context has its system prompt, tools and facts.
     pub(super) async fn open_context(self: &Arc<Self>) {
+        if self.kind.is_none() {
+            self.shared.extensions.settle().await;
+        }
         let context = lock(&self.session).context();
         if context.prefix.is_some() {
             return;
@@ -230,23 +247,20 @@ impl Inner {
         if let Some(level) = effort.filter(|_| effort != context.effort) {
             self.record(EntryKind::Effort { level });
         }
+        let tools = self.tools();
+        let has = |tool: &str| tools.get(tool).is_some();
         self.record(EntryKind::Prefix(Prefix {
             system: self.system.clone(),
-            tools: self.tools.specs(),
-            web_search: self.shared.settings.web_search != Some(false)
-                && self.tools.get("web_fetch").is_some(),
+            tools: tools.specs(),
+            web_search: self.shared.settings.web_search != Some(false) && has("web_fetch"),
             effort,
         }));
         let resources = lock(&self.shared.resources).clone();
-        let names = self.tools.names();
-        let has = |tool: &str| names.iter().any(|name| name == tool);
-        let mcp = match &self.shared.mcp {
-            Some(mcp) if has("mcp") => {
-                mcp.settle(MCP_WAIT).await;
-                mcp.describe()
-            }
-            _ => None,
-        };
+        let mut more = self.shared.extensions.context();
+        if let Some(mcp) = self.shared.mcp.as_ref().filter(|_| has("mcp")) {
+            mcp.settle(MCP_WAIT).await;
+            more.extend(mcp.describe());
+        }
         let facts = Facts {
             cwd: &self.cwd,
             extra_dirs: &self.extra_dirs,
@@ -254,7 +268,7 @@ impl Inner {
             resources: &resources,
             agents: has("agent"),
             skills: has("read") || has("bash"),
-            mcp,
+            more,
         };
         let text = prompt::context_message(&facts).await;
         self.record_message(Message::user_from(Origin::Context, text));
@@ -265,35 +279,44 @@ impl Inner {
     }
 
     /// Adds messages from the user. Returns whether at least one got through.
-    async fn admit_all(&self, messages: Vec<UserInput>) -> bool {
-        let mut any = false;
+    async fn admit_all(&self, messages: Vec<UserInput>) -> Admitted {
+        let mut result = Admitted::Handled;
         for message in messages {
-            any |= self.admit(message).await;
+            result = result.max(self.admit(message).await);
         }
-        any
+        result
     }
 
-    async fn admit(&self, input: UserInput) -> bool {
+    async fn admit(&self, input: UserInput) -> Admitted {
         let mut context = Vec::new();
+        let mut content = input.content;
         if self.kind.is_none() && input.origin.is_human() {
-            let text = input.text();
+            let texts: Vec<&str> = content.iter().filter_map(Block::as_text).collect();
+            let mut text = texts.join("\n");
             let payload = Map::from_iter([("prompt".to_owned(), text.clone().into())]);
-            let mut outcomes = vec![self.hook(Event::UserPromptSubmit, "", payload).await];
-            for interceptor in &self.shared.interceptors {
-                outcomes.push(interceptor.before_prompt(&text).await);
-            }
-            for outcome in outcomes {
+            let mut outcome = self.hook(Event::UserPromptSubmit, "", payload).await;
+            let mut interceptors = self.shared.interceptors.iter();
+            loop {
                 for message in outcome.messages {
                     self.notice(Level::Info, message);
                 }
                 if let Some(reason) = outcome.block.or(outcome.stop) {
                     self.notice(Level::Warning, format!("The message was not sent: {reason}"));
-                    return false;
+                    return Admitted::Blocked;
+                }
+                if outcome.handled {
+                    return Admitted::Handled;
                 }
                 context.extend(outcome.context);
+                if let Some(changed) = outcome.text {
+                    content.retain(|block| block.as_text().is_none());
+                    content.push(Block::text(changed.as_str()));
+                    text = changed;
+                }
+                let Some(interceptor) = interceptors.next() else { break };
+                outcome = interceptor.before_prompt(&text).await;
             }
         }
-        let mut content = input.content;
         if !self.model().images && content.iter().any(|block| matches!(block, Block::Image { .. }))
         {
             content.retain(|block| !matches!(block, Block::Image { .. }));
@@ -306,7 +329,7 @@ impl Inner {
         for text in context {
             self.record_message(Message::user_from(Origin::System, text));
         }
-        true
+        Admitted::Sent
     }
 
     /// Records a new model or effort. The effort also becomes part of the conversation, because
@@ -334,7 +357,7 @@ impl Inner {
             self.emit_queue(&state);
             messages
         };
-        !messages.is_empty() && self.admit_all(messages).await
+        !messages.is_empty() && self.admit_all(messages).await == Admitted::Sent
     }
 
     /// Adds what the harness has to say to the conversation.
@@ -353,10 +376,17 @@ impl Inner {
         if self.kind.is_none() {
             notes.extend(self.front_end_note());
         }
-        let (jobs, more) = {
+        let (jobs, more, context) = {
             let mut state = lock(&self.state);
-            (std::mem::take(&mut state.ended_jobs), std::mem::take(&mut state.notes))
+            (
+                std::mem::take(&mut state.ended_jobs),
+                std::mem::take(&mut state.notes),
+                std::mem::take(&mut state.more_context),
+            )
         };
+        for text in context {
+            self.record_message(Message::user_from(Origin::System, text));
+        }
         for job in jobs.into_iter().filter(|job| !job.end_seen()) {
             job.mark_end_seen();
             notes.push(format!("{}. The jobs tool shows its output.", job.describe()));

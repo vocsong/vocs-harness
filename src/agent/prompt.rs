@@ -25,8 +25,8 @@ pub struct Facts<'a> {
     /// Whether to list the agent types and skills.
     pub agents: bool,
     pub skills: bool,
-    /// What there is to say about the MCP servers.
-    pub mcp: Option<String>,
+    /// What MCP servers and extensions have to say.
+    pub more: Vec<String>,
 }
 
 /// The first message of a context.
@@ -48,7 +48,7 @@ pub async fn context_message(facts: &Facts<'_>) -> String {
             lines.join("\n")
         ));
     }
-    parts.extend(facts.mcp.clone());
+    parts.extend(facts.more.iter().cloned());
     parts.join("\n\n")
 }
 
@@ -162,14 +162,14 @@ mod tests {
             resources: &resources,
             agents: false,
             skills: true,
-            mcp: None,
+            more: vec!["<extra/>".into()],
         };
         let text = context_message(&facts).await;
         assert!(text.contains(&format!("Working directory: {}", dir.path().display())));
         assert!(text.contains("Git: not a repository"), "{text}");
         assert!(text.contains("AGENTS.md\">\nBe nice.\n</instructions>"));
         assert!(text.contains("- one: about one") && !text.contains("two"));
-        assert!(!text.contains("<agent_types>"));
+        assert!(!text.contains("<agent_types>") && text.ends_with("<extra/>"));
     }
 
     #[test]

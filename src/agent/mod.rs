@@ -35,6 +35,7 @@ use self::resources::{AgentKind, Resources};
 use crate::{
     checkpoints::{self, Change, Files},
     config::{self, Loaded, Settings},
+    extensions::{self, Extensions, Place},
     hooks::{self, Event, Hooks},
     mcp::{Host, McpTool, OnProblem, Servers},
     paths::{self, Home, PROJECT_DIR},
@@ -82,6 +83,10 @@ pub struct Options {
     pub allow: Vec<String>,
     pub deny: Vec<String>,
     pub max_turns: Option<u32>,
+    /// Extensions besides those in the usual places.
+    pub extensions: Vec<PathBuf>,
+    /// Leaves out the extensions in the usual places.
+    pub no_extensions: bool,
     pub extra_tools: Vec<Arc<dyn Tool>>,
     pub interceptors: Vec<Arc<dyn Interceptor>>,
     /// Uses these providers instead of the ones in the settings.
@@ -109,6 +114,8 @@ impl Options {
             allow: Vec::new(),
             deny: Vec::new(),
             max_turns: None,
+            extensions: Vec::new(),
+            no_extensions: false,
             extra_tools: Vec::new(),
             interceptors: Vec::new(),
             registry: None,
@@ -129,6 +136,7 @@ pub(crate) struct Shared {
     interceptors: Vec<Arc<dyn Interceptor>>,
     extra_tools: Vec<Arc<dyn Tool>>,
     mcp: Option<Arc<Servers>>,
+    extensions: Arc<Extensions>,
     policy: RetryPolicy,
     no_instructions: bool,
     /// Limits how many subagents run at once, and how many there can be.
@@ -149,6 +157,8 @@ struct State {
     notes: Vec<String>,
     /// What hooks want the model to know at the start.
     start_context: Vec<String>,
+    /// What extensions want it to know with the next request.
+    more_context: Vec<String>,
     ended_jobs: Vec<Arc<Job>>,
     run: Option<RunHandle>,
     /// Folders whose instruction files were looked for already.
@@ -170,7 +180,10 @@ pub(crate) struct Inner {
     extra_dirs: Vec<PathBuf>,
     frontend: Arc<dyn Frontend>,
     engine: Engine,
-    tools: ToolBox,
+    /// Which tools to offer, and what that comes to.
+    wanted_tools: Option<Vec<String>>,
+    excluded_tools: Vec<String>,
+    tools: Mutex<Arc<ToolBox>>,
     files: Arc<Files>,
     jobs: Arc<Jobs>,
     logs: PathBuf,
@@ -192,6 +205,18 @@ pub struct Agent {
     inner: Arc<Inner>,
 }
 
+/// A handle that does not keep the agent alive.
+#[derive(Clone)]
+pub struct WeakAgent {
+    inner: Weak<Inner>,
+}
+
+impl WeakAgent {
+    pub fn upgrade(&self) -> Option<Agent> {
+        self.inner.upgrade().map(|inner| Agent { inner })
+    }
+}
+
 /// The current state, for status lines and machine interfaces.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -208,6 +233,35 @@ pub struct Status {
     pub context_limit: u64,
     pub usage: Usage,
     pub running_jobs: usize,
+}
+
+/// Something that the user can start with `/name`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CommandInfo {
+    pub name: String,
+    pub description: String,
+    /// What to write after the name.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub hint: String,
+    pub kind: CommandKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandKind {
+    /// A file with a prompt.
+    Command,
+    Skill,
+    Extension,
+}
+
+/// What `/name arguments` stands for.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Expanded {
+    /// For the user.
+    pub message: Option<String>,
+    /// For the model. Without it there is nothing to send.
+    pub prompt: Option<String>,
 }
 
 /// The result of moving to another point of the session.
@@ -232,7 +286,7 @@ impl Agent {
     pub async fn start(options: Options) -> anyhow::Result<Self> {
         let cwd = paths::real_path(&options.cwd);
         let root = paths::project_root(&cwd);
-        let Loaded { settings, warnings, rule_roots, .. } = options.loaded;
+        let Loaded { settings, warnings, rule_roots, trusted, .. } = options.loaded;
         let mut warnings = warnings;
 
         let user_base = Base { cwd: cwd.clone(), root: options.home.0.clone() };
@@ -296,6 +350,18 @@ impl Agent {
         let shell = Arc::new(Shell::find(settings.shell.as_deref()));
         let host = Host { cwd: cwd.clone(), frontend: options.frontend.clone() };
         let servers = Servers::new(&settings.mcp_servers, host);
+        let search = extensions::Search {
+            extra: options.extensions,
+            only_extra: options.no_extensions,
+            ..extensions::Search::new(&options.home, &root, trusted, &settings)
+        };
+        let place =
+            Place::new(options.home.clone(), cwd.clone(), trusted, options.frontend.clone());
+        let (extensions, problems) = Extensions::start(search, place).await;
+        warnings.extend(problems);
+        let extensions = Arc::new(extensions);
+        let mut interceptors = options.interceptors;
+        interceptors.push(extensions.clone());
         let limits = &settings.subagents;
         let shared = Arc::new(Shared {
             hooks: Hooks::new(settings.hooks.clone(), (*shell).clone(), cwd.clone()),
@@ -309,7 +375,8 @@ impl Agent {
             max_subagents: limits.max_total.unwrap_or(100),
             project_settings: root.join(PROJECT_DIR).join("settings.local.json"),
             resources: Mutex::new(Arc::new(resources)),
-            interceptors: options.interceptors,
+            interceptors,
+            extensions,
             extra_tools: options.extra_tools,
             mcp: (!servers.list.is_empty()).then(|| Arc::new(servers)),
             no_instructions: options.no_instructions,
@@ -356,11 +423,16 @@ impl Agent {
         }
         let agent = Self { inner };
         agent.inner.open_session(if is_new { "startup" } else { "resume" }).await?;
+        agent.inner.shared.extensions.attach(agent.downgrade());
         tokio::task::spawn_blocking({
             let home = agent.inner.shared.home.clone();
             move || clean_up(&home)
         });
         Ok(agent)
+    }
+
+    pub fn downgrade(&self) -> WeakAgent {
+        WeakAgent { inner: Arc::downgrade(&self.inner) }
     }
 
     /// Everything that happens from now on.
@@ -532,8 +604,89 @@ impl Agent {
         self.inner.shared.mcp.as_ref()
     }
 
+    pub fn extensions(&self) -> &Extensions {
+        &self.inner.shared.extensions
+    }
+
     pub fn tool_names(&self) -> Vec<String> {
-        self.inner.tools.names()
+        self.inner.tools().names()
+    }
+
+    /// Everything that [`expand`](Self::expand) knows, for menus and completion.
+    pub fn commands(&self) -> Vec<CommandInfo> {
+        let mut commands = Vec::new();
+        for extension in self.extensions().list() {
+            commands.extend(extension.manifest().commands.iter().map(|command| CommandInfo {
+                name: command.name.clone(),
+                description: command.description.clone(),
+                hint: command.hint.clone(),
+                kind: CommandKind::Extension,
+            }));
+        }
+        let resources = self.resources();
+        commands.extend(resources.commands.iter().map(|command| CommandInfo {
+            name: command.name.clone(),
+            description: command.description.clone(),
+            hint: command.hint.clone(),
+            kind: CommandKind::Command,
+        }));
+        commands.extend(resources.skills.iter().map(|skill| CommandInfo {
+            name: skill.name.clone(),
+            description: skill.description.clone(),
+            hint: String::new(),
+            kind: CommandKind::Skill,
+        }));
+        // The first one with a name is the one that runs.
+        let mut names = HashSet::new();
+        commands.retain(|command| names.insert(command.name.clone()));
+        commands
+    }
+
+    /// Whether `/name arguments` runs an extension. That can take a while, and it can ask the user
+    /// something.
+    pub fn runs_extension(&self, text: &str) -> bool {
+        let Some((name, _)) = slash_command(text) else { return false };
+        self.extensions().list().iter().any(|extension| extension.has_command(name))
+    }
+
+    /// Turns `/name arguments` into what it stands for, which can mean to run an extension. `None`
+    /// if there is nothing with that name.
+    pub async fn expand(&self, text: &str) -> Option<Result<Expanded, String>> {
+        let (name, arguments) = slash_command(text)?;
+        if let Some(result) = self.extensions().run_command(name, arguments).await {
+            return Some(result);
+        }
+        let prompt = self.resources().expand(name, arguments)?;
+        Some(prompt.map(|prompt| Expanded { message: None, prompt: Some(prompt) }))
+    }
+
+    /// Tells the model something with the next request, without starting to work.
+    pub fn add_context(&self, text: impl Into<String>) {
+        lock(&self.inner.state).more_context.push(text.into());
+    }
+
+    /// Shows something to the user.
+    pub fn notice(&self, level: Level, text: impl Into<String>) {
+        self.inner.notice(level, text);
+    }
+
+    /// Shows something for a while, in the name of `source`.
+    pub fn show_status(&self, source: &str, text: Option<String>) {
+        self.inner.emit(AgentEvent::Status { source: source.to_owned(), text });
+    }
+
+    /// Keeps data in the session. When the user goes back in the conversation, so does the data.
+    pub fn save(&self, name: &str, data: Value) {
+        self.inner.record(EntryKind::Custom { name: name.to_owned(), data });
+    }
+
+    /// The data that was saved last on the current branch.
+    pub fn saved(&self, name: &str) -> Option<Value> {
+        let session = self.session();
+        session.current_path().iter().rev().find_map(|entry| match &entry.kind {
+            EntryKind::Custom { name: other, data } if other == name => Some(data.clone()),
+            _ => None,
+        })
     }
 
     /// Adds a rule for the rest of the session.
@@ -728,6 +881,7 @@ impl Agent {
                 state.model = Some(model);
             }
             state.notes.clear();
+            state.more_context.clear();
             state.ended_jobs.clear();
         }
         self.inner.open_session(if is_new { "clear" } else { "resume" }).await?;
@@ -736,8 +890,12 @@ impl Agent {
         Ok(())
     }
 
-    /// Looks for instructions, skills, commands and agent types again.
-    pub fn reload_resources(&self) {
+    /// Looks for instructions, skills, commands, agent types and extensions again. Problems arrive
+    /// as notices.
+    pub async fn reload(&self) -> Result<(), String> {
+        if self.is_running() {
+            return Err("the agent is working".into());
+        }
         let shared = &self.inner.shared;
         let claude = shared.settings.compat.claude != Some(false);
         let resources =
@@ -745,7 +903,23 @@ impl Agent {
         for skill in &resources.skills {
             self.inner.engine.add_readable(skill.path.parent().unwrap_or(&skill.path));
         }
+        let mut warnings = resources.warnings.clone();
         *lock(&shared.resources) = Arc::new(resources);
+        warnings.extend(shared.extensions.reload().await);
+        for warning in warnings {
+            self.notice(Level::Warning, warning);
+        }
+        // They come back from their sessions when they are needed, with the new tools.
+        lock(&self.inner.children).clear();
+        self.extensions_changed();
+        Ok(())
+    }
+
+    /// Takes in what the extensions offer now.
+    pub(crate) fn extensions_changed(&self) {
+        self.inner.build_tools();
+        self.inner.report_missing_tools();
+        self.inner.emit(AgentEvent::CommandsChanged);
     }
 
     /// Stops everything. Call this before the program ends.
@@ -753,10 +927,20 @@ impl Agent {
         self.abort();
         let _ = tokio::time::timeout(Duration::from_secs(5), self.wait()).await;
         self.inner.end_session("exit").await;
-        if let Some(mcp) = self.mcp() {
-            mcp.close().await;
-        }
+        let mcp = async {
+            if let Some(mcp) = self.mcp() {
+                mcp.close().await;
+            }
+        };
+        tokio::join!(mcp, self.extensions().close());
     }
+}
+
+/// Splits `/name arguments`.
+fn slash_command(text: &str) -> Option<(&str, &str)> {
+    let line = text.trim().strip_prefix('/')?;
+    let (name, arguments) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+    Some((name, arguments.trim()))
 }
 
 /// The file changes among some entries, in order.
@@ -804,46 +988,7 @@ impl State {
 impl Inner {
     fn new(parts: Parts) -> Arc<Self> {
         let store = parts.session.path().map(|_| parts.shared.home.join("checkpoints"));
-        Arc::new_cyclic(|weak: &Weak<Self>| {
-            let mut tools = ToolBox::builtin(&parts.shared.shell);
-            if parts.kind.is_none() {
-                if parts.shared.max_subagents > 0 {
-                    tools.add(Arc::new(tools::AgentTool::new(weak.clone())));
-                }
-                if parts.frontend.can_ask() {
-                    tools.add(Arc::new(tools::AskUser::new(weak.clone())));
-                    tools.add(Arc::new(tools::ExitPlan::new(weak.clone())));
-                }
-            }
-            for tool in &parts.shared.extra_tools {
-                tools.add(tool.clone());
-            }
-            let wanted = parts.wanted_tools.as_ref().map(|wanted| {
-                wanted.iter().map(|name| canonical_tool(name.trim())).collect::<Vec<String>>()
-            });
-            let has = |name: &str| {
-                wanted.as_ref().is_none_or(|wanted| wanted.iter().any(|other| other == name))
-            };
-            if let Some(mcp) = &parts.shared.mcp {
-                // `mcp__github` offers only the tools of that server.
-                let named = wanted.iter().flatten().filter(|name| name.starts_with("mcp__"));
-                let named: Vec<String> = named.cloned().collect();
-                let all = named.is_empty() || has("mcp") || has("default");
-                if all || !named.is_empty() {
-                    tools.add(Arc::new(McpTool::new(mcp.clone(), (!all).then_some(named))));
-                }
-            }
-            if !has("default") {
-                tools.retain(|name| {
-                    let named = name == "mcp"
-                        && wanted.iter().flatten().any(|other| other.starts_with("mcp__"));
-                    named || has(name) || (has("minimal") && MINIMAL_TOOLS.contains(&name))
-                });
-            }
-            tools.retain(|name| {
-                !parts.excluded_tools.iter().any(|excluded| canonical_tool(excluded.trim()) == name)
-            });
-
+        let inner = Arc::new_cyclic(|weak: &Weak<Self>| {
             let agent = weak.clone();
             let jobs = Jobs::new(Box::new(move |job| {
                 if let Some(agent) = agent.upgrade() {
@@ -867,14 +1012,67 @@ impl Inner {
                 extra_dirs: parts.extra_dirs,
                 frontend: parts.frontend,
                 engine: parts.engine,
-                tools,
+                wanted_tools: parts.wanted_tools,
+                excluded_tools: parts.excluded_tools,
+                tools: Mutex::default(),
                 logs: parts.logs,
                 system: parts.system,
                 max_turns: parts.max_turns,
                 kind: parts.kind,
                 parent: parts.parent,
             }
-        })
+        });
+        inner.build_tools();
+        inner
+    }
+
+    fn tools(&self) -> Arc<ToolBox> {
+        lock(&self.tools).clone()
+    }
+
+    /// Puts the tools together that this agent offers to the model.
+    fn build_tools(self: &Arc<Self>) {
+        let shared = &self.shared;
+        let mut tools = ToolBox::builtin(&shared.shell);
+        if self.kind.is_none() {
+            let agent = Arc::downgrade(self);
+            if shared.max_subagents > 0 {
+                tools.add(Arc::new(tools::AgentTool::new(agent.clone())));
+            }
+            if self.frontend.can_ask() {
+                tools.add(Arc::new(tools::AskUser::new(agent.clone())));
+                tools.add(Arc::new(tools::ExitPlan::new(agent)));
+            }
+        }
+        for tool in &shared.extra_tools {
+            tools.add(tool.clone());
+        }
+        shared.extensions.add_tools(&mut tools);
+
+        let wanted = self.wanted_tools.as_ref().map(|wanted| {
+            wanted.iter().map(|name| canonical_tool(name.trim())).collect::<Vec<String>>()
+        });
+        let has = |name: &str| {
+            wanted.as_ref().is_none_or(|wanted| wanted.iter().any(|other| other == name))
+        };
+        if let Some(mcp) = &shared.mcp {
+            // `mcp__github` offers only the tools of that server.
+            let named = wanted.iter().flatten().filter(|name| name.starts_with("mcp__"));
+            let named: Vec<String> = named.cloned().collect();
+            let all = named.is_empty() || has("mcp") || has("default");
+            tools.add(Arc::new(McpTool::new(mcp.clone(), (!all).then_some(named))));
+        }
+        if !has("default") {
+            tools.retain(|name| {
+                let named = name == "mcp"
+                    && wanted.iter().flatten().any(|other| other.starts_with("mcp__"));
+                named || has(name) || (has("minimal") && MINIMAL_TOOLS.contains(&name))
+            });
+        }
+        tools.retain(|name| {
+            !self.excluded_tools.iter().any(|excluded| canonical_tool(excluded.trim()) == name)
+        });
+        *lock(&self.tools) = Arc::new(tools);
     }
 
     fn emit(&self, event: AgentEvent) {
@@ -962,14 +1160,7 @@ impl Inner {
         if self.kind.is_some() {
             return Ok(());
         }
-        let missing = self.tools_the_model_lacks();
-        if !missing.is_empty() {
-            let text = format!(
-                "This conversation began without these tools: {}. They come in after a compaction or in a new session.",
-                missing.join(", ")
-            );
-            self.notice(Level::Info, text);
-        }
+        self.report_missing_tools();
         let payload = Map::from_iter([("source".to_owned(), source.into())]);
         let outcome = self.hook(Event::SessionStart, source, payload).await;
         lock(&self.state).start_context = outcome.context;
@@ -978,12 +1169,18 @@ impl Inner {
 
     /// A conversation keeps the tools that it began with, because changing them would invalidate
     /// the model's earlier thinking and the prompt cache.
-    fn tools_the_model_lacks(&self) -> Vec<String> {
-        let Some(prefix) = lock(&self.session).context().prefix else {
-            return Vec::new();
-        };
+    fn report_missing_tools(&self) {
+        let Some(prefix) = lock(&self.session).context().prefix else { return };
         let known = |name: &String| prefix.tools.iter().any(|tool| tool.name == *name);
-        self.tools.names().into_iter().filter(|name| !known(name)).collect()
+        let missing: Vec<String> =
+            self.tools().names().into_iter().filter(|name| !known(name)).collect();
+        if !missing.is_empty() {
+            let text = format!(
+                "This conversation began without these tools: {}. They come in after a compaction or in a new session.",
+                missing.join(", ")
+            );
+            self.notice(Level::Info, text);
+        }
     }
 
     async fn end_session(&self, reason: &str) {

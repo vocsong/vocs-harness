@@ -15,7 +15,7 @@ use crate::{
     permissions::{Access, Ask, Decision, rules::claude_tool},
     provider::anthropic::INVALID_JSON,
     session::EntryKind,
-    tools::{Tool, ToolOutput, schema},
+    tools::{Tool, ToolContext, ToolOutput, schema},
     types::{ResultContent, ToolCall, ToolResult},
     util::first_line,
 };
@@ -122,7 +122,7 @@ impl Inner {
 
     /// Gives a call its result without running it.
     fn answer(&self, call: &ToolCall, output: ToolOutput) -> ToolResult {
-        let title = match self.tools.get(&call.name) {
+        let title = match self.tools().get(&call.name) {
             Some(tool) => tool.title(&call.input, &self.cwd),
             None => String::new(),
         };
@@ -247,13 +247,14 @@ impl Inner {
         cancel: &CancellationToken,
     ) -> Result<Ready, Refused> {
         let mut call = call.clone();
-        if call.name.starts_with("mcp__") && self.tools.get(&call.name).is_none() {
+        let tools = self.tools();
+        if call.name.starts_with("mcp__") && tools.get(&call.name).is_none() {
             // Models know this way to name MCP tools from Claude Code.
             call.input = json!({"tool": call.name, "arguments": call.input});
             call.name = "mcp".into();
         }
-        let Some(tool) = self.tools.get(&call.name) else {
-            let names = self.tools.names().join(", ");
+        let Some(tool) = tools.get(&call.name) else {
+            let names = tools.names().join(", ");
             return Err(
                 format!("There is no tool \"{}\". The tools are: {names}.", call.name).into()
             );
@@ -266,10 +267,12 @@ impl Inner {
         call.input = checked_input(&**tool, call.input)?;
         let mut access = tool.access(&call.input, &self.cwd)?;
 
-        let mut verdict = self.before_tool(&**tool, &call).await;
+        let mut verdict = tokio::select! {
+            verdict = self.before_tool(&**tool, &call) => verdict,
+            () = cancel.cancelled() => return Err(STOPPED.to_owned().into()),
+        };
         if let Some(input) = verdict.updated_input.take() {
-            call.input = checked_input(&**tool, hooks::own_input(&call.name, &call.input, input))
-                .map_err(|error| {
+            call.input = checked_input(&**tool, input).map_err(|error| {
                 format!("A hook changed the input, and now it is not valid. {error}")
             })?;
             access = tool.access(&call.input, &self.cwd)?;
@@ -301,18 +304,30 @@ impl Inner {
         Ok(Ready { call, tool: tool.clone(), access, title })
     }
 
+    /// Asks the user's hooks and then the interceptors. Each sees what the one before it changed.
     async fn before_tool(&self, tool: &dyn Tool, call: &ToolCall) -> hooks::Outcome {
         let name = tool.permission_name(&call.input);
         let mut verdict = self.hook(Event::PreToolUse, &name, self.tool_payload(&name, call)).await;
+        let mut call = call.clone();
+        if let Some(input) = verdict.updated_input.take() {
+            call.input = hooks::own_input(&call.name, &call.input, input);
+            verdict.updated_input = Some(call.input.clone());
+        }
         for interceptor in &self.shared.interceptors {
-            let other = interceptor.before_tool(call).await;
+            if verdict.block.is_some() || verdict.stop.is_some() {
+                break;
+            }
+            let other = interceptor.before_tool(&call).await;
             for message in other.messages {
                 self.notice(Level::Info, message);
             }
-            verdict.block = verdict.block.or(other.block);
-            verdict.stop = verdict.stop.or(other.stop);
+            if let Some(input) = other.updated_input {
+                call.input = input.clone();
+                verdict.updated_input = Some(input);
+            }
             verdict.permission = verdict.permission.max(other.permission);
-            verdict.updated_input = other.updated_input.or(verdict.updated_input);
+            verdict.block = other.block;
+            verdict.stop = other.stop;
         }
         verdict
     }
@@ -408,16 +423,22 @@ impl Inner {
         for change in self.files.take_changes() {
             self.record_change(change);
         }
-        self.after_tool(&*tool, &call, &mut output).await;
+        self.after_tool(&*tool, &call, &mut output, &cx).await;
         let ends_run = output.ends_run;
         let result = result(&call.id, &call.name, output);
         self.emit(AgentEvent::ToolEnd { id: call.id.clone(), result: result.clone() });
         (result, ends_run)
     }
 
-    async fn after_tool(&self, tool: &dyn Tool, call: &ToolCall, output: &mut ToolOutput) {
+    async fn after_tool(
+        &self,
+        tool: &dyn Tool,
+        call: &ToolCall,
+        output: &mut ToolOutput,
+        cx: &ToolContext,
+    ) {
         for interceptor in &self.shared.interceptors {
-            interceptor.after_tool(call, output).await;
+            interceptor.after_tool(call, output, cx).await;
         }
         if !self.shared.hooks.has(Event::PostToolUse) {
             return;

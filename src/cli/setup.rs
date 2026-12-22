@@ -16,6 +16,9 @@ use crate::{
 /// The folder, settings and session of a run.
 pub struct Setup {
     pub home: Home,
+    /// The folder that paths on the command line are relative to. A session that goes on can
+    /// belong to another one.
+    pub base: PathBuf,
     pub cwd: PathBuf,
     pub loaded: Loaded,
     pub session: Session,
@@ -33,7 +36,8 @@ pub fn working_dir(args: &RunArgs) -> anyhow::Result<PathBuf> {
 impl Setup {
     pub fn new(args: &RunArgs) -> anyhow::Result<Self> {
         let home = Home::from_env();
-        let mut cwd = working_dir(args)?;
+        let base = working_dir(args)?;
+        let mut cwd = base.clone();
         let sessions = home.sessions_for(&cwd);
         let saved = (!args.no_session).then_some(sessions.as_path());
         let session = if args.go_on {
@@ -64,7 +68,7 @@ impl Setup {
             cwd = own;
         }
         let loaded = config::load(&home, &cwd, args.trust.then_some(true));
-        Ok(Self { home, cwd, loaded, session })
+        Ok(Self { home, base, cwd, loaded, session })
     }
 
     pub async fn start(
@@ -73,8 +77,9 @@ impl Setup {
         front: Arc<dyn Frontend>,
         interceptors: Vec<Arc<dyn Interceptor>>,
     ) -> anyhow::Result<Agent> {
-        let Self { home, cwd, loaded, session } = self;
-        let mut options = Options::new(home, cwd.clone(), loaded, session);
+        let Self { home, base, cwd, loaded, session } = self;
+        let resolve = |path: &PathBuf| paths::resolve(&base, &path.to_string_lossy());
+        let mut options = Options::new(home, cwd, loaded, session);
         options.frontend = front;
         options.model = args.model.clone();
         options.effort = args.effort;
@@ -85,7 +90,9 @@ impl Setup {
         options.append_system_prompt =
             args.append_system_prompt.as_deref().map(text_or_file).transpose()?;
         options.no_instructions = args.no_instructions;
-        options.extra_dirs = args.add_dir.iter().map(|dir| cwd.join(dir)).collect();
+        options.extra_dirs = args.add_dir.iter().map(resolve).collect();
+        options.extensions = args.extension.iter().map(resolve).collect();
+        options.no_extensions = args.no_extensions;
         options.allow = args.allow.iter().flat_map(|rules| split_rules(rules)).collect();
         options.deny = args.deny.iter().flat_map(|rules| split_rules(rules)).collect();
         options.max_turns = args.max_turns;

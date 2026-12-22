@@ -31,7 +31,8 @@ use crate::{
     },
     permissions::Mode,
     session::{Session, list},
-    types::{Block, Effort, ImageSource, Origin},
+    tools::files::decode_image,
+    types::{Block, Effort, Origin},
     util::lock,
 };
 
@@ -213,17 +214,21 @@ pub async fn run(args: &RunArgs) -> anyhow::Result<u8> {
             remote.respond(&body, &command, Ok(Value::Null));
             break;
         }
-        // These take long, and the client must be able to stop them.
-        if matches!(command.as_str(), "compact" | "bash") {
+        // These can take long or ask the user something, so other commands have to get through.
+        let is_long = matches!(command.as_str(), "compact" | "bash" | "reload")
+            || body["message"].as_str().is_some_and(|text| agent.runs_extension(text));
+        let work = {
             let (agent, remote) = (agent.clone(), remote.clone());
-            tokio::spawn(async move {
-                let result = run_long(&agent, &command, &body).await;
+            async move {
+                let result = handle(&agent, &remote, &command, &body).await;
                 remote.respond(&body, &command, result);
-            });
-            continue;
+            }
+        };
+        if is_long {
+            tokio::spawn(work);
+        } else {
+            work.await;
         }
-        let result = handle(&agent, &remote, &command, &body).await;
-        remote.respond(&body, &command, result);
     }
     agent.close().await;
     // Print what is left. The channel closes once nobody can send any more.
@@ -232,29 +237,35 @@ pub async fn run(args: &RunArgs) -> anyhow::Result<u8> {
     Ok(0)
 }
 
+/// Its type is clear from the data.
 #[derive(Deserialize)]
 struct Image {
     data: String,
-    #[serde(rename = "mimeType")]
-    mime_type: String,
 }
 
 fn text<'a>(body: &'a Value, name: &str) -> Result<&'a str, String> {
     body[name].as_str().ok_or_else(|| format!("\"{name}\" is missing"))
 }
 
-/// Reads a message with optional images, and expands `/commands`.
-fn message(agent: &Agent, body: &Value) -> Result<UserInput, String> {
+/// Sends a message with optional images. A `/command` is expanded first, and what it has to say to
+/// the user goes into the response. Not every message makes the agent work, so that is in there
+/// as well.
+async fn send(agent: &Agent, body: &Value, when: When) -> Result<Value, String> {
     let mut text = text(body, "message")?.to_owned();
-    if let Some(expanded) = agent.resources().expand(&text) {
-        text = expanded?;
-    }
     let mut content = Vec::new();
     if let Some(images) = body.get("images") {
-        let images = Vec::<Image>::deserialize(images).map_err(|error| error.to_string())?;
-        content.extend(images.into_iter().map(|image| Block::Image {
-            source: ImageSource::base64(image.mime_type, image.data),
-        }));
+        for image in Vec::<Image>::deserialize(images).map_err(|error| error.to_string())? {
+            content.push(Block::Image { source: decode_image(&image.data)? });
+        }
+    }
+    let mut message = None;
+    if let Some(expanded) = agent.expand(&text).await {
+        let expanded = expanded?;
+        message = expanded.message;
+        let Some(prompt) = expanded.prompt else {
+            return Ok(json!({"running": agent.is_running(), "message": message}));
+        };
+        text = prompt;
     }
     if !text.trim().is_empty() {
         content.push(Block::text(text));
@@ -262,18 +273,8 @@ fn message(agent: &Agent, body: &Value) -> Result<UserInput, String> {
     if content.is_empty() {
         return Err("the message is empty".into());
     }
-    Ok(UserInput { content, origin: Origin::Prompt })
-}
-
-async fn run_long(agent: &Agent, command: &str, body: &Value) -> Result<Value, String> {
-    if command == "compact" {
-        agent.compact(body["instructions"].as_str()).await?;
-        return Ok(Value::Null);
-    }
-    let private = body["private"].as_bool().unwrap_or(false);
-    let output = agent.shell(text(body, "command")?, private).await;
-    let text = crate::types::join_text(&output.content);
-    Ok(json!({"output": text, "isError": output.is_error, "details": output.details}))
+    agent.send(UserInput { content, origin: Origin::Prompt }, when);
+    Ok(json!({"running": true, "message": message}))
 }
 
 async fn handle(
@@ -308,13 +309,22 @@ async fn handle(
                 }
                 None => When::Later,
             };
-            agent.send(message(agent, body)?, when);
+            return send(agent, body, when).await;
         }
-        "steer" => agent.send(message(agent, body)?, When::Steer),
-        "follow_up" => agent.send(message(agent, body)?, When::Later),
+        "steer" => return send(agent, body, When::Steer).await,
+        "follow_up" => return send(agent, body, When::Later).await,
         "abort" => {
             agent.abort();
             agent.wait().await;
+        }
+        "compact" => agent.compact(body["instructions"].as_str()).await?,
+        "bash" => {
+            let private = body["private"].as_bool().unwrap_or(false);
+            let output = agent.shell(text(body, "command")?, private).await;
+            let text = crate::types::join_text(&output.content);
+            return Ok(
+                json!({"output": text, "isError": output.is_error, "details": output.details}),
+            );
         }
         "clear_queue" => return Ok(json!(agent.take_queue())),
         "answer" => remote.answer(text(body, "requestId")?, body.clone())?,
@@ -325,16 +335,7 @@ async fn handle(
             let session = agent.session();
             return Ok(json!({"leaf": session.leaf(), "entries": session.entries()}));
         }
-        "get_commands" => {
-            let resources = agent.resources();
-            let commands = resources.commands.iter().map(|command| {
-                json!({"name": command.name, "description": command.description, "hint": command.hint, "kind": "command"})
-            });
-            let skills = resources.skills.iter().map(|skill| {
-                json!({"name": skill.name, "description": skill.description, "kind": "skill"})
-            });
-            return Ok(commands.chain(skills).collect());
-        }
+        "get_commands" => return Ok(json!(agent.commands())),
         "get_models" => {
             let registry = agent.registry();
             let models = registry.catalog.models().iter();
@@ -353,7 +354,7 @@ async fn handle(
         "set_mode" => agent.set_mode(text(body, "mode")?.parse()?),
         "set_name" => agent.rename(text(body, "name")?),
         "allow" => agent.allow(text(body, "rule")?)?,
-        "reload" => agent.reload_resources(),
+        "reload" => agent.reload().await?,
 
         "new_session" => return done(agent.new_session().await),
         "switch_session" => {

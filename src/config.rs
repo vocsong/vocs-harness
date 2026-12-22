@@ -86,12 +86,32 @@ pub enum CacheTtl {
 pub enum ExtensionConfig {
     Path(String),
     Command {
+        #[serde(default)]
+        name: Option<String>,
         command: String,
         #[serde(default)]
         args: Vec<String>,
         #[serde(default)]
         env: BTreeMap<String, String>,
     },
+}
+
+impl ExtensionConfig {
+    /// Completes a relative path. It belongs to the folder of the settings file, never to the
+    /// project that happens to be open.
+    fn resolve(&mut self, base: &Path) {
+        let path = match self {
+            Self::Path(path) => path,
+            // A plain name is looked up in PATH.
+            Self::Command { command, .. }
+                if command.contains(['/', '\\']) || command.starts_with('~') =>
+            {
+                command
+            }
+            Self::Command { .. } => return,
+        };
+        *path = paths::resolve(base, path).to_string_lossy().into_owned();
+    }
 }
 
 /// A provider that speaks the OpenAI Chat Completions format, or another Anthropic endpoint.
@@ -272,7 +292,8 @@ pub fn load(home: &Home, cwd: &Path, trust: Option<bool>) -> Loaded {
             project.mcp_servers.entry(name).or_insert(server);
         }
     }
-    has_risky_settings |= root.join(PROJECT_DIR).join("extensions").is_dir();
+    let extensions = std::fs::read_dir(root.join(PROJECT_DIR).join("extensions"));
+    has_risky_settings |= extensions.is_ok_and(|mut entries| entries.next().is_some());
     if loaded.trusted {
         loaded.settings.merge(project);
     } else {
@@ -322,8 +343,12 @@ fn read_layer(path: &Path, warnings: &mut Vec<String>) -> Option<Settings> {
             warnings.push(format!("{}: unknown setting \"{key}\"", paths::tilde(path)));
         }
     }
-    match serde_json::from_value(value) {
-        Ok(settings) => Some(settings),
+    match serde_json::from_value::<Settings>(value) {
+        Ok(mut settings) => {
+            let base = path.parent().unwrap_or(path);
+            settings.extensions.iter_mut().for_each(|extension| extension.resolve(base));
+            Some(settings)
+        }
         Err(error) => {
             warnings.push(format!("{} was ignored: {error}", paths::tilde(path)));
             None

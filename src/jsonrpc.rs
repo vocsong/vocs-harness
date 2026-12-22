@@ -3,13 +3,16 @@
 use std::{
     collections::HashMap,
     future::Future,
+    io::Write as _,
     panic::AssertUnwindSafe,
     pin::Pin,
+    process::Stdio,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
     task::{Context, Poll, Waker},
+    time::Duration,
 };
 
 use async_trait::async_trait;
@@ -17,13 +20,17 @@ use futures_util::FutureExt;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
+    process::Command,
     sync::{mpsc, oneshot},
     task::AbortHandle,
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::util::lock;
+use crate::{
+    proc::Tree,
+    util::{first_line, lock},
+};
 
 pub const PARSE_ERROR: i64 = -32700;
 pub const METHOD_NOT_FOUND: i64 = -32601;
@@ -324,6 +331,66 @@ impl Peer {
     }
 }
 
+/// A child process at the other end of a connection.
+pub struct Process {
+    pub peer: Arc<Peer>,
+    /// Dropping it stops the program and everything that it started.
+    tree: Mutex<Option<Tree>>,
+    /// The end of what the program wrote to stderr.
+    stderr: Arc<Mutex<Vec<u8>>>,
+}
+
+impl Process {
+    /// Starts a program that speaks JSON-RPC on stdin and stdout. What it writes to stderr also
+    /// goes to the log.
+    pub fn spawn(
+        mut command: Command,
+        cancel_method: &'static str,
+        mut log: Option<std::fs::File>,
+        handler: impl FnOnce(&Arc<Peer>) -> Arc<dyn Handler>,
+    ) -> std::io::Result<Self> {
+        command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut tree = Tree::spawn(command)?;
+        let stdin = tree.child().stdin().take().expect("piped");
+        let stdout = tree.child().stdout().take().expect("piped");
+        let mut errors = tree.child().stderr().take().expect("piped");
+        let stderr = Arc::new(Mutex::new(Vec::new()));
+        let kept = stderr.clone();
+        tokio::spawn(async move {
+            let mut chunk = [0; 4096];
+            while let Ok(read @ 1..) = errors.read(&mut chunk).await {
+                if let Some(log) = &mut log {
+                    let _ = log.write_all(&chunk[..read]);
+                }
+                let mut kept = lock(&kept);
+                kept.extend_from_slice(&chunk[..read]);
+                let extra = kept.len().saturating_sub(4096);
+                kept.drain(..extra);
+            }
+        });
+        let peer = Peer::start(stdout, stdin, cancel_method, handler);
+        Ok(Self { peer, tree: Mutex::new(Some(tree)), stderr })
+    }
+
+    /// The last line on stderr, which usually says why a program ended.
+    pub async fn last_words(&self) -> Option<String> {
+        // It can arrive a moment after the end of stdout.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let stderr = String::from_utf8_lossy(&lock(&self.stderr)).into_owned();
+        let last = stderr.lines().rfind(|line| !line.trim().is_empty());
+        last.map(|line| first_line(line, 300))
+    }
+
+    /// Closes stdin, which asks the program to end, and stops it after `patience`.
+    pub async fn close(&self, patience: Duration) {
+        self.peer.close();
+        let tree = lock(&self.tree).take();
+        if let Some(mut tree) = tree {
+            let _ = tokio::time::timeout(patience, tree.wait()).await;
+        }
+    }
+}
+
 /// The answer to a request, once it arrives.
 pub struct Call {
     peer: Arc<Peer>,
@@ -353,8 +420,6 @@ impl Drop for Call {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use super::*;
 
     const CANCEL: &str = "$/cancel";

@@ -3,7 +3,6 @@
 use std::{path::Path, sync::Arc};
 
 use async_trait::async_trait;
-use base64::{Engine as _, engine::general_purpose::STANDARD};
 use futures_util::future::join_all;
 use serde_json::{Value, json};
 
@@ -11,15 +10,9 @@ use super::{Client, Failure, Server, Servers, State, ToolInfo};
 use crate::{
     jsonrpc::INVALID_PARAMS,
     permissions::{Access, rules::covers_name},
-    tools::{
-        Tool, ToolContext, ToolOutput,
-        files::image,
-        output::{clean, shorten},
-        schema::coerce,
-        text_arg,
-    },
+    tools::{Tool, ToolContext, ToolOutput, foreign, schema::coerce, text_arg},
     types::{ResultContent, ToolSpec},
-    util::{ellipsize, first_line, plural, random_id},
+    util::{ellipsize, first_line, plural},
 };
 
 /// A search describes this many tools in full.
@@ -190,7 +183,7 @@ impl McpTool {
         let result = client.call(&tool, &arguments, cx.progress.clone()).await;
         match result {
             Ok(result) => {
-                let mut output = show(&result, cx);
+                let mut output = foreign::read(&result, cx);
                 if output.is_error && looks_like_bad_arguments(&output) {
                     output.content.push(ResultContent::text(expects(&tool)));
                 }
@@ -282,69 +275,6 @@ fn looks_like_bad_arguments(output: &ToolOutput) -> bool {
     text.contains("-32602")
         || text.contains("invalid argument")
         || text.contains("validation error")
-}
-
-/// Turns a server's result into one for the model.
-fn show(result: &Value, cx: &ToolContext) -> ToolOutput {
-    let mut texts: Vec<String> = Vec::new();
-    let mut images = Vec::new();
-    for part in result["content"].as_array().into_iter().flatten() {
-        let text = |key: &str| part[key].as_str().unwrap_or_default();
-        match text("type") {
-            "text" => texts.push(clean(text("text"))),
-            "image" => match STANDARD.decode(text("data")).map(|bytes| image(&bytes)) {
-                Ok(Ok(source)) if cx.images => images.push(ResultContent::Image { source }),
-                Ok(Ok(_)) => texts.push("[an image, which this model cannot see]".into()),
-                _ => texts.push(save(text("data"), text("mimeType"), cx)),
-            },
-            "audio" => texts.push(save(text("data"), text("mimeType"), cx)),
-            "resource" => {
-                let resource = &part["resource"];
-                let uri = resource["uri"].as_str().unwrap_or_default();
-                match (resource["text"].as_str(), resource["blob"].as_str()) {
-                    (Some(text), _) => texts.push(format!("{uri}:\n{}", clean(text))),
-                    (None, Some(blob)) => {
-                        let kind = resource["mimeType"].as_str().unwrap_or_default();
-                        texts.push(format!("{uri}: {}", save(blob, kind, cx)));
-                    }
-                    (None, None) => texts.push(uri.to_owned()),
-                }
-            }
-            "resource_link" => {
-                let about = [text("name"), text("description")].join(" ");
-                texts.push(format!("{} ({})", text("uri"), about.trim()));
-            }
-            other => texts.push(format!("[content of an unknown type: {other}]")),
-        }
-    }
-    let structured = result.get("structuredContent").filter(|value| !value.is_null());
-    if texts.iter().all(|text| text.trim().is_empty())
-        && let Some(structured) = structured
-    {
-        texts = vec![serde_json::to_string_pretty(structured).unwrap_or_default()];
-    }
-    let text = shorten(texts.join("\n\n").trim(), &cx.logs, "mcp");
-    let mut content = Vec::new();
-    if !text.is_empty() || images.is_empty() {
-        content.push(ResultContent::text(if text.is_empty() { "Done.".into() } else { text }));
-    }
-    content.extend(images);
-    ToolOutput { content, is_error: result["isError"] == true, ..ToolOutput::default() }
-}
-
-/// Saves something that the model cannot read directly.
-fn save(data: &str, kind: &str, cx: &ToolContext) -> String {
-    let Ok(bytes) = STANDARD.decode(data) else {
-        return format!("[{kind} that could not be decoded]");
-    };
-    let extension: String =
-        kind.rsplit('/').next().unwrap_or("").chars().filter(char::is_ascii_alphanumeric).collect();
-    let extension = if extension.is_empty() { "bin".to_owned() } else { extension };
-    let path = cx.logs.join(format!("mcp-{}.{extension}", random_id(8)));
-    match std::fs::create_dir_all(&cx.logs).and_then(|()| std::fs::write(&path, bytes)) {
-        Ok(()) => format!("[{kind}, saved as {}]", path.display()),
-        Err(error) => format!("[{kind} that could not be saved: {error}]"),
-    }
 }
 
 impl Servers {

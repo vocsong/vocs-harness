@@ -86,8 +86,12 @@ pub enum Permission {
 pub struct Outcome {
     /// Why the action must not go ahead.
     pub block: Option<String>,
+    /// The user's message has been dealt with already, so the model need not see it.
+    pub handled: bool,
     pub permission: Option<Permission>,
     pub updated_input: Option<Value>,
+    /// Replaces the text of the user's message.
+    pub text: Option<String>,
     /// Text for the model.
     pub context: Vec<String>,
     /// Ends the whole run, with a reason for the user.

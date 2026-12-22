@@ -3,6 +3,7 @@
 pub mod bash;
 pub mod edit;
 pub mod files;
+pub mod foreign;
 pub mod jobs;
 pub mod output;
 pub mod schema;

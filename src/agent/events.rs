@@ -10,7 +10,7 @@ use tokio::sync::mpsc;
 use crate::{
     hooks,
     permissions::Mode,
-    tools::ToolOutput,
+    tools::{ToolContext, ToolOutput},
     types::{AssistantMessage, Block, Effort, Origin, ToolCall, ToolResult, Usage},
 };
 
@@ -134,6 +134,14 @@ pub enum AgentEvent {
         level: Level,
         text: String,
     },
+    /// An extension has something to show for a while, for example in a status line. `None` takes
+    /// it away again.
+    Status {
+        source: String,
+        text: Option<String>,
+    },
+    /// There are other slash commands than before.
+    CommandsChanged,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -323,9 +331,10 @@ pub trait Interceptor: Send + Sync {
         hooks::Outcome::default()
     }
 
-    async fn after_tool(&self, _call: &ToolCall, _output: &mut ToolOutput) {}
+    /// Can change the result of a tool call.
+    async fn after_tool(&self, _call: &ToolCall, _output: &mut ToolOutput, _cx: &ToolContext) {}
 
-    /// Can block a prompt or add context to it.
+    /// Can block or change a prompt, or add context to it.
     async fn before_prompt(&self, _text: &str) -> hooks::Outcome {
         hooks::Outcome::default()
     }

@@ -308,6 +308,13 @@ pub fn image(bytes: &[u8]) -> Result<ImageSource, String> {
     Ok(ImageSource::base64(kind, base64::engine::general_purpose::STANDARD.encode(bytes)))
 }
 
+/// Like [`image`], for base64. A broken image would make the API reject the whole conversation, so
+/// everything that comes from outside has to pass through here.
+pub fn decode_image(data: &str) -> Result<ImageSource, String> {
+    let bytes = base64::engine::general_purpose::STANDARD.decode(data);
+    image(&bytes.map_err(|_| "the image is not valid base64")?)
+}
+
 fn read_image(bytes: &[u8], kind: &str, path: &str, can_see: bool) -> ToolOutput {
     if !can_see {
         return ToolOutput::error(format!("{path} is an image, and this model cannot see images."));

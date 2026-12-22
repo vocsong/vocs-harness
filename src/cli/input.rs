@@ -3,12 +3,14 @@
 use std::{
     io::{IsTerminal, Read},
     path::Path,
+    sync::mpsc,
+    time::Duration,
 };
 
 use anyhow::{Context as _, bail};
 
 use crate::{
-    agent::{UserInput, resources::Resources},
+    agent::UserInput,
     paths,
     tools::{
         files::{image, image_type},
@@ -17,14 +19,34 @@ use crate::{
     types::{Block, Origin},
 };
 
-/// Reads piped input, if there is any.
-pub fn piped() -> anyhow::Result<Option<String>> {
+/// How long piped input may take to begin when there is a prompt without it.
+const PATIENCE: Duration = Duration::from_secs(3);
+
+/// Reads piped input, if there is any. Some programs start others with a pipe that they never
+/// write to and never close, so input that is not `needed` has to begin soon.
+pub fn piped(needed: bool) -> anyhow::Result<Option<String>> {
     let mut stdin = std::io::stdin();
     if stdin.is_terminal() {
         return Ok(None);
     }
-    let mut bytes = Vec::new();
-    stdin.read_to_end(&mut bytes).context("cannot read the piped input")?;
+    let (sender, begins) = mpsc::channel();
+    let reader = std::thread::spawn(move || -> std::io::Result<Vec<u8>> {
+        let mut bytes = vec![0; 8192];
+        let count = stdin.read(&mut bytes);
+        let _ = sender.send(());
+        bytes.truncate(count?);
+        stdin.read_to_end(&mut bytes)?;
+        Ok(bytes)
+    });
+    if !needed && begins.recv_timeout(PATIENCE) == Err(mpsc::RecvTimeoutError::Timeout) {
+        let seconds = PATIENCE.as_secs();
+        eprintln!(
+            "vh: Nothing came from the pipe on stdin within {seconds} seconds, so it is ignored. `< /dev/null` avoids the wait."
+        );
+        return Ok(None);
+    }
+    let bytes = reader.join().map_err(|_| anyhow::anyhow!("cannot read the piped input"))?;
+    let bytes = bytes.context("cannot read the piped input")?;
     let text = String::from_utf8_lossy(&bytes).trim_end().to_owned();
     Ok(Some(text).filter(|text| !text.is_empty()))
 }
@@ -49,36 +71,46 @@ pub fn attach(path: &Path, shown: &str) -> anyhow::Result<Block> {
     Ok(Block::text(format!("<file path=\"{shown}\">\n{}{note}\n</file>", part.text)))
 }
 
-/// Puts a prompt together. The attached files come first.
-pub fn build(
-    arguments: &[String],
+/// A prompt that is not put together yet.
+pub struct Draft {
+    files: Vec<Block>,
+    pub text: String,
     piped: Option<String>,
-    cwd: &Path,
-    resources: &Resources,
-) -> anyhow::Result<Option<UserInput>> {
-    let mut content = Vec::new();
-    let mut words = Vec::new();
-    for argument in arguments {
-        match argument.strip_prefix('@') {
-            Some(path) if !path.is_empty() => {
-                content.push(attach(&paths::resolve(cwd, path), path)?);
+}
+
+impl Draft {
+    /// Sorts the arguments. Those like `@file` name files, relative to `base`.
+    pub fn new(arguments: &[String], piped: Option<String>, base: &Path) -> anyhow::Result<Self> {
+        let mut files = Vec::new();
+        let mut words = Vec::new();
+        for argument in arguments {
+            match argument.strip_prefix('@') {
+                Some(path) if !path.is_empty() => {
+                    files.push(attach(&paths::resolve(base, path), path)?);
+                }
+                _ => words.push(argument.as_str()),
             }
-            _ => words.push(argument.as_str()),
         }
+        Ok(Self { files, text: words.join(" "), piped })
     }
-    let mut text = words.join(" ");
-    if let Some(expanded) = resources.expand(&text) {
-        text = expanded.map_err(anyhow::Error::msg)?;
+
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty() && self.text.trim().is_empty() && self.piped.is_none()
     }
-    match piped {
-        Some(piped) if text.trim().is_empty() => text = piped,
-        Some(piped) => text = format!("{text}\n\n<piped_input>\n{piped}\n</piped_input>"),
-        None => {}
+
+    /// Puts the prompt together, unless there is nothing to say. The files come first.
+    pub fn finish(self) -> Option<UserInput> {
+        let Self { files: mut content, mut text, piped } = self;
+        match piped {
+            Some(piped) if text.trim().is_empty() => text = piped,
+            Some(piped) => text = format!("{text}\n\n<piped_input>\n{piped}\n</piped_input>"),
+            None => {}
+        }
+        if !text.trim().is_empty() {
+            content.push(Block::text(text));
+        }
+        (!content.is_empty()).then_some(UserInput { content, origin: Origin::Prompt })
     }
-    if !text.trim().is_empty() {
-        content.push(Block::text(text));
-    }
-    Ok((!content.is_empty()).then_some(UserInput { content, origin: Origin::Prompt }))
 }
 
 #[cfg(test)]
@@ -92,7 +124,7 @@ mod tests {
         std::fs::write(dir.path().join("b.bin"), [1, 0, 2]).unwrap();
         let build = |arguments: &[&str], piped: Option<&str>| {
             let arguments: Vec<String> = arguments.iter().map(|text| (*text).to_owned()).collect();
-            build(&arguments, piped.map(str::to_owned), dir.path(), &Resources::default())
+            Draft::new(&arguments, piped.map(str::to_owned), dir.path()).map(Draft::finish)
         };
         let input = build(&["fix", "@a.txt", "this"], Some("log")).unwrap().unwrap();
         assert_eq!(

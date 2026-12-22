@@ -1,6 +1,7 @@
 //! The command line.
 
 mod admin;
+mod extensions;
 mod input;
 mod mcp;
 mod print;
@@ -132,6 +133,12 @@ struct RunArgs {
     /// Leave out these tools
     #[arg(long, value_delimiter = ',', value_name = "TOOLS", help_heading = "Tools")]
     exclude_tools: Vec<String>,
+    /// Load an extension from this file or folder
+    #[arg(short, long, value_name = "PATH", help_heading = "Tools")]
+    extension: Vec<PathBuf>,
+    /// Do not load the extensions in your folders and settings
+    #[arg(long, help_heading = "Tools")]
+    no_extensions: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -179,6 +186,11 @@ enum Command {
     Mcp {
         #[command(subcommand)]
         action: Option<mcp::Action>,
+    },
+    /// List extensions and check that they start
+    Extensions {
+        #[arg(long)]
+        json: bool,
     },
     /// Show or change your settings
     Config {
@@ -247,6 +259,7 @@ async fn run(cli: Cli) -> anyhow::Result<u8> {
         Some(Command::Models { search, json }) => admin::models(search.as_deref(), json),
         Some(Command::Trust { revoke, list, dir }) => admin::trust(revoke, list, dir),
         Some(Command::Mcp { action }) => mcp::run(action).await,
+        Some(Command::Extensions { json }) => extensions::run(json).await,
         Some(Command::Config { action }) => admin::config(action),
         Some(Command::Doctor) => admin::doctor(),
     }

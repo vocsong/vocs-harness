@@ -2,7 +2,6 @@
 
 use std::{
     path::Path,
-    process::Stdio as Pipe,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -17,15 +16,14 @@ use reqwest::{
     header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue},
 };
 use serde_json::{Value, json};
-use tokio::io::AsyncReadExt;
 
 use super::{
     ServerConfig,
     client::{Failure, MODERN},
 };
 use crate::{
-    jsonrpc::{Handler, Peer, RpcError},
-    proc::{self, Tree},
+    jsonrpc::{Handler, Process, RpcError},
+    proc,
     provider::sse::Decoder,
     util::{first_line, lock},
 };
@@ -59,7 +57,7 @@ impl Link {
 
     pub async fn notify(&self, method: &str) {
         match self {
-            Self::Stdio(stdio) => stdio.peer.notify(method, Value::Null),
+            Self::Stdio(stdio) => stdio.0.peer.notify(method, Value::Null),
             Self::Http(http) => {
                 let _ = http.post(&json!({"jsonrpc": "2.0", "method": method}), &[]).await;
             }
@@ -68,7 +66,7 @@ impl Link {
 
     pub fn is_closed(&self) -> bool {
         match self {
-            Self::Stdio(stdio) => stdio.peer.is_closed(),
+            Self::Stdio(stdio) => stdio.0.peer.is_closed(),
             Self::Http(_) => false,
         }
     }
@@ -86,7 +84,7 @@ impl Link {
 
     pub async fn close(&self) {
         match self {
-            Self::Stdio(stdio) => stdio.close().await,
+            Self::Stdio(stdio) => stdio.0.close(GOODBYE).await,
             Self::Http(http) => http.close().await,
         }
     }
@@ -94,13 +92,7 @@ impl Link {
 
 // Child process ----------------------------------------------------------------------------------
 
-pub(super) struct Stdio {
-    peer: Arc<Peer>,
-    /// Dropping it stops the server.
-    tree: Mutex<Option<Tree>>,
-    /// The end of what the server wrote to stderr.
-    stderr: Arc<Mutex<Vec<u8>>>,
-}
+pub(super) struct Stdio(Process);
 
 impl Stdio {
     pub fn spawn(
@@ -114,49 +106,19 @@ impl Stdio {
             .args(&config.args)
             .env("CLAUDE_PROJECT_DIR", cwd)
             .envs(&config.env)
-            .current_dir(cwd)
-            .stdin(Pipe::piped())
-            .stdout(Pipe::piped())
-            .stderr(Pipe::piped());
-        let mut tree =
-            Tree::spawn(command).map_err(|error| format!("cannot start {program}: {error}"))?;
-        let stdin = tree.child().stdin().take().expect("piped");
-        let stdout = tree.child().stdout().take().expect("piped");
-        let mut errors = tree.child().stderr().take().expect("piped");
-        let stderr = Arc::new(Mutex::new(Vec::new()));
-        let kept = stderr.clone();
-        tokio::spawn(async move {
-            let mut chunk = [0; 4096];
-            while let Ok(read @ 1..) = errors.read(&mut chunk).await {
-                let mut kept = lock(&kept);
-                kept.extend_from_slice(&chunk[..read]);
-                let extra = kept.len().saturating_sub(4096);
-                kept.drain(..extra);
-            }
-        });
-        let peer = Peer::start(stdout, stdin, CANCELLED, |_| handler);
-        Ok(Self { peer, tree: Mutex::new(Some(tree)), stderr })
+            .current_dir(cwd);
+        Process::spawn(command, CANCELLED, None, |_| handler)
+            .map(Self)
+            .map_err(|error| format!("cannot start {program}: {error}"))
     }
 
     async fn request(&self, method: &str, params: Value) -> Result<Value, Failure> {
-        match self.peer.call(method, params).await {
+        match self.0.peer.call(method, params).await {
             Err(error) if error.is_closed() => {
-                // What it had to say about its end can arrive a moment later.
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                let stderr = String::from_utf8_lossy(&lock(&self.stderr)).into_owned();
-                let last = stderr.lines().rfind(|line| !line.trim().is_empty());
-                let why = last.map(|line| format!(": {}", first_line(line, 300)));
+                let why = self.0.last_words().await.map(|line| format!(": {line}"));
                 Err(Failure::Lost(format!("the server ended{}", why.unwrap_or_default())))
             }
             result => result.map_err(Failure::Rpc),
-        }
-    }
-
-    async fn close(&self) {
-        self.peer.close();
-        let tree = lock(&self.tree).take();
-        if let Some(mut tree) = tree {
-            let _ = tokio::time::timeout(GOODBYE, tree.wait()).await;
         }
     }
 }
