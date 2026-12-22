@@ -58,18 +58,30 @@ pub struct Resources {
     pub commands: Vec<Command>,
     pub agents: Vec<AgentKind>,
     pub warnings: Vec<String>,
-    /// Whether Claude Code's files count as well.
-    pub(super) claude: bool,
+    pub(super) sources: Sources,
+    /// Instructions of a project come from inside this folder only.
+    pub(super) fence: Option<PathBuf>,
+}
+
+/// Where resources may come from.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Sources {
+    /// Claude Code's folders as well.
+    pub claude: bool,
+    /// Files with instructions, such as `AGENTS.md`.
+    pub instructions: bool,
+    /// The user trusts the project, so its instructions can include files from elsewhere.
+    pub trusted: bool,
 }
 
 const EXPLORE: &str = "You are a search agent. You find things in code and report them; you cannot change anything. Search broadly first, with several searches at once, and then read what looks right. Your final message is all that the agent who sent you gets to see: answer its question directly, and give the paths and line numbers that support the answer. Say what you did not find.";
 const GENERAL: &str = "You are a subagent. Another agent gave you a task; do it completely and nothing beyond it. Your final message is all that agent gets to see: say what you did and what you found, with paths and line numbers where they help, and say what is still open.";
 
 impl Resources {
-    /// `claude` includes Claude Code's folders. Without `instructions`, project instructions are
-    /// left out.
-    pub fn load(home: &Home, cwd: &Path, claude: bool, instructions: bool) -> Self {
-        let mut resources = Self { claude, ..Self::default() };
+    pub fn load(home: &Home, cwd: &Path, sources: Sources) -> Self {
+        let fence = (!sources.trusted).then(|| paths::real_path(&paths::project_root(cwd)));
+        let mut resources = Self { sources, fence, ..Self::default() };
+        let claude = sources.claude;
         resources.agents = vec![
             AgentKind {
                 name: "general".into(),
@@ -114,35 +126,39 @@ impl Resources {
         resources.skills.sort_by(|a, b| a.name.cmp(&b.name));
         resources.commands.sort_by(|a, b| a.name.cmp(&b.name));
 
-        if instructions {
-            let own = Instructions::read(&home.join("AGENTS.md"));
+        if sources.instructions {
+            // The user can include files from anywhere.
+            let mut reader = Reader::default();
+            let own = reader.instructions(&home.join("AGENTS.md"));
             let own = own.or_else(|| {
-                claude.then(|| Instructions::read(&user.join(".claude/CLAUDE.md"))).flatten()
+                claude.then(|| reader.instructions(&user.join(".claude/CLAUDE.md"))).flatten()
             });
             resources.instructions.extend(own);
             for dir in &dirs {
-                resources.instructions.extend(resources.instructions_in(dir));
+                let (found, warnings) = resources.instructions_in(dir);
+                resources.instructions.extend(found);
+                resources.warnings.extend(warnings);
             }
         }
         resources
     }
 
-    /// The instruction files in one folder.
-    pub fn instructions_in(&self, dir: &Path) -> Vec<Instructions> {
-        let names: &[&str] = if self.claude {
-            &["AGENTS.md", "CLAUDE.md", ".claude/CLAUDE.md"]
+    /// The instruction files in one folder of the project, and what was left out of them.
+    pub fn instructions_in(&self, dir: &Path) -> (Vec<Instructions>, Vec<String>) {
+        let (shared, local): (&[&str], &[&str]) = if self.sources.claude {
+            (
+                &["AGENTS.md", "CLAUDE.md", ".claude/CLAUDE.md"],
+                &["AGENTS.local.md", "CLAUDE.local.md"],
+            )
         } else {
-            &["AGENTS.md"]
+            (&["AGENTS.md"], &["AGENTS.local.md"])
         };
-        // They usually say the same, so one is enough.
-        let shared = names.iter().find_map(|name| Instructions::read(&dir.join(name)));
-        let local: &[&str] = if self.claude {
-            &["AGENTS.local.md", "CLAUDE.local.md"]
-        } else {
-            &["AGENTS.local.md"]
-        };
-        let local = local.iter().find_map(|name| Instructions::read(&dir.join(name)));
-        shared.into_iter().chain(local).collect()
+        let mut reader = Reader { fence: self.fence.as_deref(), warnings: Vec::new() };
+        // They usually say the same, so one of each is enough.
+        let found = [shared, local]
+            .into_iter()
+            .filter_map(|names| names.iter().find_map(|name| reader.instructions(&dir.join(name))));
+        (found.collect(), reader.warnings)
     }
 
     fn load_skills(&mut self, dir: &Path) {
@@ -260,26 +276,53 @@ impl Resources {
     }
 }
 
-impl Instructions {
-    fn read(path: &Path) -> Option<Self> {
-        let text = std::fs::read_to_string(path).ok()?;
-        let text = include(text.trim_start_matches('\u{feff}'), path.parent()?, 0);
-        let text = text.trim().to_owned();
-        (!text.is_empty()).then(|| Self { path: path.to_owned(), text })
-    }
+/// Reads instructions together with the files that they include.
+#[derive(Default)]
+struct Reader<'a> {
+    /// No file outside of this folder is read, also not through a link. Otherwise a project could
+    /// put the user's private files in front of the model.
+    fence: Option<&'a Path>,
+    warnings: Vec<String>,
 }
 
-/// Replaces lines that consist of `@path` with the content of that file.
-fn include(text: &str, dir: &Path, depth: usize) -> String {
-    let lines = text.lines().map(|line| {
-        let name = line.trim().strip_prefix('@').filter(|name| !name.contains(char::is_whitespace));
-        let path = name.filter(|_| depth < 5).map(|name| paths::resolve(dir, name));
-        path.and_then(|path| {
-            Some(include(&std::fs::read_to_string(&path).ok()?, path.parent()?, depth + 1))
-        })
-        .unwrap_or_else(|| line.to_owned())
-    });
-    lines.collect::<Vec<_>>().join("\n")
+impl Reader<'_> {
+    fn instructions(&mut self, path: &Path) -> Option<Instructions> {
+        let text = self.read(path)?;
+        let text = self.include(text.trim_start_matches('\u{feff}'), path.parent()?, 0);
+        let text = text.trim().to_owned();
+        (!text.is_empty()).then(|| Instructions { path: path.to_owned(), text })
+    }
+
+    fn read(&mut self, path: &Path) -> Option<String> {
+        let is_outside = |root: &Path| {
+            paths::is_foreign(path, root) || !paths::is_inside(&paths::real_path(path), root)
+        };
+        if self.fence.is_some_and(is_outside) {
+            if self.fence.is_some_and(|root| paths::is_foreign(path, root)) || path.exists() {
+                self.warnings.push(format!(
+                    "The project's instructions wanted to include {}. That is outside of the project, so it was left out. `vh trust` allows it.",
+                    paths::tilde(path)
+                ));
+            }
+            return None;
+        }
+        std::fs::read_to_string(path).ok()
+    }
+
+    /// Replaces lines that consist of `@path` with the content of that file.
+    fn include(&mut self, text: &str, dir: &Path, depth: usize) -> String {
+        let lines = text.lines().map(|line| {
+            let name = line.trim().strip_prefix('@');
+            let name = name.filter(|name| depth < 5 && !name.contains(char::is_whitespace));
+            let path = name.map(|name| paths::resolve(dir, name));
+            path.and_then(|path| {
+                let text = self.read(&path)?;
+                Some(self.include(&text, path.parent()?, depth + 1))
+            })
+            .unwrap_or_else(|| line.to_owned())
+        });
+        lines.collect::<Vec<_>>().join("\n")
+    }
 }
 
 fn list(dir: &Path) -> Vec<PathBuf> {
@@ -446,7 +489,8 @@ mod tests {
         write(&project, "extra.md", "included");
         write(&cwd, "AGENTS.md", "sub");
 
-        let resources = Resources::load(&home, &cwd, false, true);
+        let sources = Sources { instructions: true, ..Sources::default() };
+        let resources = Resources::load(&home, &cwd, sources);
         let texts: Vec<&str> = resources.instructions.iter().map(|i| i.text.as_str()).collect();
         assert_eq!(texts, ["from the user", "root\nincluded\n@missing.md", "sub"]);
         assert_eq!(resources.skills.len(), 1);
@@ -467,7 +511,56 @@ mod tests {
             "{skill}"
         );
         assert_eq!(expand("unknown", ""), None);
-        assert!(Resources::load(&home, &cwd, false, false).instructions.is_empty());
+        assert!(Resources::load(&home, &cwd, Sources::default()).instructions.is_empty());
+    }
+
+    #[test]
+    fn a_project_cannot_include_files_from_elsewhere_without_trust() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home(dir.path().join("home"));
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(project.join(".git")).unwrap();
+        write(dir.path(), "private", "secret");
+        write(dir.path(), "home/AGENTS.md", "@../private");
+        write(&project, "sub/AGENTS.md", "@../inner.md\n@../../private\n@../../missing");
+        write(&project, "inner.md", "inner");
+
+        let mut sources = Sources { instructions: true, ..Sources::default() };
+        let cwd = project.join("sub");
+        let load = |sources| {
+            let resources = Resources::load(&home, &cwd, sources);
+            let texts = resources.instructions.into_iter().map(|file| file.text);
+            (texts.collect::<Vec<_>>(), resources.warnings)
+        };
+        let (texts, warnings) = load(sources);
+        assert_eq!(texts, ["secret", "inner\n@../../private\n@../../missing"]);
+        assert_eq!(warnings.len(), 1);
+        assert!(
+            warnings[0].contains("private") && warnings[0].contains("vh trust"),
+            "{warnings:?}"
+        );
+        if cfg!(windows) {
+            write(&project, "AGENTS.md", "@//server/share/x");
+            assert_eq!(load(sources).1.len(), 2);
+            std::fs::remove_file(project.join("AGENTS.md")).unwrap();
+        }
+        sources.trusted = true;
+        let (texts, warnings) = load(sources);
+        assert_eq!(texts, ["secret", "inner\nsecret\n@../../missing"]);
+        assert!(warnings.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_is_no_way_around_that() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(project.join(".git")).unwrap();
+        write(dir.path(), "private", "secret");
+        std::os::unix::fs::symlink(dir.path().join("private"), project.join("AGENTS.md")).unwrap();
+        let sources = Sources { instructions: true, ..Sources::default() };
+        let resources = Resources::load(&Home(dir.path().join("home")), &project, sources);
+        assert!(resources.instructions.is_empty() && resources.warnings.len() == 1);
     }
 
     #[test]

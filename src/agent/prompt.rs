@@ -25,6 +25,8 @@ pub struct Facts<'a> {
     /// Whether to list the agent types and skills.
     pub agents: bool,
     pub skills: bool,
+    /// What git would do here that the user has not agreed to.
+    pub git_risk: Option<String>,
     /// What MCP servers and extensions have to say.
     pub more: Vec<String>,
 }
@@ -70,7 +72,13 @@ async fn environment(facts: &Facts<'_>) -> String {
     for dir in facts.extra_dirs {
         lines.push(format!("Also open: {}", dir.display()));
     }
-    lines.push(format!("Git: {}", git_state(facts.cwd).await));
+    let git = match &facts.git_risk {
+        Some(risk) => format!(
+            "not looked at, because this is a repository that {risk}, and the user has not agreed to that"
+        ),
+        None => git_state(facts.cwd).await,
+    };
+    lines.push(format!("Git: {git}"));
     lines.push(format!("System: {os} ({})", std::env::consts::ARCH));
     lines.push(format!("Shell: {shell}"));
     lines.push(format!("Date: {}", jiff::ZonedDateTime::now().date()));
@@ -162,6 +170,7 @@ mod tests {
             resources: &resources,
             agents: false,
             skills: true,
+            git_risk: None,
             more: vec!["<extra/>".into()],
         };
         let text = context_message(&facts).await;

@@ -214,7 +214,9 @@ fn proposed(name: &str, input: &Value, cwd: &Path) -> Vec<Value> {
     let shown = path.to_string_lossy();
     match name {
         "write" => {
-            let old = std::fs::read_to_string(&path).ok();
+            // Nobody has agreed to contact another computer yet.
+            let is_near = !paths::is_foreign(&path, cwd);
+            let old = is_near.then(|| std::fs::read_to_string(&path).ok()).flatten();
             vec![diff(&shown, old.as_deref(), text_arg(input, "content"))]
         }
         "edit" => {

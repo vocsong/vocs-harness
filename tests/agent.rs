@@ -320,6 +320,26 @@ async fn claude_code_hooks_can_block_and_add() {
 }
 
 #[tokio::test]
+async fn a_hook_can_answer_for_the_user_but_not_against_a_rule() {
+    let world = World::new([
+        Reply::new([bash("touch one")]),
+        Reply::new([bash("touch two")]),
+        Reply::text("done"),
+    ])
+    .await;
+    let answer = json!({"hookSpecificOutput": {"permissionDecision": "allow"}}).to_string();
+    let hook = json!({"type": "command", "command": format!("echo '{answer}'")});
+    let world = world
+        .set("hooks", json!({"PreToolUse": [{"hooks": [hook]}]}))
+        .set("permissions", json!({"ask": ["Bash(touch two)"]}));
+    let person = Person::will_say([Approval::Decline { feedback: None, stop: false }]);
+    let agent = world.agent_with(&person, Mode::Default).await;
+    agent.prompt("go").await;
+    assert_eq!(person.asked(), ["touch two"]);
+    assert!(world.path("one").exists() && !world.path("two").exists());
+}
+
+#[tokio::test]
 async fn rewinding_restores_files_unless_someone_else_changed_them() {
     let world = World::new([
         Reply::new([write_call("a.txt", "agent 1\n"), write_call("new.txt", "agent\n")]),

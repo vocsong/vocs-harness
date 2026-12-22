@@ -97,6 +97,12 @@ impl Rule {
         self.spec.is_none() && self.covers(tool)
     }
 
+    /// Whether the rule is about certain files. One without a pattern is about the tools for files,
+    /// not about every command.
+    pub fn is_about_files(&self) -> bool {
+        self.paths.is_some()
+    }
+
     pub fn matches_path(&self, tool: &str, path: &Path) -> bool {
         self.covers(tool)
             && match &self.paths {
@@ -143,12 +149,14 @@ impl Rule {
         let Some(spec) = self.spec.as_deref() else {
             return true;
         };
+        let is_meant = |command: &Command| {
+            [command.line(), command.innermost().line(), command.bare().line()]
+                .iter()
+                .any(|line| matches_line(spec, line))
+        };
         matches_line(spec, text.trim())
-            || Script::fragments(text).iter().any(|command| {
-                [command.line(), command.innermost().line()]
-                    .iter()
-                    .any(|line| matches_line(spec, line))
-            })
+            || Script::parse(text).commands.iter().any(is_meant)
+            || Script::pieces(text).iter().any(is_meant)
     }
 
     /// Whether the rule allows a command line that is exactly what it says.
@@ -230,9 +238,10 @@ fn path_globs(spec: &str, base: &Base) -> Result<GlobSet, String> {
         _ => format!("{}/{pattern}", escape(root)),
     };
     let mut globs = GlobSetBuilder::new();
-    // A rule for a folder covers what is inside it.
-    for glob in [full.clone(), format!("{full}/**")] {
-        let glob = GlobBuilder::new(&glob)
+    // A rule for a folder covers what is inside it, and one for all of that covers the folder.
+    let folder = full.strip_suffix("/**").or_else(|| full.strip_suffix("/*")).unwrap_or(&full);
+    for glob in [folder, &full, &format!("{full}/**")] {
+        let glob = GlobBuilder::new(glob)
             .literal_separator(true)
             .case_insensitive(cfg!(windows))
             .backslash_escape(true)
@@ -308,10 +317,14 @@ mod tests {
             "bash -c 'rm x'",
             "find . | xargs rm",
             "if true; then rm x; fi",
+            "/bin/rm x",
+            "{rm,-rf,x}",
+            "rm$IFS-rf${IFS}x",
         ] {
             assert!(deny.forbids_script(text), "{text}");
         }
         assert!(!deny.forbids_script("ls && echo warm"));
+        assert!(rule("Bash(git push:*)").forbids_script("git -C . push"));
     }
 
     #[test]
@@ -325,6 +338,10 @@ mod tests {
         assert!(rule("Read(./.env)").matches_path("grep", &base.cwd.join(".env")));
         assert!(!rule("Read(./.env)").matches_path("read", &base.cwd.join("deep/.env")));
         assert!(rule("Read(secrets)").matches_path("read", &base.cwd.join("secrets/a/b")));
+        for text in ["Read(./secrets/**)", "Read(secrets/*)"] {
+            assert!(rule(text).matches_path("read", &base.cwd.join("secrets")), "{text}");
+            assert!(!rule(text).matches_path("read", &base.cwd.join("secrets.txt")), "{text}");
+        }
         assert!(rule("Read(~/.ssh/**)").matches_path("read", &paths::user_home().join(".ssh/id")));
         assert!(rule("Read").matches_path("glob", &inside));
         assert!(!rule("Read").matches_path("edit", &inside));

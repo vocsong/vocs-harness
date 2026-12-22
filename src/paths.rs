@@ -1,6 +1,11 @@
 //! Where things live, and how a path from a model or a shell becomes a real one.
 
-use std::path::{Component, Path, PathBuf};
+use std::{
+    ffi::OsStr,
+    path::{Component, Path, PathBuf, Prefix},
+};
+
+use globset::GlobBuilder;
 
 /// The folder with the user's settings, sessions and extensions.
 #[derive(Debug, Clone)]
@@ -54,16 +59,87 @@ pub fn encode_path(path: &Path) -> String {
 ///
 /// Expands `~`, drops a leading `@`, and on Windows also accepts Git Bash paths such as `/c/dir`.
 pub fn resolve(cwd: &Path, path: &str) -> PathBuf {
+    normalize(&cwd.join(expand(path)))
+}
+
+/// Whether the folder that a path is used in decides where it leads.
+pub fn is_relative(path: &str) -> bool {
+    !expand(path).has_root()
+}
+
+/// Everywhere that a path in a command can lead: usually one place. But `link/..` is another folder
+/// for the system than for a shell, which only looks at the names, and `*` stands for many files.
+pub fn targets(dir: &Path, path: &str) -> Vec<PathBuf> {
+    let full = dir.join(expand(path));
+    let mut found = vec![normalize(&full)];
+    if is_foreign(&full, dir) {
+        return found;
+    }
+    if full.components().any(|part| part == Component::ParentDir) {
+        let mut place = PathBuf::new();
+        for part in full.components() {
+            match part {
+                Component::ParentDir => {
+                    place = real_path(&place);
+                    place.pop();
+                }
+                part => place.push(part),
+            }
+        }
+        found.push(place);
+    }
+    if path.contains(['*', '?', '[']) {
+        let matches: Vec<PathBuf> = found.iter().flat_map(|path| expand_pattern(path)).collect();
+        found.extend(matches);
+    }
+    found.dedup();
+    found
+}
+
+/// The files that match a path with `*`, `?` or `[…]` in it, as a shell sees it. Not more than a
+/// thousand.
+fn expand_pattern(path: &Path) -> Vec<PathBuf> {
+    let mut found = vec![PathBuf::new()];
+    for part in path.components() {
+        let name = part.as_os_str().to_string_lossy();
+        let is_pattern = matches!(part, Component::Normal(_)) && name.contains(['*', '?', '[']);
+        let glob = GlobBuilder::new(&name).case_insensitive(cfg!(windows)).build();
+        let Some(glob) = glob.ok().filter(|_| is_pattern).map(|glob| glob.compile_matcher()) else {
+            found.iter_mut().for_each(|path| path.push(part));
+            continue;
+        };
+        found = found
+            .iter()
+            .flat_map(|dir| std::fs::read_dir(dir).into_iter().flatten().flatten())
+            .filter(|entry| {
+                let file = entry.file_name();
+                // Patterns leave hidden files out, unless they start with a dot themselves.
+                let is_hidden = file.to_string_lossy().starts_with('.');
+                (!is_hidden || name.starts_with('.')) && glob.is_match(&file)
+            })
+            .map(|entry| entry.path())
+            .take(1000)
+            .collect();
+    }
+    found
+}
+
+fn expand(path: &str) -> PathBuf {
     let path = path.trim();
     let path = path.strip_prefix('@').unwrap_or(path);
-    let expanded = if path == "~" {
-        user_home()
-    } else if let Some(rest) = path.strip_prefix("~/").or_else(|| path.strip_prefix(r"~\")) {
-        user_home().join(rest)
-    } else {
-        from_msys(path).unwrap_or_else(|| PathBuf::from(path))
-    };
-    normalize(&cwd.join(expanded))
+    if path == "~" {
+        return user_home();
+    }
+    if let Some(rest) = path.strip_prefix("~/").or_else(|| path.strip_prefix(r"~\")) {
+        return user_home().join(rest);
+    }
+    if cfg!(windows)
+        && let Some(rest) = path.strip_prefix(r"\??\").or_else(|| path.strip_prefix("/??/"))
+    {
+        // Another way to write `\\?\`.
+        return PathBuf::from(format!(r"\\?\{rest}"));
+    }
+    from_msys(path).unwrap_or_else(|| PathBuf::from(path))
 }
 
 /// Converts `/c/dir` to `C:\dir` on Windows.
@@ -82,8 +158,12 @@ fn from_msys(path: &str) -> Option<PathBuf> {
     Some(PathBuf::from(format!(r"{}:\{tail}", drive.to_ascii_uppercase())))
 }
 
-/// Removes `.` and `..` without touching the file system.
+/// Removes `.` and `..` without touching the file system, and what Windows ignores in names.
 pub fn normalize(path: &Path) -> PathBuf {
+    let is_literal = matches!(
+        path.components().next(),
+        Some(Component::Prefix(prefix)) if prefix.kind().is_verbatim()
+    );
     let mut out = PathBuf::new();
     for component in path.components() {
         match component {
@@ -95,10 +175,35 @@ pub fn normalize(path: &Path) -> PathBuf {
                     out.push("..");
                 }
             }
+            Component::Normal(name) if cfg!(windows) && !is_literal => out.push(plain_name(name)),
             other => out.push(other),
         }
     }
     out
+}
+
+/// For Windows, `a.txt.`, `a.txt ` and `a.txt::$DATA` are all names of `a.txt`.
+fn plain_name(name: &OsStr) -> &OsStr {
+    let plain = name.to_str().and_then(|text| text.split(':').next());
+    let plain = plain.map(|text| text.trim_end_matches(['.', ' ']));
+    plain.filter(|text| !text.is_empty()).map_or(name, OsStr::new)
+}
+
+/// Whether a path leads to another computer or to a device, seen from the folder `from`. Only
+/// Windows has such paths. Merely looking at one signs in there with the user's password hash.
+pub fn is_foreign(path: &Path, from: &Path) -> bool {
+    let place = |path: &Path| match path.components().next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::Disk(_) | Prefix::VerbatimDisk(_) => None,
+            Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
+                Some(Path::new(server).join(share).to_string_lossy().to_lowercase())
+            }
+            _ => Some(prefix.as_os_str().to_string_lossy().to_lowercase()),
+        },
+        _ => None,
+    };
+    let there = place(path);
+    there.is_some() && there != place(from)
 }
 
 /// Resolves symlinks in the part of `path` that exists, so a link cannot hide where a write goes.
@@ -127,6 +232,7 @@ pub fn strip_verbatim(path: &Path) -> PathBuf {
     let text = path.to_string_lossy();
     match text.strip_prefix(r"\\?\") {
         Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
+        Some(rest) if rest.starts_with(r"UNC\") => PathBuf::from(format!(r"\{}", &rest[3..])),
         _ => path.to_owned(),
     }
 }
@@ -212,6 +318,85 @@ mod tests {
         assert_eq!(resolve(cwd, "/c"), Path::new(r"C:\"));
         assert_eq!(resolve(cwd, "/cat/x"), Path::new(r"D:\cat\x"));
         assert!(is_inside(Path::new(r"c:\Users\Me\a"), Path::new(r"C:\users\me")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn knows_the_other_names_of_a_file_on_windows() {
+        let cwd = Path::new(r"D:\work");
+        for name in [".env.", ".env ", ".env. .", ".env::$DATA", ".env:x", "./.env", "a:b/../.env"]
+        {
+            assert_eq!(
+                resolve(cwd, &format!("x/../{name}/.")),
+                Path::new(r"D:\work\.env"),
+                "{name}"
+            );
+        }
+        assert_eq!(resolve(cwd, ".git./config"), Path::new(r"D:\work\.git\config"));
+        assert_eq!(resolve(cwd, r"\\?\D:\work\a."), Path::new(r"\\?\D:\work\a."));
+        assert_eq!(resolve(cwd, "..."), Path::new(r"D:\work\..."));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn recognises_other_computers_and_devices() {
+        let cwd = Path::new(r"D:\work");
+        for path in [
+            "//server/share/x",
+            r"\\server\share\x",
+            r"\\?\UNC\server\share\x",
+            r"\??\UNC\server\share\x",
+            r"\\.\pipe\x",
+            r"\\?\GLOBALROOT\x",
+            "@//server/share",
+        ] {
+            assert!(is_foreign(&resolve(cwd, path), cwd), "{path}");
+        }
+        for path in ["x", "/c/x", r"C:\x", r"\\?\C:\x", "/x"] {
+            assert!(!is_foreign(&resolve(cwd, path), cwd), "{path}");
+        }
+        let share = Path::new(r"\\Server\share\work");
+        assert!(!is_foreign(&resolve(share, "../x"), share));
+        assert!(!is_foreign(Path::new(r"\\?\UNC\server\Share\x"), share));
+        assert!(is_foreign(Path::new(r"\\server\other\x"), share));
+        assert_eq!(
+            strip_verbatim(Path::new(r"\\?\UNC\server\share\x")),
+            Path::new(r"\\server\share\x")
+        );
+    }
+
+    #[test]
+    fn a_pattern_stands_for_the_files_that_match() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = real_path(dir.path());
+        for name in ["a/x.rs", "a/y.rs", "b/x.rs", "b/.env"] {
+            std::fs::create_dir_all(root.join(name).parent().unwrap()).unwrap();
+            std::fs::write(root.join(name), "").unwrap();
+        }
+        let names = |path: &str| {
+            let mut found: Vec<String> =
+                targets(&root, path)[1..].iter().map(|path| display(path, &root)).collect();
+            found.sort();
+            found
+        };
+        assert_eq!(names("*/x.rs"), ["a/x.rs", "b/x.rs"]);
+        assert_eq!(names("[!b]/*"), ["a/x.rs", "a/y.rs"]);
+        assert_eq!(names("b/*"), ["b/x.rs"]);
+        assert_eq!(names("b/.e*"), ["b/.env"]);
+        assert_eq!(names("a/x.rs"), Vec::<String>::new());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_makes_two_dots_ambiguous() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = real_path(dir.path());
+        std::fs::create_dir_all(root.join("elsewhere/deep")).unwrap();
+        std::fs::create_dir(root.join("work")).unwrap();
+        std::os::unix::fs::symlink(root.join("elsewhere/deep"), root.join("work/link")).unwrap();
+        let found = targets(&root.join("work"), "link/../x");
+        assert_eq!(found, [root.join("work/x"), root.join("elsewhere/x")]);
+        assert_eq!(targets(&root.join("work"), "a/../x"), [root.join("work/x")]);
     }
 
     #[test]

@@ -33,7 +33,7 @@ pub use self::events::{
     PlanReview, Question, Scope, Unattended, UserInput,
 };
 pub use self::history::past;
-use self::resources::{AgentKind, Resources};
+use self::resources::{AgentKind, Resources, Sources};
 use crate::{
     checkpoints::{self, Change, Files},
     config::{self, Loaded, Settings},
@@ -140,7 +140,7 @@ pub(crate) struct Shared {
     mcp: Option<Arc<Servers>>,
     extensions: Arc<Extensions>,
     policy: RetryPolicy,
-    no_instructions: bool,
+    sources: Sources,
     /// Limits how many subagents run at once, and how many there can be.
     slots: Arc<Semaphore>,
     subagents: AtomicUsize,
@@ -338,10 +338,14 @@ impl Agent {
             .filter(|mode| matches!(mode, Mode::Default | Mode::AcceptEdits | Mode::Plan));
         let mode = options.mode.or(old_mode).or(settings.permission_mode).unwrap_or_default();
 
-        let engine = Engine::new(base, &extra_dirs, rules, mode);
+        let engine = Engine::new(base, &extra_dirs, rules, mode, trusted);
         let logs = options.home.join("logs").join(&options.session.id()[..12]);
-        let claude = settings.compat.claude != Some(false);
-        let resources = Resources::load(&options.home, &cwd, claude, !options.no_instructions);
+        let sources = Sources {
+            claude: settings.compat.claude != Some(false),
+            instructions: !options.no_instructions,
+            trusted,
+        };
+        let resources = Resources::load(&options.home, &cwd, sources);
         warnings.extend(resources.warnings.iter().cloned());
         engine.add_readable(&options.home.join("logs"));
         engine.add_readable(&options.home.join("docs"));
@@ -381,7 +385,7 @@ impl Agent {
             extensions,
             extra_tools: options.extra_tools,
             mcp: (!servers.list.is_empty()).then(|| Arc::new(servers)),
-            no_instructions: options.no_instructions,
+            sources,
             home: options.home,
             registry,
             shell,
@@ -920,9 +924,7 @@ impl Agent {
             return Err("the agent is working".into());
         }
         let shared = &self.inner.shared;
-        let claude = shared.settings.compat.claude != Some(false);
-        let resources =
-            Resources::load(&shared.home, &self.inner.cwd, claude, !shared.no_instructions);
+        let resources = Resources::load(&shared.home, &self.inner.cwd, shared.sources);
         for skill in &resources.skills {
             self.inner.engine.add_readable(skill.path.parent().unwrap_or(&skill.path));
         }

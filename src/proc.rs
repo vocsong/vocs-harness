@@ -102,6 +102,7 @@ impl Shell {
 }
 
 /// Finds a program on `PATH`. On Windows this includes `.cmd` files, which is how npm installs them.
+/// Relative folders do not count, because a project could have a program of its own there.
 pub fn which(name: &str) -> Option<PathBuf> {
     let has_dir = name.contains(['/', '\\']);
     let extensions: &[&str] = if !cfg!(windows) || Path::new(name).extension().is_some() {
@@ -112,7 +113,7 @@ pub fn which(name: &str) -> Option<PathBuf> {
     let dirs = if has_dir {
         vec![PathBuf::new()]
     } else {
-        std::env::split_paths(&std::env::var_os("PATH")?).collect()
+        std::env::split_paths(&std::env::var_os("PATH")?).filter(|dir| dir.is_absolute()).collect()
     };
     dirs.iter()
         .flat_map(|dir| extensions.iter().map(move |ext| dir.join(format!("{name}{ext}"))))

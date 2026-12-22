@@ -285,10 +285,11 @@ impl Inner {
         let title = tool.title(&call.input, &self.cwd);
         let ask = match (self.engine.check(&name, &access), verdict.permission) {
             (Decision::Deny(reason), _) => return Err(reason.into()),
-            (Decision::Ask(_), Some(Permission::Allow)) => None,
+            // A hook can answer for the user, unless a rule says that the user wants to be asked.
+            (Decision::Ask(ask), Some(Permission::Allow)) if !ask.by_rule => None,
             (Decision::Ask(ask), _) => Some(ask),
             (Decision::Allow, Some(Permission::Ask)) => {
-                Some(Ask { reason: "was held back by a hook".into(), suggestions: Vec::new() })
+                Some(Ask::new("was held back by a hook", None))
             }
             (Decision::Allow, _) => None,
         };

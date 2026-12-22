@@ -23,6 +23,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     checkpoints::Files,
+    paths,
     permissions::{Access, rules::canonical_tool},
     proc::Shell,
     types::{ResultContent, ToolSpec},
@@ -139,7 +140,11 @@ pub fn preview(name: &str, input: &Value, cwd: &Path) -> Option<Result<Value, St
     if !matches!(name, "write" | "edit") {
         return None;
     }
-    let path = crate::paths::resolve(cwd, text_arg(input, "path"));
+    let path = paths::resolve(cwd, text_arg(input, "path"));
+    if paths::is_foreign(&path, cwd) {
+        // Nobody has agreed to contact another computer yet.
+        return None;
+    }
     let old = std::fs::read(&path).ok();
     let before = String::from_utf8_lossy(old.as_deref().unwrap_or_default());
     let after = if name == "write" {
@@ -253,6 +258,10 @@ mod tests {
         let wrong = json!({"path": "a.txt", "edits": [{"oldText": "nine", "newText": "9"}]});
         assert!(preview("edit", &wrong, &f.cx.cwd).unwrap().is_err());
         assert_eq!(preview("read", &wrong, &f.cx.cwd), None);
+        if cfg!(windows) {
+            let far = json!({"path": "//server/share/x", "content": "x"});
+            assert_eq!(preview("write", &far, &f.cx.cwd), None);
+        }
     }
 
     #[tokio::test]

@@ -190,20 +190,6 @@ impl State {
     }
 }
 
-/// The branch that is checked out in a project, or the start of the commit.
-pub fn branch(root: &Path) -> Option<String> {
-    let git = root.join(".git");
-    let dir = match std::fs::read_to_string(&git) {
-        // In a worktree this is a file that names the real folder.
-        Ok(text) => root.join(text.trim().strip_prefix("gitdir: ")?),
-        Err(_) => git,
-    };
-    let head = std::fs::read_to_string(dir.join("HEAD")).ok()?;
-    let head = head.trim();
-    let branch = head.strip_prefix("ref: refs/heads/").map(str::to_owned);
-    branch.or_else(|| Some(head.get(..8)?.to_owned()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -270,19 +256,5 @@ mod tests {
             ]
         );
         assert!(texts(&state, 30).iter().all(|line| line.chars().count() <= 30));
-    }
-
-    #[test]
-    fn branches_are_found_in_checkouts_and_worktrees() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        assert_eq!(branch(root), None);
-        std::fs::create_dir_all(root.join(".git/worktrees/w")).unwrap();
-        std::fs::write(root.join(".git/HEAD"), "ref: refs/heads/feat/x\n").unwrap();
-        assert_eq!(branch(root).as_deref(), Some("feat/x"));
-        std::fs::write(root.join(".git/worktrees/w/HEAD"), "0123456789abcdef\n").unwrap();
-        std::fs::create_dir(root.join("w")).unwrap();
-        std::fs::write(root.join("w/.git"), "gitdir: ../.git/worktrees/w\n").unwrap();
-        assert_eq!(branch(&root.join("w")).as_deref(), Some("01234567"));
     }
 }

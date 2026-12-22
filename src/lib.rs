@@ -5,6 +5,7 @@ pub mod checkpoints;
 pub mod cli;
 pub mod config;
 pub mod extensions;
+pub mod git;
 pub mod hooks;
 pub mod jsonrpc;
 pub mod mcp;

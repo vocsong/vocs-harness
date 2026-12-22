@@ -152,7 +152,8 @@ sees what the earlier ones changed.
 
 - A `tool_call` hook that fails, or gives no answer within 60 seconds, blocks the call, because it
   could be a guard. Time in which it asks the user something does not count.
-- `permission: "allow"` skips the question to the user, but not a `deny` rule and not plan mode.
+- `permission: "allow"` skips the question to the user, but not a `deny` or `ask` rule and not plan
+  mode.
 - The `tool_call` and `tool_result` hooks also run for the calls of subagents.
 
 ### Events

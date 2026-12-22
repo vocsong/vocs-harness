@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 use super::{ConfigAction, say};
 use crate::{
-    agent::resources::Resources,
+    agent::resources::{Resources, Sources},
     config::{self, Settings, Trust},
     paths::{self, Home},
     proc::{Shell, which},
@@ -365,7 +365,12 @@ pub fn doctor() -> anyhow::Result<u8> {
     for warning in &loaded.warnings {
         line(false, "settings", warning.clone());
     }
-    let resources = Resources::load(&home, &cwd, settings.compat.claude != Some(false), true);
+    let sources = Sources {
+        claude: settings.compat.claude != Some(false),
+        instructions: true,
+        trusted: loaded.trusted,
+    };
+    let resources = Resources::load(&home, &cwd, sources);
     for warning in &resources.warnings {
         line(false, "resources", warning.clone());
     }
@@ -390,7 +395,7 @@ pub fn doctor() -> anyhow::Result<u8> {
         match (loaded.trusted, loaded.needs_trust) {
             (true, _) => "trusted".into(),
             (false, true) => {
-                "has its own hooks, servers or rules, which are off until you run `vh trust`".into()
+                "has settings of its own, which are off until you run `vh trust`".into()
             }
             (false, false) => "has no settings that need trust".into(),
         },

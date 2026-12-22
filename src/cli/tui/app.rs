@@ -26,7 +26,7 @@ use super::{
     menu::Menu,
     pickers::Picker,
     prompts,
-    status::{self, Activity, PULSE, State, pulse},
+    status::{Activity, PULSE, State, pulse},
     terminal::{self, Input},
     text::{ACCENT, Color, DIM, Line, PLAIN, tidy},
     tree::draft,
@@ -38,6 +38,7 @@ use crate::{
     },
     cli::{RunArgs, input::attach, setup::Setup},
     config::KeyList,
+    git,
     paths::{self, Home},
     permissions::Mode,
     provider::anthropic::LOGIN_HELP,
@@ -201,7 +202,7 @@ impl App {
         let history = prompts::load(&begin.home, &begin.cwd);
         let state = State {
             folder: begin.cwd.clone(),
-            branch: status::branch(&paths::project_root(&begin.cwd)),
+            branch: git::branch(&begin.cwd),
             model: "starting…".into(),
             ..State::default()
         };
@@ -385,7 +386,7 @@ impl App {
         self.activity = None;
         self.queue = (Vec::new(), Vec::new());
         self.put_back(unsent);
-        self.state.branch = status::branch(&paths::project_root(&self.begin.cwd));
+        self.state.branch = git::branch(&self.begin.cwd);
         if let Outcome::Refused { reason } = outcome {
             self.take_back(reason);
         }

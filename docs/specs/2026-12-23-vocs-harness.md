@@ -42,6 +42,11 @@ native binary called `vh`.
     only the live area at the bottom is redrawn.
 15. **Machine interfaces.** `-p` (text, json, stream-json), `rpc` (JSONL, shaped like pi's) and `acp`
     (Agent Client Protocol, for Vocs Code, Zed and others).
+16. **A harmless command is one that is understood.** The check follows `cd` through a line, knows
+    what the shell makes of words, and asks when it cannot tell which file or program is meant.
+17. **Git settings need trust, too.** A repository can name programs that run on `git status`. The
+    harness reads those settings without git, and neither it nor a harmless command runs git there
+    until the user agrees. Instruction files of such a project cannot include files from outside.
 
 ## Behaviour
 
@@ -58,7 +63,7 @@ native binary called `vh`.
 | A9 | `Bash(git status:*)` is allowed | `git status && rm -rf x` still asks |
 | A10 | Plan mode | Edits and non-read-only commands are refused until the plan is approved |
 | A11 | A Claude Code `PreToolUse` hook that exits 2 | The call is blocked and its stderr reaches the model |
-| A12 | An untrusted project with hooks, MCP servers or allow rules | None of them take effect |
+| A12 | An untrusted project with hooks, MCP servers, allow rules or git settings that name programs | None of them take effect |
 | A13 | Files edited over several prompts | Rewinding to a prompt restores them, and skips files changed by someone else since |
 | A14 | A 429, 529 or a stream that dies half-way | The request is retried with backoff, and partial output is discarded |
 | A15 | A refusal, a cut-off reply or an empty reply | It is reported as such; no tool call from it runs |

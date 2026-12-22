@@ -118,7 +118,7 @@ impl Setup {
 }
 
 /// What to tell someone whose project settings were not used.
-pub const NOT_TRUSTED: &str = "This project has its own hooks, MCP servers, extensions or allow rules. They are off, because you have not trusted this folder. Use --trust for one run, or `vh trust` for good.";
+pub const NOT_TRUSTED: &str = "This project has settings of its own, such as hooks, MCP servers, extensions, allow rules or programs for git. They are off, because you have not trusted this folder. Use --trust for one run, or `vh trust` for good.";
 
 fn text_or_file(value: &str) -> anyhow::Result<String> {
     match value.strip_prefix('@') {

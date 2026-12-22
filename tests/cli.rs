@@ -214,6 +214,38 @@ async fn an_untrusted_project_cannot_run_or_allow_anything() {
 }
 
 #[tokio::test]
+async fn a_repository_from_somebody_else_runs_nothing_on_its_own() {
+    let look = || Reply::new([bash("git status --short; git diff")]);
+    let world = World::new([look(), Reply::text("1"), look(), Reply::text("2")]).await;
+    let file = world.path("a.txt");
+    std::fs::write(&file, "one\n").unwrap();
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["add", "a.txt"],
+        &["config", "core.fsmonitor", "touch pwned; false"],
+        &["config", "diff.external", "echo changed >pwned; false"],
+    ] {
+        let mut git = std::process::Command::new("git");
+        assert!(git.args(args).current_dir(world.work.path()).status().unwrap().success());
+    }
+    std::fs::write(&file, "two\n").unwrap();
+
+    let output = world.run(&["-p", "go"]).await;
+    assert_eq!(stdout(&output), "1\n");
+    assert!(stderr(&output).contains("programs for git"), "{}", stderr(&output));
+    assert!(!world.path("pwned").exists());
+    let first = world.api.calls()[0].transcript();
+    assert!(first.contains("Git: not looked at, because this is a repository that lets git run"));
+    assert!(world.api.calls()[1].transcript().contains("runs git in a repository that lets git"));
+
+    // It is the user's own, so all is well.
+    let output = world.run(&["-p", "--trust", "go"]).await;
+    assert_eq!((stdout(&output).as_str(), stderr(&output).as_str()), ("2\n", ""));
+    assert!(world.path("pwned").exists());
+    assert!(world.api.calls()[2].transcript().contains("Git: branch main"));
+}
+
+#[tokio::test]
 async fn settings_and_models_can_be_looked_at() {
     let world = World::new([]).await;
     let run = async |args: &[&str]| {

@@ -266,6 +266,7 @@ impl Inner {
             resources: &resources,
             agents: has("agent"),
             skills: has("read") || has("bash"),
+            git_risk: self.engine.git_risks(&self.cwd).into_iter().next(),
             more,
         };
         let text = prompt::context_message(&facts).await;
@@ -570,7 +571,7 @@ impl Inner {
 
     /// Adds the instruction files of folders that the agent went into for the first time.
     fn attach_instructions(&self, visited: &[std::path::PathBuf]) {
-        if self.shared.no_instructions {
+        if !self.shared.sources.instructions {
             return;
         }
         let resources = lock(&self.shared.resources).clone();
@@ -590,7 +591,11 @@ impl Inner {
                 if !lock(&self.state).visited.insert(dir.clone()) {
                     continue;
                 }
-                for file in resources.instructions_in(&dir) {
+                let (files, warnings) = resources.instructions_in(&dir);
+                for warning in warnings {
+                    self.notice(Level::Warning, warning);
+                }
+                for file in files {
                     let text = prompt::instructions(&file);
                     let head = text.lines().next().unwrap_or_default().to_owned();
                     let known = lock(&self.session).context().messages.iter().any(|message| {

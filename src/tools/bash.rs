@@ -16,6 +16,7 @@ use super::{
     parse, text_arg,
 };
 use crate::{
+    git,
     permissions::Access,
     proc::{Merged, Shell},
     types::ToolSpec,
@@ -124,7 +125,16 @@ fn start(command: &str, cx: &ToolContext) -> std::io::Result<Merged> {
         // Nobody is there to scroll or to type.
         .envs([("PAGER", "cat"), ("GIT_PAGER", "cat"), ("GIT_EDITOR", "true"), ("TERM", "dumb")])
         .envs([("GIT_TERMINAL_PROMPT", "0"), ("VH", "1")])
-        .envs(cx.env.iter());
+        .envs(cx.env.iter())
+        // With it, `cd` can lead elsewhere than it says.
+        .env_remove("CDPATH");
+    let access = Access::Shell { command: command.to_owned(), posix: cx.shell.is_posix() };
+    if access.is_read_only() && !git::is_bare(&cx.cwd) {
+        // It ran without a question, so a folder that somebody wrote must not get to run anything.
+        process.envs(git::strict_env(|name| {
+            cx.env.get(name).cloned().or_else(|| std::env::var(name).ok())
+        }));
+    }
     Merged::spawn(process)
 }
 
@@ -238,6 +248,18 @@ mod tests {
         let output = bash(&f, json!({"command": "ls; echo err >&2"})).await;
         assert_eq!((output.plain().as_str(), output.is_error), ("here.txt\nerr", false));
         assert_eq!(bash(&f, json!({"command": "true"})).await.plain(), "(no output)");
+    }
+
+    #[tokio::test]
+    async fn a_harmless_command_does_not_take_any_folder_for_a_repository() {
+        let f = fixture();
+        bash(&f, json!({"command": "git init -q --bare docs"})).await;
+        let look = "cd docs && git rev-parse --is-bare-repository";
+        let output = bash(&f, json!({"command": look})).await.plain();
+        assert!(output.contains("safe.bareRepository"), "{output}");
+        // This one needs approval, and then it works as usual.
+        let output = bash(&f, json!({"command": format!("({look})")})).await.plain();
+        assert_eq!(output, "true");
     }
 
     #[tokio::test]
