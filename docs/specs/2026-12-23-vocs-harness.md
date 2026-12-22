@@ -106,7 +106,7 @@ native binary called `vh`.
 - [x] S6
 - [x] S7
 - [x] S8
-- [ ] S9
+- [x] S9
 - [ ] S10
 
 ## Out of scope

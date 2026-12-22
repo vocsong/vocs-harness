@@ -368,7 +368,7 @@ pub fn plan_review(call_id: &str, plan: &str) -> Value {
 
 /// A question as a form with the field `answer`, and `answer_other` for the user's own words.
 pub fn form(question: &Question) -> Value {
-    let Question { question: words, options, multiple } = question;
+    let Question { question: words, options, multiple, .. } = question;
     let choices: Vec<Value> = options
         .iter()
         .map(|choice| {
@@ -390,8 +390,11 @@ pub fn form(question: &Question) -> Value {
         if *multiple {
             answer = json!({"type": "array", "title": words, "items": {"anyOf": choices}});
         }
-        let other = json!({"type": "string", "title": "Another answer"});
-        json!({"type": "object", "properties": {"answer": answer, "answer_other": other}})
+        let mut properties = json!({"answer": answer});
+        if !question.is_closed() {
+            properties["answer_other"] = json!({"type": "string", "title": "Another answer"});
+        }
+        json!({"type": "object", "properties": properties})
     };
     json!({"mode": "form", "message": "The agent has a question.", "requestedSchema": schema})
 }
@@ -668,11 +671,14 @@ mod tests {
         let mut question = Question {
             question: "Which one?".into(),
             options: vec![choice("a"), choice("b")],
-            multiple: false,
+            ..Default::default()
         };
         let shown = form(&question);
         let field = &shown["requestedSchema"]["properties"]["answer"];
         assert_eq!((&field["type"], &field["oneOf"][1]["const"]), (&json!("string"), &json!("b")));
+        assert!(shown["requestedSchema"]["properties"]["answer_other"].is_object());
+        question.closed = true;
+        assert!(form(&question)["requestedSchema"]["properties"]["answer_other"].is_null());
         question.multiple = true;
         let field = &form(&question)["requestedSchema"]["properties"]["answer"];
         assert_eq!(

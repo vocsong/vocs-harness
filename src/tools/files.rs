@@ -154,12 +154,13 @@ impl Tool for Read {
                 size(bytes.len())
             ));
         };
-        let mut text = show_lines(&text, args.offset.unwrap_or(1), args.limit);
-        if let (Ok(text), Some(note)) = (&mut text, note) {
-            text.push_str(&format!("\n\n[{note}]"));
-        }
-        match text {
-            Ok(text) => ToolOutput::text(text),
+        match show_lines(&text, args.offset.unwrap_or(1), args.limit) {
+            Ok((mut text, summary)) => {
+                if let Some(note) = note {
+                    text.push_str(&format!("\n\n[{note}]"));
+                }
+                ToolOutput::text(text).with_summary(summary)
+            }
             Err(error) => ToolOutput::error(error),
         }
     }
@@ -173,11 +174,11 @@ pub(super) fn size(bytes: usize) -> String {
     }
 }
 
-/// The requested lines, and what to do to see the rest.
-fn show_lines(text: &str, offset: usize, limit: Option<usize>) -> Result<String, String> {
+/// The requested lines, with what to do to see the rest, and how many they are.
+fn show_lines(text: &str, offset: usize, limit: Option<usize>) -> Result<(String, String), String> {
     let total = count_lines(text);
     if total == 0 {
-        return Ok("[The file is empty.]".into());
+        return Ok(("[The file is empty.]".into(), "empty".into()));
     }
     if offset > total {
         return Err(format!("There is no line {offset}: the file has {}.", plural(total, "line")));
@@ -186,8 +187,13 @@ fn show_lines(text: &str, offset: usize, limit: Option<usize>) -> Result<String,
     let wanted = limit.unwrap_or(usize::MAX);
     let part = output::head(&text[start..], wanted.min(MAX_LINES), MAX_BYTES);
     let last = offset + part.lines - 1;
-    if part.cut_line {
-        return Ok(format!(
+    let summary = if part.lines == total {
+        plural(total, "line")
+    } else {
+        format!("{} of {}", part.lines, plural(total, "line"))
+    };
+    let text = if part.cut_line {
+        format!(
             "{}\n\n[Line {offset} is longer than {} KB, so only its start is shown.{}]",
             part.text,
             MAX_BYTES / 1024,
@@ -196,16 +202,17 @@ fn show_lines(text: &str, offset: usize, limit: Option<usize>) -> Result<String,
             } else {
                 String::new()
             }
-        ));
-    }
-    if last == total {
-        return Ok(part.text);
-    }
-    Ok(format!(
-        "{}\n\n[Showing lines {offset}-{last} of {total}. Use offset={} to continue.]",
-        part.text,
-        last + 1
-    ))
+        )
+    } else if last == total {
+        part.text
+    } else {
+        format!(
+            "{}\n\n[Showing lines {offset}-{last} of {total}. Use offset={} to continue.]",
+            part.text,
+            last + 1
+        )
+    };
+    Ok((text, summary))
 }
 
 /// Decodes text, or returns `None` for a binary file. The note says what was lost.
@@ -249,7 +256,7 @@ fn list_dir(path: &Path, shown: &str) -> ToolOutput {
         })
         .collect();
     if names.is_empty() {
-        return ToolOutput::text(format!("[{shown} is an empty folder.]"));
+        return ToolOutput::text(format!("[{shown} is an empty folder.]")).with_summary("empty");
     }
     names.sort();
     let total = names.len();
@@ -258,7 +265,7 @@ fn list_dir(path: &Path, shown: &str) -> ToolOutput {
     if total > names.len() {
         text.push_str(&format!("\n\n[Showing 1000 of {total} entries.]"));
     }
-    ToolOutput::text(text)
+    ToolOutput::text(text).with_summary(plural(total, "entry"))
 }
 
 /// A file in the same folder whose name differs only in case or extension.
@@ -326,7 +333,8 @@ fn read_image(bytes: &[u8], kind: &str, path: &str, can_see: bool) -> ToolOutput
                 ResultContent::Image { source },
             ],
             ..ToolOutput::default()
-        },
+        }
+        .with_summary(format!("image, {}", size(bytes.len()))),
         Err(reason) => ToolOutput::error(format!("Cannot show {path}: {reason}.")),
     }
 }

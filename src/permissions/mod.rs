@@ -248,6 +248,11 @@ impl Engine {
         Ok(())
     }
 
+    /// The rules as they are now.
+    pub fn rules(&self) -> RuleSet {
+        lock(&self.rules).clone()
+    }
+
     pub fn in_workspace(&self, path: &Path) -> bool {
         let path = paths::real_path(path);
         self.workspace.iter().any(|root| paths::is_inside(&path, root))

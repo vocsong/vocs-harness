@@ -160,7 +160,7 @@ impl McpTool {
             ));
         }
         parts.extend(notes);
-        ToolOutput::text(parts.join("\n\n")).with_details(json!({"found": found.len()}))
+        ToolOutput::text(parts.join("\n\n")).with_summary(plural(found.len(), "tool"))
     }
 
     async fn call(

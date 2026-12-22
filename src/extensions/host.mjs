@@ -503,9 +503,11 @@ const DECORATION = `setWidget setFooter setHeader setTitle setTheme setWorkingMe
 function context(signal = undefined, said = undefined) {
   /** Asks the user. Gives `undefined` if there is no answer. */
   const ask = async (question, options, { signal: own, timeout } = {}) => {
+    // Extensions expect one of their options, not something else.
+    const closed = options.length > 0;
     const signals = [signal, own, timeout && AbortSignal.timeout(timeout)].filter(Boolean);
     try {
-      const params = { question, options };
+      const params = { question, options, closed };
       const { answer } = await request("ui/ask", params, AbortSignal.any(signals));
       return answer ?? undefined;
     } catch (error) {

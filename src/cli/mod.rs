@@ -8,6 +8,7 @@ mod mcp;
 mod print;
 mod rpc;
 mod setup;
+mod tui;
 
 use std::{
     io::{IsTerminal, Write},
@@ -274,7 +275,7 @@ async fn start(args: StartArgs) -> anyhow::Result<u8> {
     if args.print || !has_terminal || args.output_format != Format::Text {
         return print::run(&args).await;
     }
-    anyhow::bail!("the terminal interface is not there yet; use -p")
+    tui::run(&args).await
 }
 
 /// Writes a line to stdout. When nobody reads it any more, for example after `| head`, the program

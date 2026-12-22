@@ -250,7 +250,7 @@ pub enum Scope {
     Project,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Question {
     pub question: String,
     #[serde(default)]
@@ -258,6 +258,23 @@ pub struct Question {
     /// Several options can be chosen.
     #[serde(default)]
     pub multiple: bool,
+    /// Only the options are answers. Otherwise the user can answer in their own words, too.
+    #[serde(default)]
+    pub closed: bool,
+}
+
+impl Question {
+    /// Whether this can be the answer.
+    pub fn accepts(&self, answer: &str) -> bool {
+        let is_option = |answer: &str| self.options.iter().any(|option| option.label == answer);
+        !self.is_closed()
+            || is_option(answer)
+            || (self.multiple && answer.split(", ").all(is_option))
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed && !self.options.is_empty()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

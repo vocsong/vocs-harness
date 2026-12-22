@@ -1,0 +1,291 @@
+//! The interface of the real `vh` program in a pseudo-terminal, against the mock API.
+
+mod support;
+
+use std::time::Duration;
+
+use serde_json::json;
+use support::{Reply, call, program::World, terminal::Terminal, text};
+
+/// The interface is ready for a prompt.
+const READY: &str = "What should be done?";
+
+async fn start(world: &World, args: &[&str]) -> Terminal {
+    let terminal = Terminal::start(world, args);
+    terminal.wait_for(READY).await;
+    // Before the agent is ready, this says something else.
+    terminal.wait_for("Claude Opus").await;
+    terminal
+}
+
+#[tokio::test]
+async fn a_prompt_is_answered_and_the_session_goes_on_later() {
+    let world = World::new([
+        Reply::text("It has **two** parts:\n\n- one\n- two"),
+        Reply::text("The third one is new."),
+    ])
+    .await;
+    let mut vh = start(&world, &[]).await;
+    vh.send("how many parts are there?").await;
+    vh.wait_for("- two").await;
+    let screen = vh.screen();
+    assert!(screen.contains("> how many parts are there?"), "{screen}");
+    assert!(screen.contains("It has two parts:"), "Markdown is shown as text:\n{screen}");
+    vh.wait_until("the end of the reply", |screen| !screen.contains("to stop")).await;
+    vh.press("ctrl+d").await;
+    assert_eq!(vh.exit_code().await, 0);
+    let screen = vh.screen();
+    assert!(screen.contains("Go on with this session: vh -r "), "{screen}");
+    assert!(!screen.contains("ask before changes"), "the live area is gone:\n{screen}");
+    assert!(vh.has_cursor());
+
+    let mut vh = Terminal::start(&world, &["-c", "and now?"]);
+    vh.wait_for("The third one is new.").await;
+    let screen = vh.screen();
+    let place = |text: &str| screen.find(text).unwrap_or_else(|| panic!("no {text}:\n{screen}"));
+    assert!(place("> how many parts") < place("- two"));
+    assert!(place("- two") < place("> and now?"));
+    vh.press("ctrl+c ctrl+c").await;
+    assert_eq!(vh.exit_code().await, 0);
+    assert_eq!(world.api.calls().len(), 2);
+    world.check_history();
+}
+
+#[tokio::test]
+async fn a_command_waits_for_the_answer() {
+    let make = |name: &str| Reply::call("bash", json!({"command": format!("mkdir {name}")}));
+    let world = World::new([
+        make("first"),
+        make("second"),
+        Reply::text("Then I'll stop here."),
+        make("third"),
+        Reply::text("All of them are there."),
+    ])
+    .await;
+    let vh = start(&world, &[]).await;
+    vh.send("make some folders").await;
+    vh.wait_for("mkdir first").await;
+    vh.wait_for("Run this command?").await;
+    assert!(!world.path("first").exists());
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    vh.press("y").await;
+
+    vh.wait_for("mkdir second").await;
+    vh.wait_for("Run this command?").await;
+    assert!(world.path("first").exists());
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    vh.press("n").await;
+    vh.send("one is enough").await;
+    vh.wait_for("Then I'll stop here.").await;
+    assert!(!world.path("second").exists());
+    assert!(world.api.calls()[2].last_input().contains("one is enough"));
+
+    // The second choice allows such commands from now on.
+    vh.send("again").await;
+    vh.wait_for("mkdir third").await;
+    vh.wait_for("Run this command?").await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    vh.press("2").await;
+    vh.wait_for("All of them are there.").await;
+    assert!(world.path("third").exists());
+    vh.send("/permissions").await;
+    vh.wait_for("- Bash(mkdir:*)").await;
+    world.check_history();
+}
+
+#[tokio::test]
+async fn a_reply_is_shown_while_it_arrives_and_can_be_stopped() {
+    // More than fits on the screen. This reply never ends, so what is shown was shown before its end.
+    let lines: Vec<String> = (1..=60).map(|number| format!("line {number}")).collect();
+    let world =
+        World::new([Reply::Hang(vec![text(&lines.join("  \n"))]), Reply::text("Yes?")]).await;
+    let vh = start(&world, &[]).await;
+    vh.send("count").await;
+    vh.wait_for("line 60").await;
+    let screen = vh.screen();
+    assert!(screen.contains("esc to stop"), "{screen}");
+    // This waits, and comes back when the agent is stopped.
+    vh.send("something else").await;
+    vh.wait_for("next: something else").await;
+    vh.press("escape").await;
+    vh.wait_for("Stopped.").await;
+    vh.wait_for("> something else").await;
+    assert_eq!(world.api.calls().len(), 1);
+    vh.press("enter").await;
+    vh.wait_for("Yes?").await;
+    let everything = vh.everything();
+    for number in 1..=60 {
+        let line = format!("\nline {number}\n");
+        assert_eq!(everything.matches(&line).count(), 1, "{line}\n{everything}");
+    }
+    world.check_history();
+}
+
+#[tokio::test]
+async fn going_back_restores_the_prompt_and_the_files() {
+    let write = |text: &str| Reply::call("write", json!({"path": "a.txt", "content": text}));
+    let world = World::new([
+        write("one\n"),
+        Reply::text("Written."),
+        write("two\n"),
+        Reply::text("Changed."),
+    ])
+    .await;
+    let vh = start(&world, &["--permission-mode", "acceptEdits"]).await;
+    vh.send("write one").await;
+    vh.wait_for("Written.").await;
+    vh.send("now write two").await;
+    vh.wait_for("Changed.").await;
+    vh.wait_until("the end", |screen| !screen.contains("to stop")).await;
+    let content = || std::fs::read_to_string(world.path("a.txt")).unwrap();
+    assert_eq!(content(), "two\n");
+
+    vh.send("/rewind").await;
+    vh.wait_for("Go back to just before which prompt?").await;
+    vh.wait_for("now write two  1 file changed since").await;
+    vh.press("enter").await;
+    vh.wait_for("- a.txt").await;
+    vh.press("1").await;
+    vh.wait_for("Files are as they were then: a.txt").await;
+    assert_eq!(content(), "one\n");
+    let screen = vh.screen();
+    assert!(!screen.contains("Changed."), "{screen}");
+    assert!(screen.contains("\n> now write two\n"), "it is in the field:\n{screen}");
+}
+
+#[tokio::test]
+async fn questions_and_plans_are_answered_in_the_terminal() {
+    let options = json!([{"label": "Red", "description": "Warm"}, {"label": "Blue"}]);
+    let world = World::new([
+        Reply::call("ask_user", json!({"question": "Which color?", "options": options})),
+        Reply::call("exit_plan", json!({"plan": "# The plan\n\n1. Paint it blue"})),
+        Reply::text("It is blue now."),
+    ])
+    .await;
+    let vh = start(&world, &["--permission-mode", "plan"]).await;
+    vh.send("paint the house").await;
+    vh.wait_for("1. Red").await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    vh.press("down enter").await;
+    vh.wait_for("Carry out this plan?").await;
+    let screen = vh.screen();
+    assert!(screen.contains("1. Paint it blue"), "{screen}");
+    assert_eq!(world.api.calls()[1].last_input(), "The user answered: Blue");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    vh.press("y").await;
+    vh.wait_for("It is blue now.").await;
+    vh.wait_for("accept edits (shift+tab)").await;
+    world.check_history();
+}
+
+#[tokio::test]
+async fn a_project_has_to_be_trusted_first() {
+    let world = World::new([Reply::text("Hello."), Reply::text("Hello again.")]).await;
+    let settings = json!({
+        "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "echo x > ran.txt"}]}]},
+    });
+    std::fs::create_dir(world.path(".vocs-harness")).unwrap();
+    std::fs::write(world.path(".vocs-harness/settings.json"), settings.to_string()).unwrap();
+
+    let mut vh = Terminal::start(&world, &["hi"]);
+    vh.wait_for("- runs a command at Stop: echo x > ran.txt").await;
+    vh.press("n").await;
+    vh.wait_for("Hello.").await;
+    vh.wait_until("the end", |screen| !screen.contains("to stop")).await;
+    vh.press("ctrl+d").await;
+    vh.exit_code().await;
+    assert!(!world.path("ran.txt").exists());
+
+    // The answer is remembered, and can be changed.
+    let mut vh = start(&world, &[]).await;
+    vh.wait_for("/trust shows them.").await;
+    vh.send("/trust").await;
+    vh.wait_for("Yes, from the next start on").await;
+    vh.press("y ctrl+d").await;
+    vh.exit_code().await;
+    let vh = Terminal::start(&world, &["hi"]);
+    vh.wait_for("Hello again.").await;
+    vh.wait_until("the end", |screen| !screen.contains("to stop")).await;
+    assert!(world.path("ran.txt").exists());
+}
+
+#[tokio::test]
+async fn pasted_text_and_shell_commands_are_not_sent_by_accident() {
+    let world = World::new([Reply::text("I see.")]).await;
+    let vh = start(&world, &[]).await;
+    vh.paste("first\nsecond\n").await;
+    vh.wait_for("  second").await;
+    let long: String = (1..=30).map(|number| format!("row {number}\n")).collect();
+    vh.paste(&long).await;
+    vh.wait_for("[Pasted text #1, 30 lines]").await;
+    assert_eq!(world.api.calls().len(), 0);
+    vh.press("ctrl+c").await;
+
+    vh.send("!echo from-the-shell").await;
+    vh.wait_until("the output", |screen| screen.contains("\n  from-the-shell\n")).await;
+    assert_eq!(world.api.calls().len(), 0);
+    vh.send("/no-such-command").await;
+    vh.wait_for("There is no command /no-such-command").await;
+    vh.press("ctrl+c").await;
+    vh.send("what do you see?").await;
+    vh.wait_for("I see.").await;
+    let calls = world.api.calls();
+    assert!(calls[0].transcript().contains("from-the-shell"), "{}", calls[0].transcript());
+    world.check_history();
+}
+
+#[tokio::test]
+async fn a_new_size_keeps_the_conversation() {
+    let long =
+        "All these words belong into one line, if there is enough room for all of them here.";
+    let world = World::new([Reply::text(long)]).await;
+    let vh = start(&world, &[]).await;
+    vh.send("say something long").await;
+    vh.wait_for(long).await;
+    vh.wait_until("the end", |screen| !screen.contains("to stop")).await;
+    // The terminal itself wraps what is there. Then the program draws it anew, one column narrower.
+    vh.resize(50, 30);
+    let widest = |text: &str| text.lines().map(|line| line.chars().count()).max();
+    vh.wait_until("a narrower conversation", |screen| widest(screen) == Some(49)).await;
+    let everything = vh.everything();
+    assert!(everything.contains("line, if there is\nenough room for all"), "{everything}");
+    assert_eq!(everything.matches("> say something long").count(), 1, "{everything}");
+    vh.resize(120, 30);
+    vh.wait_for(long).await;
+}
+
+#[tokio::test]
+async fn a_refused_prompt_comes_back_to_be_changed() {
+    let world = World::new([
+        Reply::refusal(Vec::new()),
+        Reply::new([text("That's fine."), call("read", json!({"path": "none.txt"}))]),
+        Reply::text("Done."),
+    ])
+    .await;
+    let vh = start(&world, &[]).await;
+    vh.send("do something bad").await;
+    vh.wait_for("The model declined to answer").await;
+    vh.wait_until("the prompt in the field", |screen| screen.contains("\n> do something bad\n"))
+        .await;
+    vh.press("ctrl+c").await;
+    vh.send("do something good").await;
+    vh.wait_for("Done.").await;
+    let calls = world.api.calls();
+    assert!(!calls[1].transcript().contains("something bad"), "{}", calls[1].transcript());
+    world.check_history();
+}
+
+#[tokio::test]
+async fn problems_at_the_start_leave_the_terminal_as_it_was() {
+    let world = World::new([]).await;
+    let mut vh = Terminal::start(&world, &["-m", "no-such-model"]);
+    assert_eq!(vh.exit_code().await, 1);
+    let screen = vh.screen();
+    assert!(screen.contains("vh: no model matches \"no-such-model\""), "{screen}");
+    assert!(!screen.contains("───"), "nothing is left of the interface:\n{screen}");
+    assert!(vh.has_cursor());
+
+    // Without a terminal on both sides there is no interface.
+    let output = world.run(&["hello"]).await;
+    assert_eq!(output.status.code(), Some(1));
+}

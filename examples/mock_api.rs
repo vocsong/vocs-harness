@@ -6,8 +6,8 @@
 //!
 //! It does not think. It follows simple orders: `run <command>`, `read <file>`, `write <file>
 //! <text>`, `ask <question>`, `plan <text>`, `agent <order>`, `mcp <server/tool> <JSON>`, `tool
-//! <name> <JSON>` and `long`. Several orders can stand on separate lines. Everything else gets a
-//! short answer.
+//! <name> <JSON>`, `long` for a long answer, `refuse` for a refusal and `fail` for an error of the
+//! API. Several orders can stand on separate lines. Everything else gets a short answer.
 
 #[path = "../tests/support/mock_api.rs"]
 #[allow(dead_code)]
@@ -64,10 +64,12 @@ fn answer(request: &Call) -> Reply {
     if !calls.is_empty() {
         return Reply::new([text("I'll do that.")].into_iter().chain(calls));
     }
-    if input.trim() == "long" {
-        return Reply::text(LONG);
+    match input.trim() {
+        "long" => Reply::text(LONG),
+        "refuse" => Reply::refusal(Vec::new()),
+        "fail" => Reply::overloaded(),
+        other => Reply::text(&format!("You said: {other}")),
     }
-    Reply::text(&format!("You said: {}", input.trim()))
 }
 
 #[tokio::main]

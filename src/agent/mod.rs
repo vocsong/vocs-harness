@@ -700,6 +700,22 @@ impl Agent {
         self.inner.engine.allow(rule)
     }
 
+    /// The rules that apply now.
+    pub fn rules(&self) -> crate::permissions::RuleSet {
+        self.inner.engine.rules()
+    }
+
+    /// The text of the last reply that has one.
+    pub fn last_answer(&self) -> Option<String> {
+        let session = self.session();
+        session.current_path().iter().rev().find_map(|entry| match &entry.kind {
+            EntryKind::Message { message: Message::Assistant(reply) } => {
+                Some(reply.text().trim().to_owned()).filter(|text| !text.is_empty())
+            }
+            _ => None,
+        })
+    }
+
     /// Names the session.
     pub fn rename(&self, name: &str) {
         self.inner.record(EntryKind::Name { name: name.to_owned() });

@@ -435,7 +435,7 @@ impl Tool for AskUser {
             Err(output) => return output,
         };
         let question: Question = match parse(input) {
-            Ok(question) => question,
+            Ok(question) => Question { closed: false, ..question },
             Err(error) => return ToolOutput::error(error),
         };
         agent.notify("question", first_line(&question.question, 200));

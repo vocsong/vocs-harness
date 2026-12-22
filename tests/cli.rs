@@ -398,6 +398,26 @@ async fn extensions_can_be_listed_and_used_from_the_command_line() {
 }
 
 #[tokio::test]
+async fn a_question_with_fixed_answers_takes_no_other() {
+    let world = World::new([]).await;
+    let sure = r#"export default (vh) => vh.registerCommand("sure", {
+        description: "Asks",
+        handler: async (_, ctx) => ctx.ui.notify(`Sure: ${await ctx.ui.confirm("Really?")}`),
+    });"#;
+    std::fs::write(world.path("sure.mjs"), sure).unwrap();
+    let mut client = Client::start(&world, &["-e", "sure.mjs"]).await;
+    client.send(json!({"type": "prompt", "message": "/sure"})).await;
+    let question = client.until(|line| line["type"] == "request").await;
+    assert_eq!(question["request"]["closed"], true, "{question}");
+    let id = question["requestId"].clone();
+    let answer = |text: &str| json!({"type": "answer", "requestId": id, "text": text});
+    let other = client.call(answer("Maybe")).await;
+    assert!(other.unwrap_err().contains("one of the options"));
+    client.call(answer("Yes")).await.unwrap();
+    client.until(|line| line["type"] == "notice" && line["text"] == "sure: Sure: true").await;
+}
+
+#[tokio::test]
 async fn other_programs_can_drive_the_agent() {
     let world = World::new([
         Reply::new([bash("touch once"), bash("touch never")]),

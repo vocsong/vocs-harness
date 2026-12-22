@@ -9,8 +9,9 @@ pub struct Home(pub PathBuf);
 impl Home {
     /// `VH_HOME`, or `~/.vocs-harness`.
     pub fn from_env() -> Self {
-        let dir = std::env::var_os("VH_HOME").filter(|dir| !dir.is_empty());
-        Self(dir.map_or_else(|| user_home().join(".vocs-harness"), PathBuf::from))
+        let dir = std::env::var_os("VH_HOME").filter(|dir| !dir.is_empty()).map(PathBuf::from);
+        let dir = dir.map(|dir| std::path::absolute(&dir).unwrap_or(dir));
+        Self(dir.unwrap_or_else(|| user_home().join(".vocs-harness")))
     }
 
     pub fn join(&self, path: impl AsRef<Path>) -> PathBuf {

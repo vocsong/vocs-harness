@@ -13,6 +13,13 @@ use vocs_harness::paths::Home;
 
 use super::{MockApi, Reply};
 
+/// The names of the variables that hold keys of the person who runs the tests. No test may use them.
+pub fn credentials() -> impl Iterator<Item = String> {
+    std::env::vars_os().filter_map(|(name, _)| name.into_string().ok()).filter(|name| {
+        name.starts_with("ANTHROPIC_") || name.ends_with("_API_KEY") || name.ends_with("_TOKEN")
+    })
+}
+
 pub struct World {
     pub api: MockApi,
     /// The user's home folder. Ours is inside it.
@@ -51,7 +58,7 @@ impl World {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        for name in ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_PROFILE"] {
+        for name in credentials() {
             command.env_remove(name);
         }
         command

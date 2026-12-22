@@ -175,7 +175,7 @@ async fn a_refusal_gives_its_reason() {
     let api = MockApi::scripted([Reply::refusal(vec![])]).await;
     let message = Chat::new(&api, "opus").turn().await.unwrap();
     assert_eq!(message.stop_reason, StopReason::Refusal);
-    assert_eq!(message.detail.as_deref(), Some("This looks risky. (category: cyber)"));
+    assert_eq!(message.detail.as_deref(), Some("This looks risky (category: cyber)"));
 }
 
 #[tokio::test]

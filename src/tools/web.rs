@@ -169,7 +169,7 @@ fn show(url: &Url, kind: &str, body: &[u8], cx: &ToolContext) -> Result<ToolOutp
     if image_type(body).is_some() && cx.images {
         let source = image(body).map_err(|reason| format!("Cannot show {url}: {reason}."))?;
         let content = vec![ResultContent::text(url.as_str()), ResultContent::Image { source }];
-        return Ok(ToolOutput { content, ..ToolOutput::default() });
+        return Ok(ToolOutput { content, ..ToolOutput::default() }.with_summary("image"));
     }
     let save = |name: String, bytes: &[u8]| -> Result<String, String> {
         let path = cx.logs.join(name);
@@ -195,7 +195,8 @@ fn show(url: &Url, kind: &str, body: &[u8], cx: &ToolContext) -> Result<ToolOutp
     if text.is_empty() {
         return Ok(ToolOutput::text(format!("{url} has no readable text.")));
     }
-    Ok(ToolOutput::text(format!("{url}\n\n{}", shorten(text, &cx.logs, "web"))))
+    let shown = shorten(text, &cx.logs, "web");
+    Ok(ToolOutput::text(format!("{url}\n\n{shown}")).with_summary(size(text.len())))
 }
 
 fn to_markdown(html: &str) -> String {

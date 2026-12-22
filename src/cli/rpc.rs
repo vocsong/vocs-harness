@@ -48,6 +48,7 @@ struct Remote {
 /// A question that waits for its answer.
 struct Open {
     kind: &'static str,
+    request: Value,
     answer: oneshot::Sender<Value>,
 }
 
@@ -75,7 +76,8 @@ impl Remote {
     async fn request(&self, kind: &'static str, request: Value) -> Option<Value> {
         let id = format!("request_{}", self.next.fetch_add(1, Ordering::Relaxed));
         let (sender, answer) = oneshot::channel();
-        lock(&self.open).insert(id.clone(), Open { kind, answer: sender });
+        let open = Open { kind, request: request.clone(), answer: sender };
+        lock(&self.open).insert(id.clone(), open);
         let _asked = Asked { remote: self, id: id.clone() };
         self.send(&json!({"type": "request", "requestId": id, "kind": kind, "request": request}));
         answer.await.ok()
@@ -98,22 +100,28 @@ impl Remote {
     /// Passes an answer on. One that makes no sense leaves the question open.
     fn answer(&self, id: &str, answer: Value) -> Result<(), String> {
         let mut open = lock(&self.open);
-        let kind = open.get(id).map(|open| open.kind);
-        let problem = match kind {
-            None => return Err(format!("nothing waits for an answer to \"{id}\"")),
-            Some("approval") => {
+        let Some(Open { kind, request, .. }) = open.get(id) else {
+            return Err(format!("nothing waits for an answer to \"{id}\""));
+        };
+        let problem = match *kind {
+            "approval" => {
                 let decision = answer["decision"].as_str().unwrap_or_default();
                 (!matches!(decision, "once" | "session" | "project" | "decline"))
                     .then_some("\"decision\" has to be once, session, project or decline")
             }
-            Some("plan") => {
+            "plan" => {
                 (!answer["approve"].is_boolean()).then_some("\"approve\" has to be true or false")
             }
-            Some(_) => {
-                let text = answer.get("text");
-                (!text.is_some_and(|text| text.is_string() || text.is_null()))
-                    .then_some("\"text\" has to be the answer, or null to give none")
-            }
+            _ => match answer.get("text") {
+                Some(Value::Null) => None,
+                Some(Value::String(text)) => {
+                    let question = serde_json::from_value::<Question>(request.clone());
+                    question
+                        .is_ok_and(|question| !question.accepts(text))
+                        .then_some("\"text\" has to be one of the options, or null to give none")
+                }
+                _ => Some("\"text\" has to be the answer, or null to give none"),
+            },
         };
         if let Some(problem) = problem {
             return Err(problem.into());

@@ -18,7 +18,7 @@ use std::{
 
 use async_trait::async_trait;
 use serde::de::DeserializeOwned;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -100,6 +100,11 @@ impl ToolOutput {
         self.details = Some(details);
         self
     }
+
+    /// Says in a few words what came out, for people who do not look at all of it.
+    pub fn with_summary(self, summary: impl Into<String>) -> Self {
+        self.with_details(json!({"summary": summary.into()}))
+    }
 }
 
 /// Reads a tool's arguments after the schema check.
@@ -125,6 +130,30 @@ pub fn label(name: &str) -> &str {
         "bash" | "shell" => "",
         other => other,
     }
+}
+
+/// What a call would change in its file, in the shape of the details of its result. An error says
+/// why the call would fail. `None` if the tool does not change files.
+pub fn preview(name: &str, input: &Value, cwd: &Path) -> Option<Result<Value, String>> {
+    if !matches!(name, "write" | "edit") {
+        return None;
+    }
+    let path = crate::paths::resolve(cwd, text_arg(input, "path"));
+    let old = std::fs::read(&path).ok();
+    let before = String::from_utf8_lossy(old.as_deref().unwrap_or_default());
+    let after = if name == "write" {
+        Ok(text_arg(input, "content").to_owned())
+    } else {
+        parse(input["edits"].clone())
+            .and_then(|edits: Vec<edit::Edit>| edit::apply(&before, &edits))
+            .map(|edited| edited.text)
+    };
+    Some(after.map(|after| {
+        let mut details = files::diff(&before, &after);
+        details["path"] = path.to_string_lossy().into();
+        details["created"] = old.is_none().into();
+        details
+    }))
 }
 
 /// A string argument, for titles.
@@ -179,6 +208,56 @@ impl ToolBox {
 
     pub fn names(&self) -> Vec<String> {
         self.tools.iter().map(|tool| tool.spec().name).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{testing::fixture, *};
+
+    #[tokio::test]
+    async fn a_preview_shows_what_the_call_will_do() {
+        let f = fixture();
+        f.write("a.txt", "one\ntwo\n");
+        let calls: [(&dyn Tool, Value); 3] = [
+            (
+                &edit::EditTool,
+                json!({"path": "a.txt", "edits": [{"oldText": "two", "newText": "2"}]}),
+            ),
+            (&files::Write, json!({"path": "a.txt", "content": "three\n"})),
+            (&files::Write, json!({"path": "new.txt", "content": "four\n"})),
+        ];
+        for (tool, input) in calls {
+            let shown = preview(&tool.spec().name, &input, &f.cx.cwd).unwrap().unwrap();
+            let mut done = f.run(tool, input).await.details.unwrap();
+            if done["created"].is_null() {
+                done["created"] = false.into();
+            }
+            assert_eq!(shown, done);
+        }
+        let wrong = json!({"path": "a.txt", "edits": [{"oldText": "nine", "newText": "9"}]});
+        assert!(preview("edit", &wrong, &f.cx.cwd).unwrap().is_err());
+        assert_eq!(preview("read", &wrong, &f.cx.cwd), None);
+    }
+
+    #[tokio::test]
+    async fn people_get_a_summary() {
+        let f = fixture();
+        f.write("a.txt", "one\ntwo\n");
+        f.write("b.txt", "one\n");
+        let calls: [(&dyn Tool, Value, &str); 7] = [
+            (&files::Read, json!({"path": "a.txt"}), "2 lines"),
+            (&files::Read, json!({"path": "a.txt", "offset": 2}), "1 of 2 lines"),
+            (&files::Read, json!({"path": "."}), "2 entries"),
+            (&search::Grep, json!({"pattern": "one"}), "2 matches in 2 files"),
+            (&search::Grep, json!({"pattern": "one", "filesOnly": true}), "2 files"),
+            (&search::Grep, json!({"pattern": "six"}), "no matches"),
+            (&search::Glob, json!({"pattern": "a*"}), "1 file"),
+        ];
+        for (tool, input, summary) in calls {
+            let output = f.run(tool, input.clone()).await;
+            assert_eq!(output.details.unwrap()["summary"], summary, "{input}");
+        }
     }
 }
 

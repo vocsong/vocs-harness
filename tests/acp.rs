@@ -633,7 +633,7 @@ async fn refusals_and_failures() {
     assert_eq!(client.prompt(&session, "something dark").await, "refusal");
     let said = client.said();
     assert!(said.starts_with("Well, first") && said.contains("taken back"), "{said}");
-    assert!(said.contains("This looks risky.") && said.contains("taken out"), "{said}");
+    assert!(said.contains("This looks risky") && said.contains("taken out"), "{said}");
     assert_eq!(client.prompt(&session, "something nice").await, "end_turn");
     let transcript = world.api.calls().last().unwrap().transcript();
     assert!(transcript.contains("hi") && !transcript.contains("something dark"), "{transcript}");

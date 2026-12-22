@@ -28,7 +28,8 @@ pub async fn ask(server: &str, params: &Value, frontend: &dyn Frontend) -> Value
     let intro = format!("The MCP server {server} asks: {message}");
     if fields.is_empty() {
         let options = vec![choice("Accept", None), choice(DECLINE, None)];
-        let answer = frontend.ask(Question { question: intro, options, multiple: false }).await;
+        let question = Question { question: intro, options, closed: true, ..Default::default() };
+        let answer = frontend.ask(question).await;
         return match answer.as_deref() {
             Some("Accept") => json!({"action": "accept", "content": {}}),
             Some(_) => json!({"action": "decline"}),
@@ -42,8 +43,12 @@ pub async fn ask(server: &str, params: &Value, frontend: &dyn Frontend) -> Value
         let mut problem = String::new();
         loop {
             let question = format!("{intro}\n\n{problem}{}", field.describe());
-            let question =
-                Question { question, options: field.options(), multiple: field.is_list() };
+            let question = Question {
+                question,
+                options: field.options(),
+                multiple: field.is_list(),
+                closed: !field.values().is_empty(),
+            };
             let Some(answer) = frontend.ask(question).await else {
                 return json!({"action": "cancel"});
             };
@@ -66,7 +71,8 @@ pub async fn ask(server: &str, params: &Value, frontend: &dyn Frontend) -> Value
         let question = Question {
             question: format!("Send this to the MCP server {server}?\n\n{}", lines.join("\n")),
             options: vec![choice("Send", None), choice(DECLINE, None)],
-            multiple: false,
+            closed: true,
+            ..Default::default()
         };
         match frontend.ask(question).await.as_deref() {
             Some("Send") => {}
@@ -96,7 +102,8 @@ async fn ask_to_open(
             "The MCP server {server} wants you to open a page on {host}: {message}\n\n{url}"
         ),
         options: vec![choice(OPEN, Some("in your browser")), choice(DECLINE, None)],
-        multiple: false,
+        closed: true,
+        ..Default::default()
     };
     match frontend.ask(question).await.as_deref() {
         Some(OPEN) => match open_with_system(url.as_str()) {

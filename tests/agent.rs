@@ -378,7 +378,7 @@ async fn nothing_runs_from_a_refused_or_cut_off_reply() {
     let world = world.set("fallbacks", json!(false));
     let agent = world.free_agent().await;
     let Outcome::Refused { reason } = agent.prompt("bad").await else { panic!("not refused") };
-    assert!(reason.contains("This looks risky."), "{reason}");
+    assert!(reason.contains("This looks risky"), "{reason}");
     assert!(agent.session().total_usage().output > 0, "a refusal is paid for");
 
     agent.move_to(&prompt_entry(&agent, "bad"), false).unwrap();

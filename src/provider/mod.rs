@@ -6,7 +6,7 @@ pub mod openai;
 pub(crate) mod sse;
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     fmt,
     sync::{Arc, Mutex},
     time::Duration,
@@ -323,6 +323,8 @@ pub struct Registry {
     endpoints: BTreeMap<String, Endpoint>,
     options: anthropic::Options,
     open: Mutex<HashMap<String, Arc<dyn Provider>>>,
+    /// The names of those that did not come from the settings.
+    given: Mutex<HashSet<String>>,
 }
 
 impl fmt::Debug for Registry {
@@ -372,11 +374,13 @@ impl Registry {
                 fallbacks: settings.fallbacks.unwrap_or(true),
             },
             open: Mutex::default(),
+            given: Mutex::default(),
         }
     }
 
     /// Uses `provider` under this name instead of a real one.
     pub fn insert(&self, name: &str, provider: Arc<dyn Provider>) {
+        lock(&self.given).insert(name.to_owned());
         lock(&self.open).insert(name.to_owned(), provider);
     }
 
@@ -385,12 +389,12 @@ impl Registry {
     }
 
     pub fn is_provider(&self, name: &str) -> bool {
-        self.endpoints.contains_key(name) || lock(&self.open).contains_key(name)
+        self.endpoints.contains_key(name) || lock(&self.given).contains(name)
     }
 
     /// Whether the provider has credentials, as far as can be told without asking it.
     pub fn is_ready(&self, name: &str) -> bool {
-        if lock(&self.open).contains_key(name) {
+        if lock(&self.given).contains(name) {
             return true;
         }
         match self.endpoints.get(name) {
@@ -546,6 +550,20 @@ mod tests {
             assert!(says_too_long(text), "{text}");
         }
         assert!(!says_too_long("max_tokens: 200000 > 128000"));
+    }
+
+    #[test]
+    fn a_provider_without_a_key_stays_without_one() {
+        let registry = Registry::new(&Settings::default());
+        // Asking for it, for a request that then fails, changes nothing.
+        let before = registry.is_ready("groq");
+        assert!(registry.provider("groq").is_ok());
+        assert_eq!(registry.is_ready("groq"), before);
+        registry.insert(
+            "fake",
+            Arc::new(Flaky { failures: 0, kind: ErrorKind::Network, calls: AtomicU32::new(0) }),
+        );
+        assert!(registry.is_provider("fake") && registry.is_ready("fake"));
     }
 
     #[test]

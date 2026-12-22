@@ -511,10 +511,15 @@ async fn extensions_of_pi_run_as_they_are() {
     assert_eq!(before, Expanded::default());
     let notice = until(&mut events, |event| matches!(event, AgentEvent::Notice { .. })).await;
     let AgentEvent::Notice { text, .. } = notice else { unreachable!() };
-    let one_turn = "message_end tool_execution_start tool_execution_end tool_execution_start";
-    assert!(text.starts_with("from-pi: agent_start message_end turn_start"), "{text}");
-    assert!(text.contains(one_turn), "{text}");
-    assert!(text.ends_with("turn_end turn_start message_end turn_end agent_end"), "{text}");
+    let calls = text
+        .strip_prefix("from-pi: agent_start message_end turn_start message_end ")
+        .and_then(|rest| rest.strip_suffix(" turn_end turn_start message_end turn_end agent_end"));
+    let mut calls: Vec<&str> = calls.expect(&text).split(' ').collect();
+    let (start, end) = ("tool_execution_start", "tool_execution_end");
+    assert_eq!((calls[0], calls[3]), (start, end), "{text}");
+    // Both run at the same time, so the rest can come in any order.
+    calls.sort_unstable();
+    assert_eq!(calls, [end, end, start, start]);
     let failed = agent.expand("/bash-tool").await.unwrap().unwrap_err();
     assert!(failed.contains("createBashTool from @mariozechner/pi-coding-agent does not work"));
     world.check_history();

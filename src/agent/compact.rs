@@ -7,7 +7,7 @@ use std::sync::Arc;
 use serde_json::{Map, json};
 use tokio_util::sync::CancellationToken;
 
-use super::{AgentEvent, Inner, Level};
+use super::{AgentEvent, Inner};
 use crate::{
     hooks::Event,
     permissions::Mode,
@@ -227,13 +227,6 @@ impl Inner {
             state
                 .notes
                 .push(format!("These background jobs are still running: {}.", running.join(", ")));
-        }
-        drop(state);
-        if self.kind.is_none() {
-            self.notice(
-                Level::Info,
-                "The conversation was summarized. Earlier messages are still in the session.",
-            );
         }
     }
 }

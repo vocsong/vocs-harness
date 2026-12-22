@@ -277,7 +277,7 @@ Requests, once `initialize` has been answered:
 
 | Method | Parameters | Result |
 | --- | --- | --- |
-| `ui/ask` | `question`, `options?` (`label`, `description?`), `multiple?` | `answer`, or null if there is none |
+| `ui/ask` | `question`, `options?` (`label`, `description?`), `multiple?`, `closed?`: only the options are answers | `answer`, or null if there is none |
 | `session/state` | | model, effort, mode, session, usage and more |
 | `session/messages` | | `messages` that the model sees |
 | `session/send` | `content`, `when?`: `later` (default), `steer`, or `next` to wait for the next message | |

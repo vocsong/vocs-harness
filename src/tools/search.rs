@@ -95,34 +95,36 @@ fn missing(path: &Path, cwd: &Path) -> Option<ToolOutput> {
 }
 
 /// Runs a search on a thread of its own, because it can take a while.
-async fn in_background(
-    work: impl FnOnce() -> Result<String, String> + Send + 'static,
-) -> ToolOutput {
+async fn in_background(work: impl FnOnce() -> Result<Hits, String> + Send + 'static) -> ToolOutput {
     match tokio::task::spawn_blocking(work).await {
-        Ok(Ok(text)) => ToolOutput::text(text),
+        Ok(Ok(hits)) => ToolOutput::text(hits.text).with_summary(hits.summary),
         Ok(Err(error)) => ToolOutput::error(error),
         Err(error) => ToolOutput::error(format!("The search failed: {error}")),
     }
 }
 
+/// What a search found, for the model and in a few words for people.
+struct Hits {
+    text: String,
+    summary: String,
+}
+
+/// "12 files", or "more than 10000 files" if the search ended early.
+fn count(found: usize, unit: &str) -> String {
+    let at_least = if found >= ENOUGH { "more than " } else { "" };
+    format!("{at_least}{}", plural(found, unit))
+}
+
 /// Adds what is missing to a list that was cut to `limit`.
 fn finish(lines: Vec<String>, shown: usize, found: usize, unit: &str, advice: &str) -> String {
     let part = head(&lines.join("\n"), usize::MAX, MAX_BYTES);
-    let at_least = if found >= ENOUGH { "more than " } else { "" };
+    let count = count(found, unit);
     if !part.is_whole() {
-        return format!(
-            "{}\n\n[Cut at {} KB. There are {at_least}{}. {advice}]",
-            part.text,
-            MAX_BYTES / 1024,
-            plural(found, unit)
-        );
+        let limit = MAX_BYTES / 1024;
+        return format!("{}\n\n[Cut at {limit} KB. There are {count}. {advice}]", part.text);
     }
     if shown < found {
-        return format!(
-            "{}\n\n[Showing {shown} of {at_least}{}. {advice}]",
-            part.text,
-            plural(found, unit)
-        );
+        return format!("{}\n\n[Showing {shown} of {count}. {advice}]", part.text);
     }
     part.text
 }
@@ -225,7 +227,7 @@ fn grep(
     cwd: &Path,
     cancel: &CancellationToken,
     hidden: &Hidden,
-) -> Result<String, String> {
+) -> Result<Hits, String> {
     let matcher = RegexMatcherBuilder::new()
         .case_insensitive(args.ignore_case)
         .fixed_strings(args.literal)
@@ -268,10 +270,11 @@ fn grep(
     })?;
     let mut hits = hits.into_inner().unwrap_or_default();
     if hits.is_empty() {
-        return Ok(match unreadable.into_inner() {
+        let text = match unreadable.into_inner() {
             0 => "No matches.".into(),
             count => format!("No matches. {} could not be read.", plural(count, "file")),
-        });
+        };
+        return Ok(Hits { text, summary: "no matches".into() });
     }
     hits.sort_by(|a, b| a.path.cmp(&b.path));
     let found = hits.iter().map(|hit| hit.matches).sum();
@@ -279,20 +282,18 @@ fn grep(
         let lines: Vec<String> =
             hits.iter().take(limit).map(|hit| paths::display(&hit.path, cwd)).collect();
         let shown = lines.len();
-        return Ok(finish(lines, shown, found, "file", "Narrow the search or raise limit."));
+        let text = finish(lines, shown, found, "file", "Narrow the search or raise limit.");
+        return Ok(Hits { text, summary: count(found, "file") });
     }
+    let summary = format!("{} in {}", count(found, "match"), plural(hits.len(), "file"));
     let chunks: Vec<Vec<String>> =
         hits.into_iter().flat_map(|hit| hit.chunks).take(limit).collect();
     let shown = chunks.len();
     let separator = if args.context > 0 { "\n--\n" } else { "\n" };
     let text: Vec<String> = chunks.into_iter().map(|chunk| chunk.join("\n")).collect();
-    Ok(finish(
-        vec![text.join(separator)],
-        shown,
-        found,
-        "match",
-        "Narrow the search or raise limit.",
-    ))
+    let text = vec![text.join(separator)];
+    let text = finish(text, shown, found, "match", "Narrow the search or raise limit.");
+    Ok(Hits { text, summary })
 }
 
 /// Collects the matches in one file.
@@ -429,13 +430,15 @@ impl Tool for Glob {
             let mut files = files.into_inner().unwrap_or_default();
             files.retain(|(_, path)| !hidden(path));
             if files.is_empty() {
-                return Ok("No files match.".into());
+                return Ok(Hits { text: "No files match.".into(), summary: "no files".into() });
             }
             files.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
             let lines: Vec<String> =
                 files.iter().take(limit).map(|(_, path)| paths::display(path, &cwd)).collect();
-            let shown = lines.len();
-            Ok(finish(lines, shown, files.len(), "file", "Use a narrower pattern or raise limit."))
+            let (shown, found) = (lines.len(), files.len());
+            let advice = "Use a narrower pattern or raise limit.";
+            let text = finish(lines, shown, found, "file", advice);
+            Ok(Hits { text, summary: count(found, "file") })
         })
         .await
     }

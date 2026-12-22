@@ -174,6 +174,9 @@ fn report(event: &AgentEvent, verbose: bool, indent: &str) {
         AgentEvent::ToolEnd { result, .. } if verbose && result.is_error => {
             eprintln!("{indent}  failed: {}", first_line(&result.text(), 150));
         }
+        AgentEvent::CompactionEnd { error: None, .. } if verbose => {
+            eprintln!("vh: {indent}The conversation was summarized.");
+        }
         AgentEvent::Subagent { event, .. } => report(event, verbose, "    "),
         _ => {}
     }

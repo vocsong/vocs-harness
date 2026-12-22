@@ -778,7 +778,9 @@ fn refusal_reason(details: Option<&Value>) -> String {
         details.and_then(|details| details[key].as_str()).filter(|text| !text.is_empty())
     };
     match (part("category"), part("explanation")) {
-        (Some(category), Some(explanation)) => format!("{explanation} (category: {category})"),
+        (Some(category), Some(explanation)) => {
+            format!("{} (category: {category})", explanation.trim_end_matches('.'))
+        }
         (Some(category), None) => format!("category: {category}"),
         (None, Some(explanation)) => explanation.to_owned(),
         (None, None) => "no reason given".into(),
@@ -1247,7 +1249,7 @@ mod tests {
             json!({"type": "message_stop"}),
         ]);
         assert_eq!(message.stop_reason, StopReason::Refusal);
-        assert_eq!(message.detail.as_deref(), Some("No. (category: cyber)"));
+        assert_eq!(message.detail.as_deref(), Some("No (category: cyber)"));
     }
 
     #[test]

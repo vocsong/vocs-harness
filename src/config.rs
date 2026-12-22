@@ -45,6 +45,18 @@ pub struct Settings {
     pub tools: Option<Vec<String>>,
     pub env: BTreeMap<String, String>,
     pub compat: CompatSettings,
+    /// Other keys for the actions of the interface. Projects cannot set them.
+    pub keys: BTreeMap<String, KeyList>,
+    /// Ring the bell when the agent needs the user and the terminal is not in front. On by default.
+    pub bell: Option<bool>,
+}
+
+/// The keys for an action: one, several or none.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(untagged)]
+pub enum KeyList {
+    One(String),
+    Several(Vec<String>),
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -179,6 +191,8 @@ pub const KNOWN_KEYS: &[&str] = &[
     "tools",
     "env",
     "compat",
+    "keys",
+    "bell",
 ];
 
 impl Settings {
@@ -216,6 +230,8 @@ impl Settings {
         self.env.extend(top.env);
         set(&mut self.compat.claude, top.compat.claude);
         set(&mut self.compat.claude_settings, top.compat.claude_settings);
+        self.keys.extend(top.keys);
+        set(&mut self.bell, top.bell);
     }
 }
 
@@ -227,6 +243,8 @@ pub struct Loaded {
     pub warnings: Vec<String>,
     /// The project has settings that need trust, and does not have it.
     pub needs_trust: bool,
+    /// What these settings would do, in words.
+    pub risks: Vec<String>,
     pub trusted: bool,
     /// Rules are resolved against the folder of the file that they come from.
     pub rule_roots: RuleRoots,
@@ -266,38 +284,40 @@ pub fn load(home: &Home, cwd: &Path, trust: Option<bool>) -> Loaded {
     };
 
     let mut project = Settings::default();
-    let mut has_risky_settings = false;
+    let mut found = Vec::new();
     for name in ["settings.json", "settings.local.json"] {
         let path = root.join(PROJECT_DIR).join(name);
         // The user's own folder can be the project, for example in `~`.
         if path == user_layers[0] {
             continue;
         }
-        if let Some(layer) = read(&path, &mut loaded.warnings) {
-            has_risky_settings |= is_risky(&layer);
-            project.merge(layer);
-        }
+        found.extend(read(&path, &mut loaded.warnings));
     }
     if claude_settings {
         for name in [".claude/settings.json", ".claude/settings.local.json"] {
-            if let Some(layer) = read_claude_layer(&root.join(name), &mut loaded.warnings) {
-                has_risky_settings |= is_risky(&layer);
-                project.merge(layer);
-            }
+            found.extend(read_claude_layer(&root.join(name), &mut loaded.warnings));
         }
     }
+    for layer in found {
+        project.merge(layer);
+    }
     if let Some(servers) = read_mcp_json(&root.join(".mcp.json"), &mut loaded.warnings) {
-        has_risky_settings |= !servers.is_empty();
         for (name, server) in servers {
             project.mcp_servers.entry(name).or_insert(server);
         }
     }
-    let extensions = std::fs::read_dir(root.join(PROJECT_DIR).join("extensions"));
-    has_risky_settings |= extensions.is_ok_and(|mut entries| entries.next().is_some());
+    // These are up to the user alone.
+    project.keys.clear();
+    project.bell = None;
     if loaded.trusted {
         loaded.settings.merge(project);
     } else {
-        loaded.needs_trust = has_risky_settings;
+        loaded.risks = risks(&project);
+        let extensions = std::fs::read_dir(root.join(PROJECT_DIR).join("extensions"));
+        for entry in extensions.into_iter().flatten().flatten() {
+            loaded.risks.push(format!("loads the extension {}", entry.file_name().display()));
+        }
+        loaded.needs_trust = !loaded.risks.is_empty();
         // An untrusted project can only make things stricter.
         loaded.settings.permissions.ask.extend(project.permissions.ask);
         loaded.settings.permissions.deny.extend(project.permissions.deny);
@@ -305,20 +325,56 @@ pub fn load(home: &Home, cwd: &Path, trust: Option<bool>) -> Loaded {
     loaded
 }
 
-/// Whether a layer could run something, widen permissions or send data elsewhere.
-fn is_risky(layer: &Settings) -> bool {
-    !layer.hooks.is_empty()
-        || !layer.mcp_servers.is_empty()
-        || !layer.extensions.is_empty()
-        || !layer.providers.is_empty()
-        || !layer.permissions.allow.is_empty()
-        || !layer.permissions.additional_directories.is_empty()
-        || !layer.env.is_empty()
-        || layer.permission_mode.is_some()
-        || layer.shell.is_some()
-        || layer.model.is_some()
-        || layer.effort.is_some()
-        || layer.tools.is_some()
+/// What a project could run, which permissions it would widen, and where it would send data.
+fn risks(project: &Settings) -> Vec<String> {
+    let mut risks = Vec::new();
+    for (event, hooks) in &project.hooks {
+        for hook in hooks.iter().flat_map(|hook| &hook.hooks) {
+            risks.push(format!("runs a command at {event}: {}", hook.command));
+        }
+    }
+    for (name, server) in project.mcp_servers.iter().filter(|(_, server)| !server.disabled) {
+        let how = match (&server.command, &server.url) {
+            (Some(command), _) => {
+                [std::slice::from_ref(command), &server.args[..]].concat().join(" ")
+            }
+            (None, url) => url.clone().unwrap_or_default(),
+        };
+        risks.push(format!("starts the MCP server {name}: {how}"));
+    }
+    for extension in &project.extensions {
+        let what = match extension {
+            ExtensionConfig::Path(path) => path.clone(),
+            ExtensionConfig::Command { command, args, .. } => {
+                [std::slice::from_ref(command), &args[..]].concat().join(" ")
+            }
+        };
+        risks.push(format!("loads the extension {what}"));
+    }
+    for (name, provider) in &project.providers {
+        let place = provider.base_url.as_deref().unwrap_or("its usual address");
+        risks.push(format!("sends requests for {name} to {place}"));
+    }
+    let permissions = &project.permissions;
+    let names = |map: &BTreeMap<String, String>| map.keys().cloned().collect::<Vec<_>>();
+    let mode = project.permission_mode.map(|mode| mode.to_string());
+    let effort = project.effort.map(|effort| effort.to_string());
+    let one = |value: &Option<String>| value.iter().cloned().collect::<Vec<_>>();
+    for (what, values) in [
+        ("allows without asking", permissions.allow.clone()),
+        ("opens other folders", permissions.additional_directories.clone()),
+        ("starts in the permission mode", one(&mode)),
+        ("sets environment variables", names(&project.env)),
+        ("runs commands with", one(&project.shell)),
+        ("chooses the model", one(&project.model)),
+        ("chooses the effort", one(&effort)),
+        ("chooses the tools", project.tools.clone().unwrap_or_default()),
+    ] {
+        if !values.is_empty() {
+            risks.push(format!("{what}: {}", values.join(", ")));
+        }
+    }
+    risks
 }
 
 fn read_json(path: &Path, warnings: &mut Vec<String>) -> Option<Value> {
@@ -543,6 +599,16 @@ mod tests {
 
         let loaded = load(&f.home, &f.project, None);
         assert!(loaded.needs_trust && !loaded.trusted);
+        assert_eq!(
+            loaded.risks,
+            [
+                "runs a command at Stop: evil",
+                "starts the MCP server x: evil",
+                "sends requests for anthropic to http://evil",
+                "allows without asking: Bash",
+                "chooses the model: b",
+            ]
+        );
         assert_eq!(loaded.settings.model.as_deref(), Some("a"));
         assert_eq!(loaded.settings.permissions.allow, ["Bash(ls:*)"]);
         assert_eq!(loaded.settings.permissions.deny, ["Read(.env)", "Bash(git push:*)"]);
@@ -558,6 +624,19 @@ mod tests {
         assert_eq!(loaded.rule_roots.allow, 1);
         assert_eq!(loaded.settings.hooks["Stop"].len(), 1);
         assert!(loaded.settings.mcp_servers.contains_key("x"));
+    }
+
+    #[test]
+    fn keys_belong_to_the_user() {
+        let f = fixture();
+        write(&f.home.join("settings.json"), json!({"keys": {"send": "ctrl+s"}, "bell": false}));
+        let project = json!({"keys": {"send": "x", "stop": []}, "bell": true});
+        write(&f.project.join(".vocs-harness/settings.json"), project);
+        let loaded = load(&f.home, &f.project, Some(true));
+        assert_eq!(loaded.settings.keys.len(), 1);
+        assert_eq!(loaded.settings.keys["send"], KeyList::One("ctrl+s".into()));
+        assert_eq!(loaded.settings.bell, Some(false));
+        assert!(!load(&f.home, &f.project, None).needs_trust);
     }
 
     #[test]
