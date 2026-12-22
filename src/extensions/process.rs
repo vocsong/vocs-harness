@@ -20,7 +20,7 @@ use tokio::time::timeout;
 use super::{Place, Source};
 use crate::{
     agent::{Level, Question, UserInput, When},
-    jsonrpc::{self, Handler, Process, RpcError},
+    jsonrpc::{self, Answered, Handler, Process, RpcError},
     proc,
     types::Origin,
     util::lock,
@@ -223,7 +223,12 @@ impl Requests {
 
 #[async_trait]
 impl Handler for Requests {
-    async fn request(self: Arc<Self>, method: String, params: Value) -> Result<Value, RpcError> {
+    async fn request(
+        self: Arc<Self>,
+        method: String,
+        params: Value,
+        _: Answered,
+    ) -> Result<Value, RpcError> {
         if !self.ready.load(Ordering::Relaxed) {
             return Err(RpcError::internal("answer `initialize` first"));
         }

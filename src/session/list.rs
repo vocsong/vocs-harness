@@ -6,10 +6,10 @@ use std::{
     time::SystemTime,
 };
 
-use anyhow::bail;
+use anyhow::{Context as _, bail};
 use serde::Serialize;
 
-use super::{Entry, EntryKind, Header};
+use super::{Entry, EntryKind, Header, Session};
 use crate::{
     paths::Home,
     types::{Message, Origin},
@@ -34,7 +34,7 @@ impl Summary {
         self.name.as_deref().unwrap_or(&self.first_prompt)
     }
 
-    fn read(path: &Path) -> Option<Self> {
+    pub fn read(path: &Path) -> Option<Self> {
         let file = std::fs::File::open(path).ok()?;
         let modified = file.metadata().and_then(|meta| meta.modified()).ok()?;
         let mut lines = BufReader::new(file).split(b'\n');
@@ -126,10 +126,37 @@ pub fn find(home: &Home, cwd: &Path, query: &str) -> anyhow::Result<PathBuf> {
     bail!("no session matches \"{query}\"")
 }
 
+/// Finds a session by its full id. The names of the files hold the start of it.
+pub fn by_id(home: &Home, id: &str) -> Option<PathBuf> {
+    let end = format!("_{}.jsonl", id.get(..12)?);
+    let folders = std::fs::read_dir(home.join("sessions")).ok()?;
+    let files = folders.filter_map(|dir| std::fs::read_dir(dir.ok()?.path()).ok()).flatten();
+    let mut paths = files.filter_map(|file| Some(file.ok()?.path()));
+    paths.find(|path| {
+        path.to_string_lossy().ends_with(&end)
+            && Summary::read(path).is_some_and(|summary| summary.id == id)
+    })
+}
+
+/// Deletes a session and those of its subagents. Fails if another process has it open.
+pub fn delete(path: &Path) -> anyhow::Result<()> {
+    let session = Session::open(path)?;
+    let agents = path.with_file_name("agents");
+    let subagents = session.entries().iter().filter_map(|entry| match &entry.kind {
+        EntryKind::Agent { session: Some(path), .. } => Some(path.clone()),
+        _ => None,
+    });
+    let subagents: Vec<PathBuf> = subagents.filter(|path| path.parent() == Some(&agents)).collect();
+    drop(session);
+    for path in subagents {
+        let _ = std::fs::remove_file(path);
+    }
+    std::fs::remove_file(path).with_context(|| format!("cannot delete {}", path.display()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::Session;
 
     #[test]
     fn lists_and_finds_sessions() {
@@ -158,5 +185,12 @@ mod tests {
         assert!(find(&home, &cwd, "renamed").is_ok());
         assert!(find(&home, &cwd, "nope").is_err());
         assert!(find(&home, &cwd, "").is_err());
+
+        assert_eq!(by_id(&home, &ids[0]).as_ref(), Some(&first.path));
+        assert_eq!(by_id(&home, &ids[0][..12]), None);
+        assert_eq!(by_id(&home, "Ã©"), None);
+        delete(&first.path).unwrap();
+        assert_eq!(by_id(&home, &ids[0]), None);
+        assert_eq!(all(&home).len(), 1);
     }
 }

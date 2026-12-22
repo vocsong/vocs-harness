@@ -1,5 +1,6 @@
 //! The command line.
 
+mod acp;
 mod admin;
 mod extensions;
 mod input;
@@ -56,7 +57,7 @@ struct StartArgs {
 }
 
 /// Options for everything that starts an agent.
-#[derive(Args, Default)]
+#[derive(Args, Clone, Default)]
 struct RunArgs {
     /// Work in this folder instead of the current one
     #[arg(short = 'C', long, value_name = "DIR", help_heading = "Session")]
@@ -155,6 +156,8 @@ enum Format {
 enum Command {
     /// Take commands as JSON lines on stdin, for other programs
     Rpc(Box<RunArgs>),
+    /// Work with an editor over the Agent Client Protocol
+    Acp(Box<RunArgs>),
     /// List saved sessions
     Sessions {
         /// Show the sessions of every folder
@@ -252,6 +255,7 @@ async fn run(cli: Cli) -> anyhow::Result<u8> {
     match cli.command {
         None => start(cli.start).await,
         Some(Command::Rpc(args)) => rpc::run(&args).await,
+        Some(Command::Acp(args)) => acp::run(&args).await,
         Some(Command::Sessions { all, json, action }) => match action {
             None => admin::sessions(all, json),
             Some(SessionAction::Delete { sessions }) => admin::delete_sessions(&sessions),

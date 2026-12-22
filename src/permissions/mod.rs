@@ -61,6 +61,19 @@ impl Mode {
             Self::BypassPermissions => "bypass permissions",
         }
     }
+
+    /// What it means, in a few words.
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Default => {
+                "Asks before it changes files or runs other commands than harmless ones"
+            }
+            Self::AcceptEdits => "Edits files in this folder without asking",
+            Self::Plan => "Changes nothing, and presents a plan first",
+            Self::DontAsk => "Never asks, and refuses what would need approval",
+            Self::BypassPermissions => "Never asks, and runs everything that no rule forbids",
+        }
+    }
 }
 
 impl fmt::Display for Mode {
@@ -148,7 +161,7 @@ pub enum Decision {
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Ask {
-    /// Why the call needs approval, for the user.
+    /// Why the call needs approval, as the end of a sentence: "This runs a command".
     pub reason: String,
     /// Rules that would allow this call and similar ones from now on.
     pub suggestions: Vec<String>,
@@ -269,7 +282,7 @@ impl Engine {
         let decision =
             if let Some(rule) = rules.ask.iter().find(|rule| self.forbids(rule, tool, access)) {
                 Decision::Ask(Ask {
-                    reason: format!("rule {} asks for approval", rule.text),
+                    reason: format!("matches the ask rule {}", rule.text),
                     suggestions: Vec::new(),
                 })
             } else if mode == Mode::BypassPermissions {
@@ -279,7 +292,7 @@ impl Engine {
             };
         match decision {
             Decision::Ask(ask) if mode == Mode::DontAsk => Decision::Deny(format!(
-                "Not allowed: {}, and this session does not ask for approval.",
+                "Not allowed: this {}, and this session does not ask for approval.",
                 ask.reason
             )),
             decision => decision,

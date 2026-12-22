@@ -3,6 +3,7 @@
 
 pub mod mcp_server;
 pub mod mock_api;
+pub mod program;
 pub mod world;
 
 pub use mock_api::{Call, MockApi, Reply, call, text};

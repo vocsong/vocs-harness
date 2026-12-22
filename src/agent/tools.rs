@@ -130,7 +130,7 @@ impl Tool for AgentTool {
             return ToolOutput::error(format!("{id} is still working on its last task."));
         }
         if !args.background {
-            return parent.run_child(&id, &child, &args, &cx.cancel).await;
+            return parent.run_child(&cx.call_id, &id, &child, &args, &cx.cancel).await;
         }
         let log = cx.logs.join(format!("agent-{}.log", random_id(8)));
         let output = match Collector::with_log(log.clone()) {
@@ -141,9 +141,9 @@ impl Tool for AgentTool {
         };
         let job = cx.jobs.start(format!("{id}: {}", args.description), output);
         let (name, jobs) = (job.id.clone(), cx.jobs.clone());
-        let task = id.clone();
+        let (call, task) = (cx.call_id.clone(), id.clone());
         tokio::spawn(async move {
-            let output = parent.run_child(&task, &child, &args, &job.cancel).await;
+            let output = parent.run_child(&call, &task, &child, &args, &job.cancel).await;
             job.push(crate::types::join_text(&output.content).as_bytes());
             let how = if output.is_error { "it did not finish its task" } else { "it answered" };
             jobs.end(&job, !output.is_error, how.into());
@@ -266,6 +266,7 @@ impl Inner {
     /// Gives a subagent its task and waits for the answer.
     async fn run_child(
         self: &Arc<Self>,
+        call: &str,
         id: &str,
         child: &Agent,
         args: &AgentArgs,
@@ -294,6 +295,7 @@ impl Inner {
                         _ => None,
                     };
                     self.emit(AgentEvent::Subagent {
+                        call: call.to_owned(),
                         id: id.to_owned(),
                         kind: kind.clone(),
                         description: args.description.clone(),
@@ -330,6 +332,7 @@ impl Inner {
             }
             Outcome::Refused { reason } => Some(format!("The model declined the task: {reason}")),
             Outcome::Stopped { reason } => Some(format!("It was stopped: {reason}.")),
+            Outcome::Limit { turns } => Some(format!("It reached the limit of {turns} turns.")),
             Outcome::Failed { error } => Some(format!("It failed: {error}")),
         };
         let footer = format!(

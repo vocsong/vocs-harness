@@ -1,9 +1,6 @@
 //! Commands that do not start an agent.
 
-use std::{
-    path::{Path, PathBuf},
-    time::SystemTime,
-};
+use std::{path::PathBuf, time::SystemTime};
 
 use anyhow::{Context as _, bail};
 use serde_json::{Value, json};
@@ -18,7 +15,7 @@ use crate::{
         Registry, anthropic,
         catalog::{DEFAULT_MODEL, Model},
     },
-    session::{EntryKind, Session, list},
+    session::list,
     util::{ellipsize, format_tokens, plural},
 };
 
@@ -92,28 +89,10 @@ pub fn delete_sessions(queries: &[String]) -> anyhow::Result<u8> {
     let cwd = current_dir()?;
     for query in queries {
         let path = list::find(&home, &cwd, query)?;
-        // Fails if another process has it open.
-        let session = Session::open(&path)?;
-        let agents = path.with_file_name("agents");
-        let subagents: Vec<PathBuf> = session
-            .entries()
-            .iter()
-            .filter_map(|entry| match &entry.kind {
-                EntryKind::Agent { session: Some(path), .. } => Some(path.clone()),
-                _ => None,
-            })
-            .filter(|path| path.parent() == Some(&agents))
-            .collect();
-        let title = list::in_dir(path.parent().unwrap_or(Path::new(".")))
-            .iter()
-            .find(|summary| summary.path == path)
-            .map(|summary| summary.title().to_owned());
-        drop(session);
-        for path in subagents {
-            let _ = std::fs::remove_file(path);
-        }
-        std::fs::remove_file(&path).with_context(|| format!("cannot delete {}", path.display()))?;
-        say(format!("Deleted: {}", ellipsize(&title.unwrap_or_default(), 80)));
+        let summary = list::Summary::read(&path);
+        list::delete(&path)?;
+        let title = summary.as_ref().map_or(query.as_str(), list::Summary::title);
+        say(format!("Deleted: {}", ellipsize(title, 80)));
     }
     Ok(0)
 }

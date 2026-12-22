@@ -87,11 +87,20 @@ pub fn params<T: DeserializeOwned>(params: Value) -> Result<T, RpcError> {
     serde_json::from_value(params).map_err(|error| RpcError::invalid(error.to_string()))
 }
 
+/// Ends once the answer to a request is on its way, or when there will be none. Whatever is sent
+/// after that arrives after the answer.
+pub type Answered = oneshot::Receiver<()>;
+
 /// Answers what the other side asks for.
 #[async_trait]
 pub trait Handler: Send + Sync + 'static {
     /// Requests start in the order in which they arrive and then run at the same time.
-    async fn request(self: Arc<Self>, method: String, _params: Value) -> Result<Value, RpcError> {
+    async fn request(
+        self: Arc<Self>,
+        method: String,
+        _params: Value,
+        _answered: Answered,
+    ) -> Result<Value, RpcError> {
         Err(RpcError::unknown_method(&method))
     }
 
@@ -275,7 +284,9 @@ impl Peer {
         params: Value,
         handler: &Arc<dyn Handler>,
     ) {
-        let work = AssertUnwindSafe(handler.clone().request(method, params)).catch_unwind();
+        let (sent, answered) = oneshot::channel();
+        let work = handler.clone().request(method, params, answered);
+        let work = AssertUnwindSafe(work).catch_unwind();
         let mut work = Box::pin(
             work.map(|result| result.unwrap_or_else(|_| Err(RpcError::internal("it crashed")))),
         );
@@ -283,6 +294,7 @@ impl Peer {
         // effect in that order.
         if let Poll::Ready(result) = work.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
             self.respond(&id, result);
+            let _ = sent.send(());
             return;
         }
         let peer = self.clone();
@@ -296,6 +308,7 @@ impl Peer {
                 if lock(&peer.state).served.remove(&key).is_some() {
                     peer.respond(&id, result);
                 }
+                let _ = sent.send(());
             }
         });
         state.served.insert(key, task.abort_handle());
@@ -427,6 +440,7 @@ mod tests {
     #[derive(Default)]
     struct Echo {
         seen: Mutex<Vec<String>>,
+        peer: Mutex<Option<Arc<Peer>>>,
     }
 
     /// Notes when it goes away.
@@ -444,10 +458,23 @@ mod tests {
             self: Arc<Self>,
             method: String,
             params: Value,
+            answered: Answered,
         ) -> Result<Value, RpcError> {
             lock(&self.seen).push(method.clone());
             match method.as_str() {
                 "echo" => Ok(params),
+                "news" => {
+                    if params == true {
+                        tokio::task::yield_now().await;
+                    }
+                    let peer = lock(&self.peer).clone().unwrap();
+                    tokio::spawn(async move {
+                        let _ = answered.await;
+                        peer.notify("news", Value::Null);
+                    });
+                    tokio::task::yield_now().await;
+                    Ok(json!("news"))
+                }
                 "later" => {
                     tokio::time::sleep(Duration::from_millis(30)).await;
                     Ok(json!("later"))
@@ -551,5 +578,25 @@ mod tests {
         BufReader::new(&mut ours).read_line(&mut line).await.unwrap();
         assert_eq!(line, "{\"jsonrpc\":\"2.0\",\"id\":\"x\",\"result\":[1]}\n");
         assert_eq!(*lock(&echo.seen), ["? starting up...", "a", "b", "echo"]);
+    }
+
+    #[tokio::test]
+    async fn news_can_wait_for_the_answer() {
+        let (mut ours, theirs) = tokio::io::duplex(1024);
+        let echo = Arc::new(Echo::default());
+        let (reader, writer) = tokio::io::split(theirs);
+        let server = Peer::start(reader, writer, CANCEL, |_| echo.clone());
+        *lock(&echo.peer) = Some(server);
+        let mut lines = BufReader::new(&mut ours);
+        for at_once in [true, false].repeat(20) {
+            let request = json!({"id": 1, "method": "news", "params": !at_once});
+            lines.get_mut().write_all(format!("{request}\n").as_bytes()).await.unwrap();
+            for expected in ["result", "method"] {
+                let mut line = String::new();
+                lines.read_line(&mut line).await.unwrap();
+                let message: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(message[expected], "news", "{line}");
+            }
+        }
     }
 }

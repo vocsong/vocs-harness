@@ -592,6 +592,61 @@ async fn the_user_can_run_commands_too() {
     world.check_history();
 }
 
+/// The events that show a conversation. The pieces of a text are put together.
+fn conversation(events: Vec<AgentEvent>) -> Vec<Value> {
+    let mut shown: Vec<Value> = Vec::new();
+    for event in events {
+        let mut event = serde_json::to_value(&event).unwrap();
+        match event["type"].as_str().unwrap() {
+            "thinking_delta" | "text_delta" => {
+                if let Some(last) = shown.last_mut().filter(|last| last["type"] == event["type"]) {
+                    let text = [&last["text"], &event["text"]].map(|text| text.as_str().unwrap());
+                    last["text"] = text.concat().into();
+                    continue;
+                }
+            }
+            // A command of the user has no id of its own in the session.
+            "tool_start" if event["name"] == "shell" => event["id"] = Value::Null,
+            "tool_end" if event["result"]["tool_name"] == "shell" => {
+                event = event["result"]["content"].take();
+            }
+            "user_message" | "reply_start" | "thinking_start" | "reply_end" | "tool_start"
+            | "tool_end" | "compaction_start" | "compaction_end" => {}
+            _ => continue,
+        }
+        shown.push(event);
+    }
+    shown
+}
+
+#[tokio::test]
+async fn the_past_of_a_session_looks_as_it_did_live() {
+    let world = World::new([
+        Reply::new([text("Looking."), bash("echo hi")]),
+        Reply::text("It says hi."),
+        Reply::text("SUMMARY: it says hi"),
+        Reply::new([call("read", json!({"path": "missing.txt"}))]),
+        Reply::text("There is no such file."),
+    ])
+    .await;
+    let agent = world.agent().await;
+    let mut events = agent.subscribe();
+    agent.prompt("What does it say?").await;
+    agent.shell("echo from\necho me", false).await;
+    agent.compact(None).await.unwrap();
+    agent.prompt("And the file?").await;
+    let path = agent.session().path().unwrap().to_owned();
+    agent.close().await;
+    drop(agent);
+    let live = conversation(std::iter::from_fn(|| events.try_recv().ok()).collect());
+
+    let again = Agent::start(world.options(Session::open(&path).unwrap())).await.unwrap();
+    let past = conversation(again.history());
+    assert!(live.len() > 15, "{live:#?}");
+    assert_eq!(past, live);
+    again.close().await;
+}
+
 #[tokio::test]
 async fn instructions_are_found_where_the_work_is() {
     let world = World::new([

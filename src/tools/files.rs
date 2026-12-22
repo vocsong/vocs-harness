@@ -53,7 +53,7 @@ pub(super) fn io_error(action: &str, path: &str, error: &std::io::Error) -> Tool
 }
 
 /// A diff for people. Very long ones are cut, because they are stored with the session.
-pub(super) fn diff(before: &str, after: &str) -> Value {
+pub(crate) fn diff(before: &str, after: &str) -> Value {
     use similar::{ChangeTag, TextDiff};
 
     let diff = TextDiff::from_lines(before, after);

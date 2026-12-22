@@ -128,9 +128,7 @@ impl Inner {
                 return Outcome::Aborted;
             }
             if self.max_turns.is_some_and(|max| turns >= max) {
-                return Outcome::Stopped {
-                    reason: format!("the limit of {turns} turns was reached"),
-                };
+                return Outcome::Limit { turns };
             }
             if !compacted && self.is_full() {
                 // If it fails, the request below may still fit.
@@ -325,7 +323,10 @@ impl Inner {
         self.announce_model();
         let origin = input.origin;
         let entry = self.record_message(Message::User { content: content.clone(), origin });
-        self.emit(AgentEvent::UserMessage { entry, origin, content });
+        // A command of the user has been shown while it ran.
+        if origin != Origin::Shell {
+            self.emit(AgentEvent::UserMessage { entry, origin, content });
+        }
         for text in context {
             self.record_message(Message::user_from(Origin::System, text));
         }
@@ -450,6 +451,7 @@ impl Inner {
                     Delta::Text(text) => AgentEvent::TextDelta { text },
                     Delta::ToolStarted { id, name } => AgentEvent::CallStart { id, name },
                     Delta::ToolInput { id, json } => AgentEvent::CallDelta { id, json },
+                    Delta::Searched(query) => AgentEvent::WebSearch { query },
                     Delta::Notice(text) => AgentEvent::Notice { level: Level::Warning, text },
                 });
             }

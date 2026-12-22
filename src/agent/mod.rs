@@ -6,6 +6,7 @@
 mod calls;
 mod compact;
 pub mod events;
+mod history;
 mod prompt;
 pub mod resources;
 mod run;
@@ -53,7 +54,7 @@ use crate::{
         Tool, ToolBox, ToolContext,
         jobs::{Job, Jobs},
     },
-    types::{Block, Effort, Message, Origin, Usage},
+    types::{Effort, Message, Origin, Usage},
     util::{lock, random_id},
 };
 
@@ -575,6 +576,11 @@ impl Agent {
         lock(&self.inner.session)
     }
 
+    /// What happened in the session so far, for a front end that begins to show it.
+    pub fn history(&self) -> Vec<AgentEvent> {
+        self.inner.history()
+    }
+
     pub fn cwd(&self) -> &Path {
         &self.inner.cwd
     }
@@ -697,6 +703,7 @@ impl Agent {
     /// Names the session.
     pub fn rename(&self, name: &str) {
         self.inner.record(EntryKind::Name { name: name.to_owned() });
+        self.inner.emit(AgentEvent::Renamed { name: name.to_owned() });
     }
 
     /// Summarizes the conversation and goes on with the summary.
@@ -740,8 +747,7 @@ impl Agent {
         let output = bash.run(json!({"command": command, "timeout": 86_400}), &cx).await;
         let result = calls::result(&id, "shell", output.clone());
         if !private {
-            let text = format!("I ran this command myself:\n$ {command}\n\n{}", result.text());
-            let input = UserInput { content: vec![Block::text(text)], origin: Origin::Shell };
+            let input = history::shell_message(command, &result.text());
             let waits = {
                 let mut state = lock(&self.inner.state);
                 let running = state.run.is_some();

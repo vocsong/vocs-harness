@@ -107,6 +107,26 @@ pub fn parse<T: DeserializeOwned>(input: Value) -> Result<T, String> {
     serde_json::from_value(input).map_err(|error| error.to_string())
 }
 
+/// What to call a tool in front of the title of a call: "Read src/main.rs". The titles of some
+/// tools say enough on their own.
+pub fn label(name: &str) -> &str {
+    match name {
+        "read" => "Read",
+        "write" => "Write",
+        "edit" => "Edit",
+        "grep" => "Search for",
+        "glob" => "Find",
+        "web_fetch" => "Fetch",
+        "jobs" => "Background jobs:",
+        "agent" => "Agent:",
+        "ask_user" => "Question:",
+        "exit_plan" => "Plan:",
+        "mcp" => "",
+        "bash" | "shell" => "",
+        other => other,
+    }
+}
+
 /// A string argument, for titles.
 pub fn text_arg<'a>(input: &'a Value, name: &str) -> &'a str {
     input.get(name).and_then(Value::as_str).unwrap_or("")

@@ -195,8 +195,9 @@ In a run without a user (`vh -p`), what a command says with `ui.notify` becomes 
 
 Custom components and renderers, keyboard shortcuts, model providers, and the events `context`,
 `user_bash`, `resources_discover` and `session_before_*` do not exist. Nor do pi's own tools as
-functions (`createBashTool` and so on). An extension that uses one of these still loads if it can,
-and `vh` says once what does not work.
+functions (`createBashTool` and so on), labels on entries (`setLabel`), and the ways to leave the
+session (`newSession`, `fork`, `switchSession`, `navigateTree`, `reload`). An extension that uses one
+of these still loads if it can, and `vh` says once what does not work.
 
 ## The protocol
 

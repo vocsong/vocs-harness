@@ -1,6 +1,9 @@
 //! Turns command line options into a running agent.
 
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use anyhow::{Context as _, bail};
 
@@ -34,10 +37,10 @@ pub fn working_dir(args: &RunArgs) -> anyhow::Result<PathBuf> {
 }
 
 impl Setup {
+    /// Begins or goes on with the session that the command line asks for.
     pub fn new(args: &RunArgs) -> anyhow::Result<Self> {
         let home = Home::from_env();
-        let base = working_dir(args)?;
-        let mut cwd = base.clone();
+        let cwd = working_dir(args)?;
         let sessions = home.sessions_for(&cwd);
         let saved = (!args.no_session).then_some(sessions.as_path());
         let session = if args.go_on {
@@ -56,16 +59,25 @@ impl Setup {
         } else {
             Session::create(saved, &cwd, None)
         };
+        let wanted = args.cwd.is_some().then(|| cwd.clone());
+        Self::with_session(args, home, cwd, session, wanted.as_deref())
+    }
+
+    /// Prepares for a session. `wanted` is the folder that it has to belong to, if that matters.
+    pub fn with_session(
+        args: &RunArgs,
+        home: Home,
+        base: PathBuf,
+        session: Session,
+        wanted: Option<&Path>,
+    ) -> anyhow::Result<Self> {
         // The conversation refers to files relative to its own folder.
-        let own = paths::real_path(&session.header.cwd);
-        if own != cwd {
-            if args.cwd.is_some() {
-                bail!("that session belongs to {}, so it cannot go on elsewhere", own.display());
-            }
-            if !own.is_dir() {
-                bail!("the folder of that session is gone: {}", own.display());
-            }
-            cwd = own;
+        let cwd = paths::real_path(&session.header.cwd);
+        if wanted.is_some_and(|wanted| wanted != cwd) {
+            bail!("that session belongs to {}, so it cannot go on elsewhere", cwd.display());
+        }
+        if !cwd.is_dir() {
+            bail!("the folder of that session is gone: {}", cwd.display());
         }
         let loaded = config::load(&home, &cwd, args.trust.then_some(true));
         Ok(Self { home, base, cwd, loaded, session })

@@ -547,6 +547,17 @@ fn wire_id(id: &str) -> String {
 
 // Reading ----------------------------------------------------------------------------------------
 
+/// The words that a block looked for on the web, if it is a search of Anthropic's own tool.
+fn searched(block: &Value, input: &Value) -> Option<String> {
+    let is_search = block["type"] == "server_tool_use" && block["name"] == "web_search";
+    is_search.then(|| input["query"].as_str().map(str::to_owned))?
+}
+
+/// The web search in a block of a finished reply.
+pub fn search_in(block: &Value) -> Option<String> {
+    searched(block, &block["input"])
+}
+
 /// Puts a reply together from its events.
 #[derive(Default)]
 struct Assembler {
@@ -599,6 +610,16 @@ impl Assembler {
                 self.blocks[index] = block;
             }
             "content_block_delta" => self.delta(&event, sink),
+            "content_block_stop" => {
+                let index = event["index"].as_u64().unwrap_or(0) as usize;
+                let input = self.inputs.get(&index);
+                let input: Option<Value> = input.and_then(|json| serde_json::from_str(json).ok());
+                let block = self.blocks.get(index).unwrap_or(&Value::Null);
+                if let Some(query) = searched(block, input.as_ref().unwrap_or(&block["input"])) {
+                    self.in_thinking = false;
+                    sink(Delta::Searched(query));
+                }
+            }
             "message_delta" => {
                 if let Some(reason) = event["delta"]["stop_reason"].as_str() {
                     self.stop_reason = Some(reason.to_owned());
@@ -1156,6 +1177,31 @@ mod tests {
         assert!(
             matches!(&message.content[1], Block::Thinking { signature, .. } if signature == "s2")
         );
+    }
+
+    #[test]
+    fn a_web_search_is_reported_once_its_words_are_known() {
+        let (message, deltas) = assemble(&[
+            start(
+                0,
+                json!({"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {}}),
+            ),
+            delta(0, json!({"type": "input_json_delta", "partial_json": "{\"query\": \"rust"})),
+            delta(0, json!({"type": "input_json_delta", "partial_json": " 2027\"}"})),
+            json!({"type": "content_block_stop", "index": 0}),
+            start(
+                1,
+                json!({"type": "web_search_tool_result", "tool_use_id": "srvtoolu_1", "content": []}),
+            ),
+            json!({"type": "content_block_stop", "index": 1}),
+            stop("end_turn", json!({"output_tokens": 5})),
+        ]);
+        let searches: Vec<&Delta> =
+            deltas.iter().filter(|delta| matches!(delta, Delta::Searched(_))).collect();
+        assert!(matches!(searches[..], [Delta::Searched(query)] if query == "rust 2027"));
+        // The finished reply says the same.
+        let Block::Other(block) = &message.content[0] else { panic!("{message:?}") };
+        assert_eq!(search_in(block).as_deref(), Some("rust 2027"));
     }
 
     #[test]

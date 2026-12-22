@@ -53,6 +53,10 @@ pub enum AgentEvent {
         id: String,
         json: String,
     },
+    /// The model searched the web with its provider's own search.
+    WebSearch {
+        query: String,
+    },
     /// The complete reply. It replaces the deltas.
     ReplyEnd {
         entry: String,
@@ -120,6 +124,8 @@ pub enum AgentEvent {
     },
     /// A subagent did something.
     Subagent {
+        /// The tool call that it works for.
+        call: String,
         id: String,
         kind: String,
         description: String,
@@ -142,6 +148,10 @@ pub enum AgentEvent {
     },
     /// There are other slash commands than before.
     CommandsChanged,
+    /// The session has another name.
+    Renamed {
+        name: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -166,9 +176,13 @@ pub enum Outcome {
     Refused {
         reason: String,
     },
-    /// A hook or a limit ended the run.
+    /// A hook or an extension ended the run.
     Stopped {
         reason: String,
+    },
+    /// The run reached the limit on requests to the model.
+    Limit {
+        turns: u32,
     },
     Failed {
         error: String,

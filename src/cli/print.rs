@@ -129,6 +129,7 @@ pub async fn run(args: &StartArgs) -> anyhow::Result<u8> {
         Outcome::Declined => "A call was declined.".to_owned(),
         Outcome::Refused { reason } => format!("The model declined to answer: {reason}"),
         Outcome::Stopped { reason } => format!("Stopped: {reason}"),
+        Outcome::Limit { turns } => format!("Stopped after {}.", plural(*turns as usize, "turn")),
         Outcome::Failed { error } => error.clone(),
     };
     eprintln!("vh: {problem}");
@@ -184,7 +185,7 @@ fn result(agent: &Agent, outcome: &Outcome, answer: &str, turns: u32, started: I
     let usage = session.total_usage();
     let subtype = match outcome {
         Outcome::Done => "success",
-        Outcome::Stopped { .. } => "error_max_turns",
+        Outcome::Limit { .. } => "error_max_turns",
         _ => "error_during_execution",
     };
     json!({

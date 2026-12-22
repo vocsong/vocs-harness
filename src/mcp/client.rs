@@ -20,7 +20,7 @@ use super::{
     link::{Http, Link, Stdio},
 };
 use crate::{
-    jsonrpc::{Handler, METHOD_NOT_FOUND, RpcError},
+    jsonrpc::{Answered, Handler, METHOD_NOT_FOUND, RpcError},
     paths,
     util::{ellipsize, format_duration, lock},
 };
@@ -649,7 +649,12 @@ impl Incoming {
 
 #[async_trait]
 impl Handler for Incoming {
-    async fn request(self: Arc<Self>, method: String, params: Value) -> Result<Value, RpcError> {
+    async fn request(
+        self: Arc<Self>,
+        method: String,
+        params: Value,
+        _: Answered,
+    ) -> Result<Value, RpcError> {
         self.answer(&method, params).await
     }
 

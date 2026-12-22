@@ -51,6 +51,8 @@ pub enum Delta {
         id: String,
         json: String,
     },
+    /// The model searched the web, with these words.
+    Searched(String),
     /// Something the user should know.
     Notice(String),
 }

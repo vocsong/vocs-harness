@@ -61,14 +61,24 @@ pub fn attach(path: &Path, shown: &str) -> anyhow::Result<Block> {
     if bytes.contains(&0) {
         bail!("{shown} is neither text nor an image");
     }
-    let text = clean(&String::from_utf8_lossy(&bytes));
+    Ok(file(&String::from_utf8_lossy(&bytes), shown))
+}
+
+/// The text of a file as a part of a prompt.
+pub fn file(text: &str, shown: &str) -> Block {
+    let text = clean(text);
     let part = head(text.trim_end_matches('\n'), MAX_LINES, MAX_BYTES);
     let note = if part.is_whole() {
         String::new()
     } else {
         format!("\n[Cut after line {} of {}]", part.lines, part.total_lines)
     };
-    Ok(Block::text(format!("<file path=\"{shown}\">\n{}{note}\n</file>", part.text)))
+    Block::text(format!("<file path=\"{shown}\">\n{}{note}\n</file>", part.text))
+}
+
+/// The name of the file if a block is one that [`file`] made.
+pub fn attached(block: &Block) -> Option<&str> {
+    block.as_text()?.strip_prefix("<file path=\"")?.split_once("\">\n").map(|(name, _)| name)
 }
 
 /// A prompt that is not put together yet.
@@ -131,6 +141,8 @@ mod tests {
             input.text(),
             "<file path=\"a.txt\">\nalpha\n</file>\nfix this\n\n<piped_input>\nlog\n</piped_input>"
         );
+        assert_eq!(attached(&input.content[0]), Some("a.txt"));
+        assert_eq!(attached(&input.content[1]), None);
         assert_eq!(build(&[], Some("only this")).unwrap().unwrap().text(), "only this");
         assert_eq!(build(&[], None).unwrap(), None);
         assert!(build(&["@missing"], None).is_err());

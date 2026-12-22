@@ -382,10 +382,10 @@ const HOOKS = {
 };
 /** Our own events, which handlers get as they are. */
 const EVENTS = new Set(
-  `run_start run_end user_message reply_start thinking_start thinking_delta text_delta call_start
-  call_delta reply_end reply_discarded retry tool_start tool_progress tool_end queue
+  `run_start run_end user_message reply_start thinking_start thinking_delta text_delta web_search
+  call_start call_delta reply_end reply_discarded retry tool_start tool_progress tool_end queue
   compaction_start compaction_end usage mode_changed model_changed job subagent moved notice status
-  session`.split(/\s+/),
+  commands_changed renamed session`.split(/\s+/),
 );
 
 /** Texts that this extension sent, to recognize them when they come by as input. */

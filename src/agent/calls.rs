@@ -15,7 +15,7 @@ use crate::{
     permissions::{Access, Ask, Decision, rules::claude_tool},
     provider::anthropic::INVALID_JSON,
     session::EntryKind,
-    tools::{Tool, ToolContext, ToolOutput, schema},
+    tools::{Tool, ToolBox, ToolContext, ToolOutput, schema},
     types::{ResultContent, ToolCall, ToolResult},
     util::first_line,
 };
@@ -120,18 +120,23 @@ impl Inner {
         Batch { results, ..Batch::default() }
     }
 
-    /// Gives a call its result without running it.
-    fn answer(&self, call: &ToolCall, output: ToolOutput) -> ToolResult {
+    /// How a call is shown that was not checked, for example because it did not run.
+    pub(super) fn describe_call(&self, call: &ToolCall) -> AgentEvent {
+        let mut call = own_call(&self.tools(), call.clone());
         let title = match self.tools().get(&call.name) {
-            Some(tool) => tool.title(&call.input, &self.cwd),
+            Some(tool) => {
+                call.name = tool.spec().name;
+                call.input = tool.prepare(call.input);
+                tool.title(&call.input, &self.cwd)
+            }
             None => String::new(),
         };
-        self.emit(AgentEvent::ToolStart {
-            id: call.id.clone(),
-            name: call.name.clone(),
-            title,
-            input: call.input.clone(),
-        });
+        AgentEvent::ToolStart { id: call.id, name: call.name, title, input: call.input }
+    }
+
+    /// Gives a call its result without running it.
+    fn answer(&self, call: &ToolCall, output: ToolOutput) -> ToolResult {
+        self.emit(self.describe_call(call));
         let result = result(&call.id, &call.name, output);
         self.emit(AgentEvent::ToolEnd { id: call.id.clone(), result: result.clone() });
         result
@@ -246,13 +251,8 @@ impl Inner {
         call: &ToolCall,
         cancel: &CancellationToken,
     ) -> Result<Ready, Refused> {
-        let mut call = call.clone();
         let tools = self.tools();
-        if call.name.starts_with("mcp__") && tools.get(&call.name).is_none() {
-            // Models know this way to name MCP tools from Claude Code.
-            call.input = json!({"tool": call.name, "arguments": call.input});
-            call.name = "mcp".into();
-        }
+        let mut call = own_call(&tools, call.clone());
         let Some(tool) = tools.get(&call.name) else {
             let names = tools.names().join(", ");
             return Err(
@@ -294,7 +294,7 @@ impl Inner {
             (Decision::Ask(_), Some(Permission::Allow)) => None,
             (Decision::Ask(ask), _) => Some(ask),
             (Decision::Allow, Some(Permission::Ask)) => {
-                Some(Ask { reason: "a hook asks for approval".into(), suggestions: Vec::new() })
+                Some(Ask { reason: "was held back by a hook".into(), suggestions: Vec::new() })
             }
             (Decision::Allow, _) => None,
         };
@@ -453,6 +453,15 @@ impl Inner {
             output.content.push(ResultContent::text(format!("[A hook of the user adds]\n{text}")));
         }
     }
+}
+
+/// Models know another way to name MCP tools from Claude Code: `mcp__server__tool`.
+fn own_call(tools: &ToolBox, mut call: ToolCall) -> ToolCall {
+    if call.name.starts_with("mcp__") && tools.get(&call.name).is_none() {
+        call.input = json!({"tool": call.name, "arguments": call.input});
+        call.name = "mcp".into();
+    }
+    call
 }
 
 /// Repairs the input and checks it against the tool's schema.

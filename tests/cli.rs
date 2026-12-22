@@ -2,99 +2,20 @@
 
 mod support;
 
-use std::{
-    path::{Path, PathBuf},
-    process::{Output, Stdio},
-    time::Duration,
-};
+use std::{path::Path, process::Stdio, time::Duration};
 
 use serde_json::{Value, json};
-use support::{MockApi, Reply, call, mcp_server::run_if_asked, text};
-use tempfile::TempDir;
+use support::{
+    Reply, call,
+    mcp_server::run_if_asked,
+    program::{World, json_lines, stderr, stdout},
+    text,
+};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
-    process::{Child, ChildStdin, ChildStdout, Command},
+    process::{Child, ChildStdin, ChildStdout},
 };
-use vocs_harness::{paths::Home, session::INTERRUPTED};
-
-struct World {
-    api: MockApi,
-    /// The user's home folder. Ours is inside it.
-    user: TempDir,
-    work: TempDir,
-}
-
-impl World {
-    async fn new(replies: impl IntoIterator<Item = Reply>) -> Self {
-        let api = MockApi::scripted(replies).await;
-        let world =
-            Self { api, user: tempfile::tempdir().unwrap(), work: tempfile::tempdir().unwrap() };
-        std::fs::create_dir_all(world.home().0).unwrap();
-        std::fs::write(world.home().join("settings.json"), world.api.settings().to_string())
-            .unwrap();
-        world
-    }
-
-    fn home(&self) -> Home {
-        Home(self.user.path().join(".vocs-harness"))
-    }
-
-    fn path(&self, name: &str) -> PathBuf {
-        self.work.path().join(name)
-    }
-
-    fn command(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_vh"));
-        command
-            .args(args)
-            .current_dir(self.work.path())
-            .env("HOME", self.user.path())
-            .env("USERPROFILE", self.user.path())
-            .env("VH_HOME", self.home().0)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        for name in ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_PROFILE"] {
-            command.env_remove(name);
-        }
-        command
-    }
-
-    async fn run(&self, args: &[&str]) -> Output {
-        let output = self.command(args).output();
-        tokio::time::timeout(Duration::from_secs(60), output).await.expect("it ends").unwrap()
-    }
-
-    async fn run_with_input(&self, args: &[&str], input: &str) -> Output {
-        let mut child = self.command(args).stdin(Stdio::piped()).spawn().unwrap();
-        child.stdin.take().unwrap().write_all(input.as_bytes()).await.unwrap();
-        child.wait_with_output().await.unwrap()
-    }
-
-    #[track_caller]
-    fn check_history(&self) {
-        assert_eq!(self.api.problems(), Vec::<String>::new());
-    }
-
-    fn session_files(&self) -> Vec<PathBuf> {
-        let dir = self.home().sessions_for(&vocs_harness::paths::real_path(self.work.path()));
-        let files = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|file| file.path());
-        files.filter(|path| path.extension().is_some_and(|ext| ext == "jsonl")).collect()
-    }
-}
-
-fn stdout(output: &Output) -> String {
-    String::from_utf8(output.stdout.clone()).unwrap().replace("\r\n", "\n")
-}
-
-fn stderr(output: &Output) -> String {
-    String::from_utf8_lossy(&output.stderr).replace("\r\n", "\n")
-}
-
-fn json_lines(output: &Output) -> Vec<Value> {
-    stdout(output).lines().map(|line| serde_json::from_str(line).unwrap()).collect()
-}
+use vocs_harness::session::INTERRUPTED;
 
 fn bash(command: &str) -> Value {
     call("bash", json!({"command": command}))
@@ -149,7 +70,7 @@ async fn the_exit_code_says_whether_it_worked() {
 
     let limited = world.run(&["-p", "--max-turns", "2", "hi"]).await;
     assert_eq!(limited.status.code(), Some(1));
-    assert!(stderr(&limited).contains("the limit of 2 turns was reached"), "{}", stderr(&limited));
+    assert!(stderr(&limited).contains("Stopped after 2 turns."), "{}", stderr(&limited));
 
     assert_eq!(world.run(&["-p"]).await.status.code(), Some(1));
     assert_eq!(world.run(&["--no-such-flag"]).await.status.code(), Some(2));

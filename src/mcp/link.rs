@@ -16,6 +16,7 @@ use reqwest::{
     header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue},
 };
 use serde_json::{Value, json};
+use tokio::sync::oneshot;
 
 use super::{
     ServerConfig,
@@ -350,7 +351,8 @@ impl Http {
                 Some(method) if theirs.is_null() => self.handler.notification(method, params),
                 Some(method) => {
                     // Only servers of the older versions ask this way.
-                    let work = self.handler.clone().request(method.to_owned(), params);
+                    let (sent, answered) = oneshot::channel();
+                    let work = self.handler.clone().request(method.to_owned(), params, answered);
                     let http = self.clone();
                     tokio::spawn(async move {
                         let mut reply = json!({"jsonrpc": "2.0", "id": theirs});
@@ -359,6 +361,7 @@ impl Http {
                             Err(error) => reply["error"] = json!(error),
                         }
                         let _ = http.post(&reply, &[]).await;
+                        let _ = sent.send(());
                     });
                 }
                 None if theirs == id || theirs.as_str() == Some(&id.to_string()) => {
