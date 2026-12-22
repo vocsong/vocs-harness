@@ -32,6 +32,7 @@ pub use self::events::{
     AgentEvent, Approval, ApprovalRequest, Choice, Forward, Frontend, Interceptor, Level, Outcome,
     PlanReview, Question, Scope, Unattended, UserInput,
 };
+pub use self::history::past;
 use self::resources::{AgentKind, Resources};
 use crate::{
     checkpoints::{self, Change, Files},

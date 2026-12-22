@@ -8,9 +8,8 @@ use serde_json::Value;
 use super::{Extension, Reached, process::ToolInfo};
 use crate::{
     permissions::Access,
-    tools::{Tool, ToolContext, ToolOutput, foreign},
+    tools::{Tool, ToolContext, ToolOutput, foreign, in_brief},
     types::ToolSpec,
-    util::{ellipsize, first_line},
 };
 
 pub(super) struct ExtensionTool {
@@ -45,16 +44,7 @@ impl Tool for ExtensionTool {
         if let Some(tool) = &self.replaced {
             return tool.title(input, cwd);
         }
-        let show = |value: &Value| match value {
-            Value::String(text) => first_line(text, 120),
-            other => ellipsize(&other.to_string(), 120),
-        };
-        let arguments: Vec<(&String, &Value)> = input.as_object().into_iter().flatten().collect();
-        if let [(_, value)] = arguments[..] {
-            return show(value);
-        }
-        let pairs = arguments.iter().map(|(name, value)| format!("{name}: {}", show(value)));
-        ellipsize(&pairs.collect::<Vec<_>>().join(", "), 200)
+        in_brief(input)
     }
 
     async fn run(&self, input: Value, cx: &ToolContext) -> ToolOutput {

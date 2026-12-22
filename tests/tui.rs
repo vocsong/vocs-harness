@@ -32,6 +32,10 @@ async fn a_prompt_is_answered_and_the_session_goes_on_later() {
     assert!(screen.contains("> how many parts are there?"), "{screen}");
     assert!(screen.contains("It has two parts:"), "Markdown is shown as text:\n{screen}");
     vh.wait_until("the end of the reply", |screen| !screen.contains("to stop")).await;
+    vh.send("/export page.html").await;
+    vh.wait_for("Written to ").await;
+    let page = std::fs::read_to_string(world.path("page.html")).unwrap();
+    assert!(page.contains("<strong>two</strong> parts"), "{page}");
     vh.press("ctrl+d").await;
     assert_eq!(vh.exit_code().await, 0);
     let screen = vh.screen();

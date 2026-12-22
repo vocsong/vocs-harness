@@ -1,7 +1,11 @@
 //! Runs the tool calls of one reply: checks each, asks for approval, and runs what does not
 //! interfere at the same time.
 
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 use serde_json::{Map, Value, json};
 use tokio::{sync::watch, task::JoinSet};
@@ -11,11 +15,11 @@ use super::{AgentEvent, Approval, ApprovalRequest, Inner, Level, Outcome, Scope}
 use crate::{
     checkpoints::Change,
     hooks::{self, Event, Permission},
-    paths,
+    mcp, paths,
     permissions::{Access, Ask, Decision, rules::claude_tool},
     provider::anthropic::INVALID_JSON,
     session::EntryKind,
-    tools::{Tool, ToolBox, ToolContext, ToolOutput, schema},
+    tools::{Tool, ToolBox, ToolContext, ToolOutput, in_brief, schema},
     types::{ResultContent, ToolCall, ToolResult},
     util::first_line,
 };
@@ -120,18 +124,8 @@ impl Inner {
         Batch { results, ..Batch::default() }
     }
 
-    /// How a call is shown that was not checked, for example because it did not run.
     pub(super) fn describe_call(&self, call: &ToolCall) -> AgentEvent {
-        let mut call = own_call(&self.tools(), call.clone());
-        let title = match self.tools().get(&call.name) {
-            Some(tool) => {
-                call.name = tool.spec().name;
-                call.input = tool.prepare(call.input);
-                tool.title(&call.input, &self.cwd)
-            }
-            None => String::new(),
-        };
-        AgentEvent::ToolStart { id: call.id, name: call.name, title, input: call.input }
+        describe(&self.tools(), &self.cwd, call)
     }
 
     /// Gives a call its result without running it.
@@ -453,6 +447,21 @@ impl Inner {
             output.content.push(ResultContent::text(format!("[A hook of the user adds]\n{text}")));
         }
     }
+}
+
+/// How a call is shown that was not checked, for example because it did not run.
+pub(super) fn describe(tools: &ToolBox, cwd: &Path, call: &ToolCall) -> AgentEvent {
+    let mut call = own_call(tools, call.clone());
+    let title = match tools.get(&call.name) {
+        Some(tool) => {
+            call.name = tool.spec().name;
+            call.input = tool.prepare(call.input);
+            tool.title(&call.input, cwd)
+        }
+        None if call.name == "mcp" => mcp::title(&call.input),
+        None => in_brief(&call.input),
+    };
+    AgentEvent::ToolStart { id: call.id, name: call.name, title, input: call.input }
 }
 
 /// Models know another way to name MCP tools from Claude Code: `mcp__server__tool`.

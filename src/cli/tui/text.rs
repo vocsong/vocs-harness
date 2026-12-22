@@ -59,6 +59,26 @@ impl Style {
         Self { strike: true, ..self }
     }
 
+    /// The names of its parts, for places other than a terminal.
+    pub fn names(self) -> Vec<&'static str> {
+        let color = self.color.map(|color| match color {
+            Color::Red => "red",
+            Color::Green => "green",
+            Color::Yellow => "yellow",
+            Color::Magenta => "magenta",
+            Color::Cyan => "cyan",
+        });
+        let parts = [
+            (self.bold, "bold"),
+            (self.dim, "dim"),
+            (self.italic, "italic"),
+            (self.underline, "underline"),
+            (self.strike, "strike"),
+        ];
+        let parts = parts.into_iter().filter_map(|(on, name)| on.then_some(name));
+        color.into_iter().chain(parts).collect()
+    }
+
     /// The sequence that switches a terminal to this style, whatever it had before.
     fn write(self, colors: bool, out: &mut String) {
         out.push_str("\x1b[0");

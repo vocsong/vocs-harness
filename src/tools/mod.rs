@@ -26,6 +26,7 @@ use crate::{
     permissions::{Access, rules::canonical_tool},
     proc::Shell,
     types::{ResultContent, ToolSpec},
+    util::{ellipsize, first_line},
 };
 
 #[async_trait]
@@ -154,6 +155,20 @@ pub fn preview(name: &str, input: &Value, cwd: &Path) -> Option<Result<Value, St
         details["created"] = old.is_none().into();
         details
     }))
+}
+
+/// The arguments of a tool that nothing is known about, as the title of a call.
+pub fn in_brief(input: &Value) -> String {
+    let show = |value: &Value| match value {
+        Value::String(text) => first_line(text, 120),
+        other => ellipsize(&other.to_string(), 120),
+    };
+    let arguments: Vec<(&String, &Value)> = input.as_object().into_iter().flatten().collect();
+    if let [(_, value)] = arguments[..] {
+        return show(value);
+    }
+    let pairs = arguments.iter().map(|(name, value)| format!("{name}: {}", show(value)));
+    ellipsize(&pairs.collect::<Vec<_>>().join(", "), 200)
 }
 
 /// A string argument, for titles.

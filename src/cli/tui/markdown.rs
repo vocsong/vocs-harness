@@ -11,6 +11,12 @@ use super::{
     text::{ACCENT, BOLD, DIM, GOOD, Line, PLAIN, Style, tidy},
 };
 
+/// What models use beyond plain Markdown.
+pub const EXTRAS: Options = Options::ENABLE_TABLES
+    .union(Options::ENABLE_STRIKETHROUGH)
+    .union(Options::ENABLE_TASKLISTS)
+    .union(Options::ENABLE_GFM);
+
 pub struct Rendered {
     pub lines: Vec<Line>,
     /// How many of the lines stay as they are, whatever comes after this text.
@@ -24,11 +30,7 @@ pub struct Rendered {
 pub fn render(source: &str, width: usize, follows: bool) -> Rendered {
     let complete = source.rfind('\n').map_or(0, |end| end + 1);
     let mut writer = Writer { source, complete, width, follows, ..Writer::default() };
-    let options = Options::ENABLE_TABLES
-        | Options::ENABLE_STRIKETHROUGH
-        | Options::ENABLE_TASKLISTS
-        | Options::ENABLE_GFM;
-    for (event, range) in Parser::new_ext(source, options).into_offset_iter() {
+    for (event, range) in Parser::new_ext(source, EXTRAS).into_offset_iter() {
         writer.event(event, range);
     }
     writer.flush();

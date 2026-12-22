@@ -383,6 +383,14 @@ impl Call {
     }
 }
 
+/// A finished call in full: what it was, and what came of it.
+pub fn finished_call(name: &str, title: &str, result: &ToolResult) -> (Vec<Line>, Vec<Line>) {
+    let look = Look { width: 10_000, details: true, key: "" };
+    let mut call = Call::new("", name, title);
+    call.end(result);
+    (call.head(&look), call.body(&look))
+}
+
 /// The output of a command without what its first line says already.
 fn command_output(text: &str) -> &str {
     let text = text.trim_end();

@@ -188,7 +188,7 @@ mod tests {
 
         assert_eq!(by_id(&home, &ids[0]).as_ref(), Some(&first.path));
         assert_eq!(by_id(&home, &ids[0][..12]), None);
-        assert_eq!(by_id(&home, "Ã©"), None);
+        assert_eq!(by_id(&home, "é"), None);
         delete(&first.path).unwrap();
         assert_eq!(by_id(&home, &ids[0]), None);
         assert_eq!(all(&home).len(), 1);

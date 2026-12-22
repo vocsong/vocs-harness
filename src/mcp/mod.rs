@@ -24,7 +24,7 @@ use tokio_util::sync::CancellationToken;
 
 pub use self::{
     client::{Client, Failure, ToolInfo},
-    tool::McpTool,
+    tool::{McpTool, title},
 };
 use crate::agent::Frontend;
 

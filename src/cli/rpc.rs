@@ -5,6 +5,7 @@
 
 use std::{
     collections::HashMap,
+    path::Path,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -21,7 +22,7 @@ use tokio::{
 };
 
 use super::{
-    RunArgs, say,
+    RunArgs, export, say,
     setup::{NOT_TRUSTED, Setup},
 };
 use crate::{
@@ -378,6 +379,12 @@ async fn handle(
             return moved(agent.move_to(text(body, "entry")?, files));
         }
         "restore_files" => return moved(agent.restore_files(text(body, "entry")?)),
+        "export_html" => {
+            let events = agent.history();
+            let to = body["outputPath"].as_str().map(Path::new);
+            let path = export::write(&agent.session(), &events, to, agent.cwd());
+            return Ok(json!({"path": path.map_err(|error| format!("{error:#}"))?}));
+        }
         "" => return Err("\"type\" is missing".into()),
         _ => return Err(format!("unknown command \"{command}\"")),
     }

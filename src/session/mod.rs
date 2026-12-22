@@ -4,7 +4,6 @@
 //! parent. The conversation is the path from the root to the current leaf, so going back to an
 //! earlier point and continuing from there keeps both branches in one file.
 
-pub mod export;
 pub mod list;
 
 use std::{

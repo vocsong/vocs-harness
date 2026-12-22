@@ -1,22 +1,22 @@
 //! The interactive interface in the terminal.
 
 mod app;
-mod blocks;
+pub(super) mod blocks;
 mod clipboard;
 mod commands;
 mod complete;
 mod dialogs;
 mod editor;
-mod highlight;
+pub(super) mod highlight;
 mod keys;
-mod markdown;
+pub(super) mod markdown;
 mod menu;
 mod pickers;
 mod prompts;
 mod screen;
 mod status;
 mod terminal;
-mod text;
+pub(super) mod text;
 mod tree;
 
 use std::io::{self, Stdout};

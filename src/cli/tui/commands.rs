@@ -1,6 +1,6 @@
 //! The commands of the interface, which begin with a slash.
 
-use std::fmt::Write as _;
+use std::{fmt::Write as _, path::Path};
 
 use super::{
     app::App,
@@ -10,6 +10,7 @@ use super::{
 };
 use crate::{
     agent::{Agent, Level, When},
+    cli::export::{self, CAUTION},
     config::{self, Trust},
     paths::{self, PROJECT_DIR},
     permissions::Mode,
@@ -50,6 +51,7 @@ pub const BUILT_IN: &[Command] = &[
     command("name", &["rename"], "[name]", "name the session"),
     command("compact", &[], "[what to keep]", "summarize the conversation to free the context"),
     command("copy", &[], "", "copy the last answer"),
+    command("export", &[], "[file]", "write the conversation as an HTML page"),
     command(
         "session",
         &["status", "cost", "usage"],
@@ -189,6 +191,17 @@ impl App {
                 });
             }
             "copy" => self.copy_reply(),
+            "export" => {
+                let events = agent.history();
+                let to = Some(arguments).filter(|file| !file.is_empty()).map(Path::new);
+                match export::write(&agent.session(), &events, to, agent.cwd()) {
+                    Ok(path) => {
+                        let text = format!("Written to {}. {CAUTION}", paths::tilde(&path));
+                        self.note(Level::Info, text);
+                    }
+                    Err(error) => self.report(Err(error)),
+                }
+            }
             "session" => self.show_session(agent),
             "jobs" => self.jobs(agent, arguments),
             "permissions" => self.permissions(agent, arguments),

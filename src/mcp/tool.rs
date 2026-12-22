@@ -342,6 +342,20 @@ impl Servers {
     }
 }
 
+/// How a call of the tool is shown.
+pub fn title(input: &Value) -> String {
+    let name = text_arg(input, "tool");
+    if name.is_empty() {
+        return format!("search: {}", text_arg(input, "search"));
+    }
+    match &input["arguments"] {
+        Value::Object(arguments) if !arguments.is_empty() => {
+            format!("{name} {}", ellipsize(&input["arguments"].to_string(), 200))
+        }
+        _ => name.to_owned(),
+    }
+}
+
 #[async_trait]
 impl Tool for McpTool {
     fn spec(&self) -> ToolSpec {
@@ -381,16 +395,7 @@ impl Tool for McpTool {
     }
 
     fn title(&self, input: &Value, _: &Path) -> String {
-        let name = text_arg(input, "tool");
-        if name.is_empty() {
-            return format!("search: {}", text_arg(input, "search"));
-        }
-        match &input["arguments"] {
-            Value::Object(arguments) if !arguments.is_empty() => {
-                format!("{name} {}", ellipsize(&input["arguments"].to_string(), 200))
-            }
-            _ => name.to_owned(),
-        }
+        title(input)
     }
 
     async fn run(&self, input: Value, cx: &ToolContext) -> ToolOutput {

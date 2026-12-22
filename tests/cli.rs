@@ -398,6 +398,37 @@ async fn extensions_can_be_listed_and_used_from_the_command_line() {
 }
 
 #[tokio::test]
+async fn a_session_can_be_exported_as_a_page() {
+    let world = World::new([
+        Reply::call("agent", json!({"description": "look", "prompt": "Look around"})),
+        Reply::text("I looked."),
+        Reply::text("**Done.**"),
+    ])
+    .await;
+    let nothing = world.run(&["export"]).await;
+    assert_eq!(nothing.status.code(), Some(1));
+    assert!(stderr(&nothing).contains("there are no sessions in this folder"));
+
+    world.run(&["-p", "--yolo", "Is <this> safe?"]).await;
+    let export = world.run(&["export"]).await;
+    assert!(stderr(&export).contains("Look through it before you share it"));
+    let path = std::path::PathBuf::from(stdout(&export).trim());
+    let folder = |path: &std::path::Path| path.canonicalize().unwrap();
+    assert_eq!(folder(path.parent().unwrap()), folder(world.work.path()));
+    let page = std::fs::read_to_string(&path).unwrap();
+    for part in ["Is &lt;this&gt; safe?", "Look around", "I looked.", "<strong>Done.</strong>"] {
+        assert!(page.contains(part), "{part}\n{page}");
+    }
+
+    assert_eq!(stdout(&world.run(&["export", "-o", "-"]).await).trim_end(), page);
+    let mut client = Client::start(&world, &["-c"]).await;
+    let command = json!({"type": "export_html", "outputPath": "other.html"});
+    let data = client.call(command).await.unwrap();
+    assert!(data["path"].as_str().unwrap().ends_with("other.html"));
+    assert_eq!(std::fs::read_to_string(world.path("other.html")).unwrap(), page);
+}
+
+#[tokio::test]
 async fn a_question_with_fixed_answers_takes_no_other() {
     let world = World::new([]).await;
     let sure = r#"export default (vh) => vh.registerCommand("sure", {

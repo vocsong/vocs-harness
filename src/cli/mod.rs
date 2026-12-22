@@ -2,6 +2,7 @@
 
 mod acp;
 mod admin;
+mod export;
 mod extensions;
 mod input;
 mod mcp;
@@ -169,6 +170,14 @@ enum Command {
         #[command(subcommand)]
         action: Option<SessionAction>,
     },
+    /// Write a session as an HTML page, to read or to share
+    Export {
+        /// The session, given by id, name or file. Without it, the last one of this folder
+        session: Option<String>,
+        /// Where to write the page. "-" prints it
+        #[arg(short, long, value_name = "FILE")]
+        output: Option<PathBuf>,
+    },
     /// List models
     Models {
         /// Show models whose name contains this, also of providers without a key
@@ -261,6 +270,9 @@ async fn run(cli: Cli) -> anyhow::Result<u8> {
             None => admin::sessions(all, json),
             Some(SessionAction::Delete { sessions }) => admin::delete_sessions(&sessions),
         },
+        Some(Command::Export { session, output }) => {
+            export::run(session.as_deref(), output.as_deref())
+        }
         Some(Command::Models { search, json }) => admin::models(search.as_deref(), json),
         Some(Command::Trust { revoke, list, dir }) => admin::trust(revoke, list, dir),
         Some(Command::Mcp { action }) => mcp::run(action).await,
