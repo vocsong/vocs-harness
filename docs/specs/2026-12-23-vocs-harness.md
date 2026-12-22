@@ -103,7 +103,7 @@ native binary called `vh`.
 - [x] S3
 - [x] S4
 - [x] S5
-- [ ] S6
+- [x] S6
 - [ ] S7
 - [ ] S8
 - [ ] S9

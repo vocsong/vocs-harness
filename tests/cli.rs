@@ -118,6 +118,24 @@ async fn print_writes_only_the_answer() {
 }
 
 #[tokio::test]
+async fn a_subagent_that_ends_does_not_end_the_program() {
+    let world = World::new([
+        Reply::call("agent", json!({"description": "look around", "prompt": "count the files"})),
+        Reply::text("There are 7 files."),
+        Reply::text("The subagent counted seven."),
+    ])
+    .await;
+    let output = world.run(&["-p", "--output-format", "stream-json", "how many files?"]).await;
+    let lines = json_lines(&output);
+    let result = lines.last().unwrap();
+    assert_eq!(result["result"], "The subagent counted seven.", "{}", stderr(&output));
+    let ends = |line: &&Value| line["type"] == "run_end";
+    assert_eq!(lines.iter().filter(ends).count(), 1);
+    assert!(lines.iter().any(|line| line["type"] == "subagent"));
+    world.check_history();
+}
+
+#[tokio::test]
 async fn the_exit_code_says_whether_it_worked() {
     let world = World::new([
         Reply::error(400, "invalid_request_error", "Your credit balance is too low"),

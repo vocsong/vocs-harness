@@ -40,7 +40,7 @@ pub fn attach(path: &Path, shown: &str) -> anyhow::Result<Block> {
         bail!("{shown} is neither text nor an image");
     }
     let text = clean(&String::from_utf8_lossy(&bytes));
-    let part = head(&text, MAX_LINES, MAX_BYTES);
+    let part = head(text.trim_end_matches('\n'), MAX_LINES, MAX_BYTES);
     let note = if part.is_whole() {
         String::new()
     } else {
