@@ -1,0 +1,403 @@
+//! The real `vh` program against the mock API.
+
+mod support;
+
+use std::{
+    path::{Path, PathBuf},
+    process::{Output, Stdio},
+    time::Duration,
+};
+
+use serde_json::{Value, json};
+use support::{MockApi, Reply, call, text};
+use tempfile::TempDir;
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
+    process::{Child, ChildStdin, ChildStdout, Command},
+};
+use vocs_harness::{paths::Home, session::INTERRUPTED};
+
+struct World {
+    api: MockApi,
+    /// The user's home folder. Ours is inside it.
+    user: TempDir,
+    work: TempDir,
+}
+
+impl World {
+    async fn new(replies: impl IntoIterator<Item = Reply>) -> Self {
+        let api = MockApi::scripted(replies).await;
+        let world =
+            Self { api, user: tempfile::tempdir().unwrap(), work: tempfile::tempdir().unwrap() };
+        std::fs::create_dir_all(world.home().0).unwrap();
+        std::fs::write(world.home().join("settings.json"), world.api.settings().to_string())
+            .unwrap();
+        world
+    }
+
+    fn home(&self) -> Home {
+        Home(self.user.path().join(".vocs-harness"))
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.work.path().join(name)
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_vh"));
+        command
+            .args(args)
+            .current_dir(self.work.path())
+            .env("HOME", self.user.path())
+            .env("USERPROFILE", self.user.path())
+            .env("VH_HOME", self.home().0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        for name in ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_PROFILE"] {
+            command.env_remove(name);
+        }
+        command
+    }
+
+    async fn run(&self, args: &[&str]) -> Output {
+        let output = self.command(args).output();
+        tokio::time::timeout(Duration::from_secs(60), output).await.expect("it ends").unwrap()
+    }
+
+    async fn run_with_input(&self, args: &[&str], input: &str) -> Output {
+        let mut child = self.command(args).stdin(Stdio::piped()).spawn().unwrap();
+        child.stdin.take().unwrap().write_all(input.as_bytes()).await.unwrap();
+        child.wait_with_output().await.unwrap()
+    }
+
+    #[track_caller]
+    fn check_history(&self) {
+        assert_eq!(self.api.problems(), Vec::<String>::new());
+    }
+
+    fn session_files(&self) -> Vec<PathBuf> {
+        let dir = self.home().sessions_for(&vocs_harness::paths::real_path(self.work.path()));
+        let files = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|file| file.path());
+        files.filter(|path| path.extension().is_some_and(|ext| ext == "jsonl")).collect()
+    }
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8(output.stdout.clone()).unwrap().replace("\r\n", "\n")
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).replace("\r\n", "\n")
+}
+
+fn json_lines(output: &Output) -> Vec<Value> {
+    stdout(output).lines().map(|line| serde_json::from_str(line).unwrap()).collect()
+}
+
+fn bash(command: &str) -> Value {
+    call("bash", json!({"command": command}))
+}
+
+#[tokio::test]
+async fn print_writes_only_the_answer() {
+    let world = World::new([
+        Reply::new([text("Let me look."), bash("echo 42")]),
+        Reply::text("The answer is 42.\nReally."),
+    ])
+    .await;
+    let output = world.run(&["-p", "what", "is it?"]).await;
+    assert_eq!(stdout(&output), "The answer is 42.\nReally.\n");
+    assert_eq!(stderr(&output), "");
+    assert_eq!(output.status.code(), Some(0));
+    let calls = world.api.calls();
+    assert_eq!(calls[0].last_input(), "what is it?");
+    assert!(calls[0].transcript().contains("Nobody is there to answer questions"));
+    world.check_history();
+}
+
+#[tokio::test]
+async fn the_exit_code_says_whether_it_worked() {
+    let world = World::new([
+        Reply::error(400, "invalid_request_error", "Your credit balance is too low"),
+        Reply::new([bash("echo 1")]),
+        Reply::new([bash("echo 2")]),
+    ])
+    .await;
+    let failed = world.run(&["-p", "hi"]).await;
+    assert_eq!((failed.status.code(), stdout(&failed).as_str()), (Some(1), ""));
+    assert!(stderr(&failed).contains("credit balance is too low"), "{}", stderr(&failed));
+
+    let limited = world.run(&["-p", "--max-turns", "2", "hi"]).await;
+    assert_eq!(limited.status.code(), Some(1));
+    assert!(stderr(&limited).contains("the limit of 2 turns was reached"), "{}", stderr(&limited));
+
+    assert_eq!(world.run(&["-p"]).await.status.code(), Some(1));
+    assert_eq!(world.run(&["--no-such-flag"]).await.status.code(), Some(2));
+    let unknown = world.run(&["-p", "-m", "no-such-model", "hi"]).await;
+    assert_eq!(unknown.status.code(), Some(1));
+    assert!(stderr(&unknown).contains("no-such-model"), "{}", stderr(&unknown));
+}
+
+#[tokio::test]
+async fn json_output_describes_the_run() {
+    let replies = || [Reply::new([bash("echo 1")]), Reply::text("done")];
+    let world = World::new(replies().into_iter().chain(replies())).await;
+    let output = world.run(&["-p", "--output-format", "json", "go"]).await;
+    let [result] = &json_lines(&output)[..] else { panic!("not one line") };
+    assert_eq!(result["type"], "result");
+    assert_eq!((&result["result"], &result["is_error"]), (&json!("done"), &json!(false)));
+    assert_eq!(result["num_turns"], 2);
+    assert!(result["total_cost_usd"].as_f64().unwrap() > 0.0);
+    assert!(Path::new(result["session_file"].as_str().unwrap()).is_file());
+
+    let output = world.run(&["-p", "--output-format", "stream-json", "--partial", "go"]).await;
+    let lines = json_lines(&output);
+    let types: Vec<&str> = lines.iter().map(|line| line["type"].as_str().unwrap()).collect();
+    assert_eq!((types[0], *types.last().unwrap()), ("session", "result"));
+    for expected in ["user_message", "text_delta", "tool_start", "tool_end", "usage", "run_end"] {
+        assert!(types.contains(&expected), "no {expected} in {types:?}");
+    }
+    world.check_history();
+}
+
+#[tokio::test]
+async fn pipes_and_files_are_part_of_the_prompt() {
+    let world = World::new([Reply::text("ok"), Reply::text("ok")]).await;
+    std::fs::write(world.path("a.txt"), "alpha\n").unwrap();
+    world.run_with_input(&["-p", "sum up", "@a.txt"], "from the pipe\n").await;
+    let input = world.api.calls()[0].last_input();
+    assert!(input.contains("alpha") && input.contains("sum up") && input.contains("from the pipe"));
+    // Without -p as well, because there is no terminal.
+    let output = world.run_with_input(&[], "just this\n").await;
+    assert_eq!(stdout(&output), "ok\n");
+    assert_eq!(world.api.calls()[1].last_input(), "just this");
+}
+
+#[tokio::test]
+async fn sessions_go_on_and_can_be_listed_and_deleted() {
+    let world = World::new([
+        Reply::text("one"),
+        Reply::text("two"),
+        Reply::text("three"),
+        Reply::text("four"),
+    ])
+    .await;
+    world.run(&["-p", "--name", "my work", "first"]).await;
+    world.run(&["-p", "-c", "second"]).await;
+    let transcript = world.api.calls()[1].transcript();
+    assert!(transcript.contains("user: first\n") && transcript.contains("assistant: one"));
+    // The model hears only once that nobody is there.
+    assert_eq!(transcript.matches("Nobody is there").count(), 1, "{transcript}");
+    assert_eq!(world.session_files().len(), 1);
+
+    world.run(&["-p", "--fork", "my work", "third"]).await;
+    assert!(world.api.calls()[2].transcript().contains("assistant: two"));
+    assert_eq!(world.session_files().len(), 2);
+    world.run(&["-p", "--no-session", "fourth"]).await;
+    assert_eq!(world.session_files().len(), 2);
+    world.check_history();
+
+    let listed = stdout(&world.run(&["sessions"]).await);
+    assert_eq!(listed.lines().count(), 2, "{listed}");
+    assert!(listed.contains("my work"), "{listed}");
+    let sessions: Value =
+        serde_json::from_str(&stdout(&world.run(&["sessions", "--json"]).await)).unwrap();
+    for session in sessions.as_array().unwrap() {
+        let output = world.run(&["sessions", "delete", session["id"].as_str().unwrap()]).await;
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    }
+    assert!(world.session_files().is_empty());
+}
+
+#[tokio::test]
+async fn a_killed_program_leaves_a_session_that_goes_on() {
+    let world =
+        World::new([Reply::new([bash("echo up > up.txt; sleep 60")]), Reply::text("I see.")]).await;
+    let mut child = world.command(&["-p", "--yolo", "deploy"]).spawn().unwrap();
+    for _ in 0..400 {
+        if world.path("up.txt").exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(world.path("up.txt").exists());
+    child.kill().await.unwrap();
+
+    let output = world.run(&["-p", "-c", "what happened?"]).await;
+    assert_eq!(stdout(&output), "I see.\n", "{}", stderr(&output));
+    assert!(world.api.calls()[1].transcript().contains(INTERRUPTED));
+    world.check_history();
+}
+
+#[tokio::test]
+async fn an_untrusted_project_cannot_run_or_allow_anything() {
+    let calls = || Reply::new([bash("touch allowed")]);
+    let world =
+        World::new([calls(), Reply::text("1"), calls(), Reply::text("2"), Reply::text("3")]).await;
+    let dir = world.path(".vocs-harness");
+    std::fs::create_dir(&dir).unwrap();
+    let hook = json!([{"hooks": [{"type": "command", "command": "touch hooked"}]}]);
+    let settings = json!({
+        "permissions": {"allow": ["Bash(touch:*)"]},
+        "hooks": {"SessionStart": hook},
+        "model": "no-such-model",
+    });
+    std::fs::write(dir.join("settings.json"), settings.to_string()).unwrap();
+
+    let output = world.run(&["-p", "go"]).await;
+    assert_eq!(stdout(&output), "1\n");
+    assert!(stderr(&output).contains("you have not trusted this folder"), "{}", stderr(&output));
+    assert!(!world.path("hooked").exists() && !world.path("allowed").exists());
+
+    // Trusted once: the hook runs and the rule counts.
+    let output = world.run(&["-p", "--trust", "-m", "opus", "go"]).await;
+    assert_eq!((stdout(&output).as_str(), stderr(&output).as_str()), ("2\n", ""));
+    assert!(world.path("hooked").exists() && world.path("allowed").exists());
+
+    std::fs::remove_file(world.path("hooked")).unwrap();
+    assert!(stdout(&world.run(&["trust"]).await).starts_with("Trusted: "));
+    world.run(&["-p", "-m", "opus", "go"]).await;
+    assert!(world.path("hooked").exists());
+    assert!(stdout(&world.run(&["trust", "--revoke"]).await).starts_with("No longer trusted"));
+}
+
+#[tokio::test]
+async fn settings_and_models_can_be_looked_at() {
+    let world = World::new([]).await;
+    let run = async |args: &[&str]| {
+        let output = world.run(args).await;
+        (output.status.code().unwrap(), stdout(&output) + &stderr(&output))
+    };
+    assert_eq!(run(&["config", "set", "model", "sonnet:high"]).await.0, 0);
+    assert_eq!(run(&["config", "get", "model"]).await, (0, "sonnet:high\n".into()));
+    assert_eq!(run(&["config", "set", "maxRetries", "3"]).await.0, 0);
+    let (code, error) = run(&["config", "set", "maxRetries", "many"]).await;
+    assert!(code == 1 && error.contains("cannot have this value"), "{error}");
+    let (_, shown) = run(&["config"]).await;
+    assert!(shown.contains("(hidden)") && !shown.contains("test-key"), "{shown}");
+    assert_eq!(run(&["config", "unset", "maxRetries"]).await.0, 0);
+    assert_eq!(run(&["config", "get", "maxRetries"]).await.0, 1);
+
+    let (_, models) = run(&["models"]).await;
+    assert!(models.contains("anthropic/claude-opus-5-6"), "{models}");
+    let (_, models) = run(&["models", "gpt-5"]).await;
+    assert!(models.contains("openai/gpt-5") && models.contains("no key"), "{models}");
+    let (_, report) = run(&["doctor"]).await;
+    assert!(report.contains("anthropic (settings)"), "{report}");
+    assert!(report.contains("anthropic/claude-sonnet-5-6"), "{report}");
+}
+
+/// A program that drives `vh rpc`.
+struct Client {
+    _child: Child,
+    input: ChildStdin,
+    lines: Lines<BufReader<ChildStdout>>,
+}
+
+impl Client {
+    async fn start(world: &World, args: &[&str]) -> Self {
+        let mut all = vec!["rpc"];
+        all.extend(args);
+        let mut child = world.command(&all).stdin(Stdio::piped()).spawn().unwrap();
+        let lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let mut client = Self { input: child.stdin.take().unwrap(), _child: child, lines };
+        client.until(|line| line["type"] == "ready").await;
+        client
+    }
+
+    async fn send(&mut self, command: Value) {
+        self.input.write_all(format!("{command}\n").as_bytes()).await.unwrap();
+    }
+
+    #[track_caller]
+    fn until<'a>(
+        &'a mut self,
+        mut fits: impl FnMut(&Value) -> bool + 'a,
+    ) -> impl Future<Output = Value> + 'a {
+        let caller = std::panic::Location::caller();
+        async move {
+            let mut seen = Vec::new();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+            while let Ok(line) = tokio::time::timeout_at(deadline, self.lines.next_line()).await {
+                let line = line.unwrap().expect("it is still running");
+                let line: Value = serde_json::from_str(&line).unwrap();
+                if fits(&line) {
+                    return line;
+                }
+                seen.push(line.to_string());
+            }
+            panic!("nothing fits at {caller}. Since then:\n{}", seen.join("\n"));
+        }
+    }
+
+    /// Sends a command and returns its data.
+    async fn call(&mut self, mut command: Value) -> Result<Value, String> {
+        command["id"] = "x".into();
+        self.send(command).await;
+        let response = self.until(|line| line["type"] == "response" && line["id"] == "x").await;
+        match response["success"].as_bool() {
+            Some(true) => Ok(response["data"].clone()),
+            _ => Err(response["error"].as_str().unwrap().to_owned()),
+        }
+    }
+}
+
+#[tokio::test]
+async fn other_programs_can_drive_the_agent() {
+    let world = World::new([
+        Reply::new([bash("touch once"), bash("touch never")]),
+        Reply::text("One of two."),
+        Reply::new([bash("sleep 60")]),
+        Reply::text("After the fork."),
+    ])
+    .await;
+    let mut client = Client::start(&world, &[]).await;
+    client.call(json!({"type": "prompt", "message": "go"})).await.unwrap();
+    let first = client.until(|line| line["type"] == "request").await;
+    assert_eq!(first["kind"], "approval");
+    assert_eq!(first["request"]["title"], "touch once");
+    let busy = client.call(json!({"type": "prompt", "message": "more"})).await;
+    assert!(busy.unwrap_err().contains("streamingBehavior"));
+    let answer = |request: &Value, decision: &str| json!({"type": "answer", "requestId": request["requestId"], "decision": decision});
+    client.send(answer(&first, "once")).await;
+    let second = client.until(|line| line["type"] == "request").await;
+    client.send(answer(&second, "decline")).await;
+    client.until(|line| line["type"] == "run_end" && line["outcome"]["kind"] == "done").await;
+    assert!(world.path("once").exists() && !world.path("never").exists());
+
+    let state = client.call(json!({"type": "set_effort", "effort": "high"})).await.unwrap();
+    assert_eq!(state["effort"], "high");
+    client.call(json!({"type": "set_mode", "mode": "bypassPermissions"})).await.unwrap();
+    let state = client.call(json!({"type": "get_state"})).await.unwrap();
+    assert_eq!(state["mode"], "bypassPermissions");
+    assert_eq!(state["running"], false);
+    assert!(client.call(json!({"type": "dance"})).await.unwrap_err().contains("unknown command"));
+
+    client.send(json!({"type": "prompt", "message": "wait"})).await;
+    client.until(|line| line["type"] == "tool_start").await;
+    client.call(json!({"type": "steer", "message": "hurry"})).await.unwrap();
+    client.send(json!({"type": "abort"})).await;
+    let end = client.until(|line| line["type"] == "run_end").await;
+    assert_eq!(end["outcome"]["kind"], "aborted");
+    assert_eq!(end["unsent"][0]["content"][0]["text"], "hurry");
+
+    let entries = client.call(json!({"type": "get_entries"})).await.unwrap();
+    let entry = entries["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["message"]["content"][0]["text"] == "wait");
+    let old = state["sessionId"].clone();
+    let state = client.call(json!({"type": "fork", "entry": entry.unwrap()["id"]})).await.unwrap();
+    assert_ne!(state["sessionId"], old);
+    let output = client.call(json!({"type": "bash", "command": "echo mine"})).await.unwrap();
+    assert_eq!(output["output"], "mine");
+    client.send(json!({"type": "prompt", "message": "again"})).await;
+    client.until(|line| line["type"] == "run_end").await;
+    let transcript = world.api.calls().last().unwrap().transcript();
+    assert!(transcript.contains("One of two.") && transcript.contains("$ echo mine"));
+    assert!(!transcript.contains("hurry"));
+    world.check_history();
+}

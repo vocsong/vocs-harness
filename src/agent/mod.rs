@@ -28,7 +28,7 @@ use tokio::sync::{Semaphore, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 pub use self::events::{
-    AgentEvent, Approval, ApprovalRequest, Choice, Frontend, Interceptor, Level, Outcome,
+    AgentEvent, Approval, ApprovalRequest, Choice, Forward, Frontend, Interceptor, Level, Outcome,
     PlanReview, Question, Scope, Unattended, UserInput,
 };
 use self::resources::{AgentKind, Resources};
@@ -658,10 +658,42 @@ impl Agent {
         Ok(Moved { prompt: None, restored: result.restored, skipped: result.skipped })
     }
 
-    /// Replaces the conversation with another session, for example a new one.
+    /// Starts an empty session in the same folder.
+    pub async fn new_session(&self) -> anyhow::Result<()> {
+        let session = Session::create(self.session_dir().as_deref(), self.cwd(), None);
+        self.switch_session(session).await
+    }
+
+    /// Goes on with a copy of the conversation up to an entry, or of all of it. If a person wrote
+    /// that entry, the copy ends just before it.
+    pub async fn fork(&self, entry: Option<&str>) -> anyhow::Result<()> {
+        let dir = self.session_dir();
+        let fork = {
+            let session = self.session();
+            let at = match entry {
+                Some(id) => {
+                    let entry = session.entry(id).context("there is no such entry")?;
+                    if is_prompt(&entry.kind) { entry.parent_id.clone() } else { Some(id.into()) }
+                }
+                None => session.leaf().map(str::to_owned),
+            };
+            session.fork(dir.as_deref(), at.as_deref())?
+        };
+        self.switch_session(fork).await
+    }
+
+    fn session_dir(&self) -> Option<PathBuf> {
+        let saved = self.session().path().is_some();
+        saved.then(|| self.home().sessions_for(self.cwd()))
+    }
+
+    /// Replaces the conversation with another session of the same folder.
     pub async fn switch_session(&self, session: Session) -> anyhow::Result<()> {
         if self.is_running() {
             bail!("the agent is working");
+        }
+        if paths::real_path(&session.header.cwd) != self.inner.cwd {
+            bail!("that session belongs to {}", session.header.cwd.display());
         }
         self.inner.end_session("clear").await;
         let context = session.context();
@@ -811,8 +843,11 @@ impl Inner {
     }
 
     fn emit(&self, event: AgentEvent) {
-        for interceptor in &self.shared.interceptors {
-            interceptor.observe(&event);
+        // The events of a subagent come from its parent, marked as such.
+        if self.kind.is_none() {
+            for interceptor in &self.shared.interceptors {
+                interceptor.observe(&event);
+            }
         }
         lock(&self.listeners).retain(|listener| listener.send(event.clone()).is_ok());
     }

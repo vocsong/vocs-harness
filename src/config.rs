@@ -139,7 +139,7 @@ pub struct CompatSettings {
     pub claude_settings: Option<bool>,
 }
 
-const KNOWN_KEYS: &[&str] = &[
+pub const KNOWN_KEYS: &[&str] = &[
     "$schema",
     "model",
     "effort",

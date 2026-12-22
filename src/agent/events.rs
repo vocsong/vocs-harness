@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tokio::sync::mpsc;
 
 use crate::{
     hooks,
@@ -264,6 +265,11 @@ pub trait Frontend: Send + Sync {
         self.can_ask()
     }
 
+    /// What the model has to know about this front end, for example that nobody can answer.
+    fn note(&self) -> Option<&'static str> {
+        None
+    }
+
     async fn approve(&self, request: ApprovalRequest) -> Approval;
 
     /// Returns `None` if the user does not want to answer.
@@ -281,6 +287,12 @@ impl Frontend for Unattended {
         false
     }
 
+    fn note(&self) -> Option<&'static str> {
+        Some(
+            "Nobody is there to answer questions in this run. The program ends with your final answer, which also stops background jobs, so wait for those whose result you need.",
+        )
+    }
+
     async fn approve(&self, _: ApprovalRequest) -> Approval {
         Approval::Decline { feedback: None, stop: false }
     }
@@ -291,6 +303,15 @@ impl Frontend for Unattended {
 
     async fn review_plan(&self, _: String) -> PlanReview {
         PlanReview::Decline { feedback: None }
+    }
+}
+
+/// Sends all events to a channel, from the first one on.
+pub struct Forward(pub mpsc::UnboundedSender<AgentEvent>);
+
+impl Interceptor for Forward {
+    fn observe(&self, event: &AgentEvent) {
+        let _ = self.0.send(event.clone());
     }
 }
 
@@ -309,5 +330,7 @@ pub trait Interceptor: Send + Sync {
         hooks::Outcome::default()
     }
 
+    /// Gets every event of the main agent, in order. It must return at once and not call the
+    /// agent, which can be locked at this point.
     fn observe(&self, _event: &AgentEvent) {}
 }

@@ -26,6 +26,9 @@ const PLAN_ON_PRINT: &str = "Give the plan as your answer.";
 const PLAN_OFF: &str = "Plan mode is off. You can make changes again.";
 const STOPPED: &str =
     "The user stopped you before you were finished. What you were doing may be incomplete.";
+const ATTENDED: &str = "The user is at the keyboard again and can answer questions.";
+/// The name under which the session remembers what the model was told about the front end.
+const FRONT_END: &str = "front_end";
 const CUT_OFF: &str = "Your reply was cut off because it reached the output limit. Go on exactly where it stopped, without repeating anything.";
 
 /// Why a request gave no reply.
@@ -337,6 +340,9 @@ impl Inner {
                 notes.push(PLAN_OFF.into());
             }
         }
+        if self.kind.is_none() {
+            notes.extend(self.front_end_note());
+        }
         let (jobs, more) = {
             let mut state = lock(&self.state);
             (std::mem::take(&mut state.ended_jobs), std::mem::take(&mut state.notes))
@@ -349,6 +355,30 @@ impl Inner {
         if !notes.is_empty() {
             self.record_message(Message::note(notes.join("\n\n")));
         }
+    }
+
+    /// What changed about the front end since the model last heard of it.
+    fn front_end_note(&self) -> Option<String> {
+        let told = {
+            let session = lock(&self.session);
+            let path = session.current_path();
+            let since = path.iter().rev();
+            let mut since =
+                since.take_while(|entry| !matches!(entry.kind, EntryKind::Compaction { .. }));
+            since.find_map(|entry| match &entry.kind {
+                EntryKind::Custom { name, data } if name == FRONT_END => {
+                    Some(data.as_str().map(str::to_owned))
+                }
+                _ => None,
+            })
+        };
+        let told = told.flatten();
+        let note = self.frontend.note();
+        if told.as_deref() == note {
+            return None;
+        }
+        self.record(EntryKind::Custom { name: FRONT_END.into(), data: note.into() });
+        Some(note.unwrap_or(ATTENDED).to_owned())
     }
 
     /// What plan mode means for the model.

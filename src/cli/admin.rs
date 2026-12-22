@@ -1,0 +1,439 @@
+//! Commands that do not start an agent.
+
+use std::{
+    path::{Path, PathBuf},
+    time::SystemTime,
+};
+
+use anyhow::{Context as _, bail};
+use serde_json::{Value, json};
+
+use super::{ConfigAction, say};
+use crate::{
+    agent::resources::Resources,
+    config::{self, Settings, Trust},
+    paths::{self, Home},
+    proc::{Shell, which},
+    provider::{
+        Registry, anthropic,
+        catalog::{DEFAULT_MODEL, Model},
+    },
+    session::{EntryKind, Session, list},
+    util::{ellipsize, format_tokens, plural},
+};
+
+fn current_dir() -> anyhow::Result<PathBuf> {
+    let dir = std::env::current_dir().context("cannot find the current folder")?;
+    Ok(paths::real_path(&dir))
+}
+
+/// Lines up columns with two spaces between them.
+fn table(rows: &[Vec<String>]) {
+    let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
+    let width = |column: usize| {
+        rows.iter().filter_map(|row| row.get(column)).map(|cell| cell.chars().count()).max()
+    };
+    let widths: Vec<usize> = (0..columns).map(|column| width(column).unwrap_or(0)).collect();
+    for row in rows {
+        let cells: Vec<String> =
+            row.iter().zip(&widths).map(|(cell, width)| format!("{cell:width$}")).collect();
+        say(cells.join("  ").trim_end());
+    }
+}
+
+/// "just now", "5 min ago", "3 h ago" or "12 d ago".
+pub fn age(time: SystemTime) -> String {
+    let minutes = time.elapsed().unwrap_or_default().as_secs() / 60;
+    match minutes {
+        0 => "just now".into(),
+        1..60 => format!("{minutes} min ago"),
+        60..1440 => format!("{} h ago", minutes / 60),
+        _ => format!("{} d ago", minutes / 1440),
+    }
+}
+
+pub fn sessions(all: bool, as_json: bool) -> anyhow::Result<u8> {
+    let home = Home::from_env();
+    let cwd = current_dir()?;
+    let sessions = if all { list::all(&home) } else { list::in_dir(&home.sessions_for(&cwd)) };
+    if as_json {
+        say(serde_json::to_string_pretty(&sessions)?);
+        return Ok(0);
+    }
+    if sessions.is_empty() {
+        say(if all {
+            "There are no sessions yet."
+        } else {
+            "There are no sessions in this folder. Use --all for the others."
+        });
+        return Ok(0);
+    }
+    let rows: Vec<Vec<String>> = sessions
+        .iter()
+        .map(|session| {
+            let mut row = vec![
+                session.id[..12.min(session.id.len())].to_owned(),
+                age(session.modified),
+                plural(session.messages, "message"),
+            ];
+            if all {
+                row.push(paths::tilde(&session.cwd));
+            }
+            row.push(ellipsize(session.title(), 80));
+            row
+        })
+        .collect();
+    table(&rows);
+    Ok(0)
+}
+
+pub fn delete_sessions(queries: &[String]) -> anyhow::Result<u8> {
+    let home = Home::from_env();
+    let cwd = current_dir()?;
+    for query in queries {
+        let path = list::find(&home, &cwd, query)?;
+        // Fails if another process has it open.
+        let session = Session::open(&path)?;
+        let agents = path.with_file_name("agents");
+        let subagents: Vec<PathBuf> = session
+            .entries()
+            .iter()
+            .filter_map(|entry| match &entry.kind {
+                EntryKind::Agent { session: Some(path), .. } => Some(path.clone()),
+                _ => None,
+            })
+            .filter(|path| path.parent() == Some(&agents))
+            .collect();
+        let title = list::in_dir(path.parent().unwrap_or(Path::new(".")))
+            .iter()
+            .find(|summary| summary.path == path)
+            .map(|summary| summary.title().to_owned());
+        drop(session);
+        for path in subagents {
+            let _ = std::fs::remove_file(path);
+        }
+        std::fs::remove_file(&path).with_context(|| format!("cannot delete {}", path.display()))?;
+        say(format!("Deleted: {}", ellipsize(&title.unwrap_or_default(), 80)));
+    }
+    Ok(0)
+}
+
+pub fn model_json(model: &Model, ready: bool) -> Value {
+    json!({
+        "model": model.full_name(),
+        "name": model.name,
+        "context": model.context,
+        "maxOutput": model.max_output,
+        "price": model.price.map(|price| json!({"input": price.input, "output": price.output})),
+        "images": model.images,
+        "efforts": model.efforts.iter().map(|(effort, _)| *effort).collect::<Vec<_>>(),
+        "defaultEffort": model.default_effort,
+        "ready": ready,
+    })
+}
+
+pub fn models(search: Option<&str>, as_json: bool) -> anyhow::Result<u8> {
+    let loaded = config::load(&Home::from_env(), &current_dir()?, None);
+    let registry = Registry::new(&loaded.settings);
+    let search = search.map(str::to_lowercase);
+    let models: Vec<_> = registry
+        .catalog
+        .models()
+        .iter()
+        .filter(|model| match &search {
+            Some(text) => {
+                model.full_name().to_lowercase().contains(text)
+                    || model.name.to_lowercase().contains(text)
+            }
+            None => model.provider == "anthropic" || registry.is_ready(&model.provider),
+        })
+        .collect();
+    if as_json {
+        let list: Vec<Value> = models
+            .iter()
+            .map(|model| model_json(model, registry.is_ready(&model.provider)))
+            .collect();
+        say(serde_json::to_string_pretty(&list)?);
+        return Ok(0);
+    }
+    if models.is_empty() {
+        bail!("no model matches \"{}\"", search.unwrap_or_default());
+    }
+    let mut rows =
+        vec![["MODEL", "CONTEXT", "$/M IN", "$/M OUT", "EFFORT", ""].map(String::from).to_vec()];
+    for model in &models {
+        let price = |pick: fn(&crate::provider::catalog::Price) -> f64| match &model.price {
+            Some(price) => format!("{:.2}", pick(price)),
+            None => "?".into(),
+        };
+        let efforts = match (model.efforts.first(), model.efforts.last()) {
+            (Some((low, _)), Some((high, _))) if low != high => format!("{low}-{high}"),
+            (Some((only, _)), _) => only.to_string(),
+            _ => "-".into(),
+        };
+        let ready = registry.is_ready(&model.provider);
+        rows.push(vec![
+            model.full_name(),
+            format_tokens(model.context),
+            price(|price| price.input),
+            price(|price| price.output),
+            efforts,
+            if ready { String::new() } else { "no key".into() },
+        ]);
+    }
+    table(&rows);
+    if search.is_none() {
+        say(
+            "\nOther providers appear once they have a key. Search all models with: vh models NAME",
+        );
+    }
+    Ok(0)
+}
+
+pub fn trust(revoke: bool, all: bool, dir: Option<PathBuf>) -> anyhow::Result<u8> {
+    let home = Home::from_env();
+    if all {
+        let trust = Trust::load(&home);
+        if trust.folders.is_empty() {
+            say("No folder has been trusted yet.");
+        }
+        for (folder, trusted) in trust.folders {
+            let answer = if trusted { "trusted" } else { "not trusted" };
+            say(format!("{answer:11}  {}", folder.display()));
+        }
+        return Ok(0);
+    }
+    let dir = match dir {
+        Some(dir) if !dir.is_dir() => bail!("{} is not a folder", dir.display()),
+        Some(dir) => paths::real_path(&dir),
+        None => paths::project_root(&current_dir()?),
+    };
+    Trust::set(&home, &dir, !revoke)?;
+    say(if revoke {
+        format!("No longer trusted: {}", dir.display())
+    } else {
+        format!(
+            "Trusted: {}\nIts hooks, MCP servers, extensions and allow rules now take effect.",
+            dir.display()
+        )
+    });
+    Ok(0)
+}
+
+/// Hides keys, so that the output can be shown to others.
+fn mask(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            for (key, value) in map {
+                let name = key.to_lowercase();
+                let is_secret = ["key", "token", "secret", "password", "authorization"]
+                    .iter()
+                    .any(|word| name.contains(word));
+                match value {
+                    Value::String(text) if is_secret && !text.starts_with('$') => {
+                        *text = "(hidden)".into();
+                    }
+                    value => mask(value),
+                }
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(mask),
+        _ => {}
+    }
+}
+
+pub fn config(action: Option<ConfigAction>) -> anyhow::Result<u8> {
+    let path = Home::from_env().join("settings.json");
+    let read = || -> anyhow::Result<Value> {
+        match std::fs::read_to_string(&path) {
+            Ok(text) if !text.trim().is_empty() => serde_json::from_str(&text)
+                .with_context(|| format!("{} is not valid JSON", path.display())),
+            _ => Ok(json!({})),
+        }
+    };
+    match action {
+        None => {
+            let mut settings = read()?;
+            mask(&mut settings);
+            say(format!("{}\n{}", path.display(), serde_json::to_string_pretty(&settings)?));
+        }
+        Some(ConfigAction::Path) => say(path.display()),
+        Some(ConfigAction::Get { key }) => {
+            let settings = read()?;
+            let value = key.split('.').try_fold(&settings, |value, part| value.get(part));
+            match value {
+                Some(Value::String(text)) => say(text),
+                Some(value) => say(serde_json::to_string_pretty(value)?),
+                None => bail!("{key} is not set"),
+            }
+        }
+        Some(ConfigAction::Set { key, value }) => {
+            let parts: Vec<&str> = key.split('.').collect();
+            let plain = Value::String(value.clone());
+            let candidates = [serde_json::from_str(&value).unwrap_or(plain.clone()), plain];
+            let checked = candidates.map(|value| check_setting(&parts, &value).map(|()| value));
+            let value = match checked {
+                [Ok(value), _] | [Err(_), Ok(value)] => value,
+                [Err(error), _] => return Err(error),
+            };
+            config::update(&path, &parts, Some(value))?;
+            say(format!("Saved to {}", path.display()));
+        }
+        Some(ConfigAction::Unset { key }) => {
+            config::update(&path, &key.split('.').collect::<Vec<_>>(), None)?;
+            say(format!("Saved to {}", path.display()));
+        }
+    }
+    Ok(0)
+}
+
+/// Fails if the settings could not be loaded with this value.
+fn check_setting(key: &[&str], value: &Value) -> anyhow::Result<()> {
+    let nested = key.iter().rev().fold(value.clone(), |value, part| json!({*part: value}));
+    if !config::KNOWN_KEYS.contains(&key[0]) {
+        bail!("there is no setting \"{}\"", key[0]);
+    }
+    serde_json::from_value::<Settings>(nested)
+        .map(drop)
+        .map_err(|error| anyhow::anyhow!("{} cannot have this value: {error}", key.join(".")))
+}
+
+pub fn doctor() -> anyhow::Result<u8> {
+    let home = Home::from_env();
+    let cwd = current_dir()?;
+    let loaded = config::load(&home, &cwd, None);
+    let settings = &loaded.settings;
+    let mut problems = 0;
+    let mut line = |good: bool, name: &str, text: String| {
+        problems += u32::from(!good);
+        say(format!("{} {name:12} {text}", if good { "ok " } else { "!! " }));
+    };
+
+    let system = format!("{} {}", std::env::consts::OS, std::env::consts::ARCH);
+    line(true, "vh", format!("{} on {system}", env!("CARGO_PKG_VERSION")));
+    let test = home.join(".write-test");
+    let writable = crate::util::write_atomic(&test, b"").and_then(|()| std::fs::remove_file(&test));
+    line(
+        writable.is_ok(),
+        "home",
+        match &writable {
+            Ok(()) => paths::tilde(&home.0),
+            Err(error) => format!("cannot write to {}: {error}", home.0.display()),
+        },
+    );
+
+    let shell = Shell::find(settings.shell.as_deref());
+    let found = shell.program.is_absolute() || which(&shell.program.to_string_lossy()).is_some();
+    line(
+        found,
+        "shell",
+        match (found, shell.is_posix()) {
+            (true, true) => shell.program.display().to_string(),
+            (true, false) => {
+                format!("{} (no bash found; Git for Windows has one)", shell.program.display())
+            }
+            (false, _) => format!("{} was not found", shell.program.display()),
+        },
+    );
+    line(
+        which("git").is_some(),
+        "git",
+        match which("git") {
+            Some(path) => path.display().to_string(),
+            None => {
+                "not found. The agent works without it, but knows less about the project".into()
+            }
+        },
+    );
+
+    let registry = Registry::new(settings);
+    let mut ready: Vec<String> = Vec::new();
+    for endpoint in registry.endpoints().filter(|endpoint| registry.is_ready(&endpoint.name)) {
+        // The presets for local servers are always there and say nothing about this machine.
+        if endpoint.keyless && !settings.providers.contains_key(&endpoint.name) {
+            continue;
+        }
+        let from = match (&endpoint.key, endpoint.key_env) {
+            (Some(_), _) => "settings".to_owned(),
+            (None, Some(name)) => name.to_owned(),
+            (None, None) if endpoint.name == "anthropic" => {
+                anthropic::describe_credentials().unwrap_or_else(|| "settings".into())
+            }
+            (None, None) => "no key needed".into(),
+        };
+        ready.push(format!("{} ({from})", endpoint.name));
+    }
+    line(
+        !ready.is_empty(),
+        "providers",
+        if ready.is_empty() {
+            format!("none has credentials. For Claude: {}", anthropic::LOGIN_HELP)
+        } else {
+            ready.join(", ")
+        },
+    );
+    let query = settings.model.as_deref().unwrap_or(DEFAULT_MODEL);
+    match registry.resolve(query) {
+        Ok((model, _)) if registry.is_ready(&model.provider) => {
+            line(true, "model", format!("{} ({})", model.full_name(), model.name));
+        }
+        Ok((model, _)) => {
+            line(false, "model", format!("{} has no credentials", model.full_name()));
+        }
+        Err(error) => line(false, "model", error),
+    }
+
+    for warning in &loaded.warnings {
+        line(false, "settings", warning.clone());
+    }
+    let resources = Resources::load(&home, &cwd, settings.compat.claude != Some(false), true);
+    for warning in &resources.warnings {
+        line(false, "resources", warning.clone());
+    }
+    line(
+        true,
+        "resources",
+        format!(
+            "{}, {}, {}, {}",
+            plural(resources.instructions.len(), "instruction file"),
+            plural(resources.skills.len(), "skill"),
+            plural(resources.commands.len(), "command"),
+            plural(resources.agents.len(), "agent type"),
+        ),
+    );
+    line(
+        true,
+        "project",
+        match (loaded.trusted, loaded.needs_trust) {
+            (true, _) => "trusted".into(),
+            (false, true) => {
+                "has its own hooks, servers or rules, which are off until you run `vh trust`".into()
+            }
+            (false, false) => "has no settings that need trust".into(),
+        },
+    );
+    Ok(u8::from(problems > 0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_are_checked_before_they_are_saved() {
+        assert!(check_setting(&["model"], &json!("opus")).is_ok());
+        assert!(check_setting(&["compaction", "atTokens"], &json!(1000)).is_ok());
+        assert!(check_setting(&["compaction", "atTokens"], &json!("many")).is_err());
+        assert!(check_setting(&["modle"], &json!("opus")).is_err());
+        assert!(check_setting(&["permissionMode"], &json!("sometimes")).is_err());
+    }
+
+    #[test]
+    fn keys_are_hidden() {
+        let mut value =
+            json!({"providers": {"x": {"apiKey": "sk-1", "baseUrl": "u"}, "y": {"apiKey": "$Y"}}});
+        mask(&mut value);
+        assert_eq!(value["providers"]["x"], json!({"apiKey": "(hidden)", "baseUrl": "u"}));
+        assert_eq!(value["providers"]["y"]["apiKey"], "$Y");
+    }
+}
