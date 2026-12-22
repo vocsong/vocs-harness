@@ -5,8 +5,9 @@
 //! ```
 //!
 //! It does not think. It follows simple orders: `run <command>`, `read <file>`, `write <file>
-//! <text>`, `ask <question>`, `plan <text>`, `agent <order>` and `long`. Several orders can stand on
-//! separate lines. Everything else gets a short answer.
+//! <text>`, `ask <question>`, `plan <text>`, `agent <order>`, `mcp <server/tool> <JSON>`, `tool
+//! <name> <JSON>` and `long`. Several orders can stand on separate lines. Everything else gets a
+//! short answer.
 
 #[path = "../tests/support/mock_api.rs"]
 #[allow(dead_code)]
@@ -36,7 +37,7 @@ fn order(line: &str) -> Option<Value> {
         "mcp" => {
             let (tool, input) = rest.split_once(' ').unwrap_or((rest, "{}"));
             let input: Value = serde_json::from_str(input).unwrap_or(json!({}));
-            call("mcp", json!({"action": "call", "tool": tool, "input": input}))
+            call("mcp", json!({"tool": tool, "arguments": input}))
         }
         "tool" => {
             let (tool, input) = rest.split_once(' ').unwrap_or((rest, "{}"));

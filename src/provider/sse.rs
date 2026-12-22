@@ -5,6 +5,10 @@
 pub struct Decoder {
     buffer: Vec<u8>,
     data: Vec<String>,
+    /// The last event id, which a client can use to continue a broken stream.
+    pub last_id: Option<String>,
+    /// How many milliseconds the server wants clients to wait before that.
+    pub retry: Option<u64>,
 }
 
 impl Decoder {
@@ -37,6 +41,10 @@ impl Decoder {
         }
         if let Some(data) = line.strip_prefix("data:") {
             self.data.push(data.strip_prefix(' ').unwrap_or(data).to_owned());
+        } else if let Some(id) = line.strip_prefix("id:") {
+            self.last_id = Some(id.trim().to_owned());
+        } else if let Some(retry) = line.strip_prefix("retry:") {
+            self.retry = retry.trim().parse().ok().or(self.retry);
         }
         None
     }
@@ -59,6 +67,13 @@ mod tests {
             assert_eq!(events, ["{\"x\":\"é\"}", "1\n2", "3"], "chunks of {size}");
             assert_eq!(decoder.finish(), None);
         }
+    }
+
+    #[test]
+    fn remembers_where_to_continue() {
+        let mut decoder = Decoder::default();
+        assert_eq!(decoder.push(b"id: 7\nretry: 250\ndata:\n\n"), [""]);
+        assert_eq!((decoder.last_id.as_deref(), decoder.retry), (Some("7"), Some(250)));
     }
 
     #[test]

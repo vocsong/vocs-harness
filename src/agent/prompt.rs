@@ -25,6 +25,8 @@ pub struct Facts<'a> {
     /// Whether to list the agent types and skills.
     pub agents: bool,
     pub skills: bool,
+    /// What there is to say about the MCP servers.
+    pub mcp: Option<String>,
 }
 
 /// The first message of a context.
@@ -46,6 +48,7 @@ pub async fn context_message(facts: &Facts<'_>) -> String {
             lines.join("\n")
         ));
     }
+    parts.extend(facts.mcp.clone());
     parts.join("\n\n")
 }
 
@@ -159,6 +162,7 @@ mod tests {
             resources: &resources,
             agents: false,
             skills: true,
+            mcp: None,
         };
         let text = context_message(&facts).await;
         assert!(text.contains(&format!("Working directory: {}", dir.path().display())));

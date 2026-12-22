@@ -266,6 +266,10 @@ fn add_block(outcome: &mut Outcome, reason: String) {
 
 /// The input of a tool call as Claude Code's tools would have it, for hook scripts written for it.
 pub fn claude_input(tool: &str, input: &Value, cwd: &Path) -> Value {
+    // Hooks see an MCP tool under its own name, so they get its own arguments as well.
+    if tool == "mcp" && input.get("tool").is_some() {
+        return input.get("arguments").cloned().unwrap_or_else(|| json!({}));
+    }
     let mut input = input.clone();
     let Some(object) = input.as_object_mut() else {
         return input;
@@ -287,7 +291,13 @@ pub fn claude_input(tool: &str, input: &Value, cwd: &Path) -> Value {
 }
 
 /// Turns the input that a hook returned back into this harness's own shape.
-pub fn own_input(tool: &str, mut input: Value) -> Value {
+pub fn own_input(tool: &str, before: &Value, mut input: Value) -> Value {
+    if tool == "mcp"
+        && let Some(name) = before.get("tool")
+        && input.get("tool").is_none()
+    {
+        return json!({"tool": name, "arguments": input});
+    }
     if matches!(canonical_tool(tool).as_str(), "read" | "write" | "edit")
         && let Some(object) = input.as_object_mut()
     {
@@ -404,8 +414,16 @@ mod tests {
         let shown = claude_input("edit", &input, &cwd);
         assert_eq!(shown["old_string"], "x");
         assert!(shown["file_path"].as_str().unwrap().ends_with("a.rs"));
-        let back =
-            own_input("Edit", json!({"file_path": "b.rs", "old_string": "1", "new_string": "2"}));
+        let back = own_input(
+            "Edit",
+            &input,
+            json!({"file_path": "b.rs", "old_string": "1", "new_string": "2"}),
+        );
         assert_eq!(back, json!({"path": "b.rs", "edits": [{"oldText": "1", "newText": "2"}]}));
+
+        let input = json!({"tool": "db/drop", "arguments": {"table": "a"}});
+        assert_eq!(claude_input("mcp", &input, &cwd), json!({"table": "a"}));
+        let back = own_input("mcp", &input, json!({"table": "b"}));
+        assert_eq!(back, json!({"tool": "db/drop", "arguments": {"table": "b"}}));
     }
 }

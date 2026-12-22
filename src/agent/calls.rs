@@ -82,7 +82,7 @@ impl Footprint {
             Access::Edit(targets) => Self::Edit(real(targets)),
             Access::Shell { .. } if access.is_read_only() => Self::Read(vec![cwd.to_owned()]),
             Access::Shell { .. } => Self::Command,
-            Access::External { read_only: false } => Self::Remote,
+            Access::External { read_only: false, .. } => Self::Remote,
             _ => Self::Nothing,
         }
     }
@@ -246,6 +246,12 @@ impl Inner {
         call: &ToolCall,
         cancel: &CancellationToken,
     ) -> Result<Ready, Refused> {
+        let mut call = call.clone();
+        if call.name.starts_with("mcp__") && self.tools.get(&call.name).is_none() {
+            // Models know this way to name MCP tools from Claude Code.
+            call.input = json!({"tool": call.name, "arguments": call.input});
+            call.name = "mcp".into();
+        }
         let Some(tool) = self.tools.get(&call.name) else {
             let names = self.tools.names().join(", ");
             return Err(
@@ -256,16 +262,16 @@ impl Inner {
             // The input was not JSON. The model gets back what it wrote, marked as invalid.
             return Err(call.input.to_string().into());
         }
-        let mut call = ToolCall { name: tool.spec().name, ..call.clone() };
+        call.name = tool.spec().name;
         call.input = checked_input(&**tool, call.input)?;
         let mut access = tool.access(&call.input, &self.cwd)?;
 
         let mut verdict = self.before_tool(&**tool, &call).await;
         if let Some(input) = verdict.updated_input.take() {
-            call.input =
-                checked_input(&**tool, hooks::own_input(&call.name, input)).map_err(|error| {
-                    format!("A hook changed the input, and now it is not valid. {error}")
-                })?;
+            call.input = checked_input(&**tool, hooks::own_input(&call.name, &call.input, input))
+                .map_err(|error| {
+                format!("A hook changed the input, and now it is not valid. {error}")
+            })?;
             access = tool.access(&call.input, &self.cwd)?;
         }
         if let Some(reason) = verdict.stop {

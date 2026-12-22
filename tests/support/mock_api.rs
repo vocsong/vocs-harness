@@ -267,7 +267,7 @@ impl MockApi {
     }
 }
 
-async fn read_request(stream: &mut TcpStream) -> std::io::Result<Option<(String, Vec<u8>)>> {
+pub async fn read_request(stream: &mut TcpStream) -> std::io::Result<Option<(String, Vec<u8>)>> {
     let mut buffer = Vec::new();
     let mut chunk = [0; 16 * 1024];
     let mut head_end = None;

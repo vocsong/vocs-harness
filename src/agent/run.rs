@@ -1,6 +1,6 @@
 //! The loop: ask the model, run its tools, and repeat until it is done.
 
-use std::{panic::AssertUnwindSafe, sync::Arc};
+use std::{panic::AssertUnwindSafe, sync::Arc, time::Duration};
 
 use futures_util::FutureExt;
 use serde_json::Map;
@@ -29,6 +29,8 @@ const STOPPED: &str =
 const ATTENDED: &str = "The user is at the keyboard again and can answer questions.";
 /// The name under which the session remembers what the model was told about the front end.
 const FRONT_END: &str = "front_end";
+/// How long the first message waits for MCP servers that are still starting.
+const MCP_WAIT: Duration = Duration::from_secs(5);
 const CUT_OFF: &str = "Your reply was cut off because it reached the output limit. Go on exactly where it stopped, without repeating anything.";
 
 /// Why a request gave no reply.
@@ -238,6 +240,13 @@ impl Inner {
         let resources = lock(&self.shared.resources).clone();
         let names = self.tools.names();
         let has = |tool: &str| names.iter().any(|name| name == tool);
+        let mcp = match &self.shared.mcp {
+            Some(mcp) if has("mcp") => {
+                mcp.settle(MCP_WAIT).await;
+                mcp.describe()
+            }
+            _ => None,
+        };
         let facts = Facts {
             cwd: &self.cwd,
             extra_dirs: &self.extra_dirs,
@@ -245,6 +254,7 @@ impl Inner {
             resources: &resources,
             agents: has("agent"),
             skills: has("read") || has("bash"),
+            mcp,
         };
         let text = prompt::context_message(&facts).await;
         self.record_message(Message::user_from(Origin::Context, text));

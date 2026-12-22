@@ -156,6 +156,20 @@ pub fn tilde(path: &Path) -> String {
     }
 }
 
+/// A path as a `file:` address.
+pub fn to_uri(path: &Path) -> String {
+    match reqwest::Url::from_file_path(path) {
+        Ok(url) => url.into(),
+        Err(()) => format!("file://{}", path.to_string_lossy().replace('\\', "/")),
+    }
+}
+
+/// The path that a `file:` address stands for.
+pub fn from_uri(uri: &str) -> Option<PathBuf> {
+    let url = reqwest::Url::parse(uri).ok().filter(|url| url.scheme() == "file")?;
+    url.to_file_path().ok()
+}
+
 /// The top of the git checkout that holds `cwd`, or `cwd` itself.
 pub fn project_root(cwd: &Path) -> PathBuf {
     cwd.ancestors().find(|dir| dir.join(".git").exists()).unwrap_or(cwd).to_owned()

@@ -111,7 +111,10 @@ pub enum Access {
     },
     /// Anything else, such as an MCP or extension tool.
     External {
+        /// Whether it says that it changes nothing.
         read_only: bool,
+        /// Whether to believe that. Extensions are the user's own code; MCP servers are not.
+        trusted: bool,
     },
 }
 
@@ -120,7 +123,7 @@ impl Access {
     pub fn is_read_only(&self) -> bool {
         match self {
             Self::None | Self::Read(_) | Self::Fetch { .. } => true,
-            Self::External { read_only } => *read_only,
+            Self::External { read_only, .. } => *read_only,
             Self::Shell { command, posix } => {
                 let script = Script::parse(command);
                 *posix
@@ -303,14 +306,12 @@ impl Engine {
                     suggestions: vec![format!("WebFetch(domain:{host})")],
                 })
             }
-            Access::External { read_only } => {
-                if *read_only || allow.iter().any(|rule| rule.matches_tool(tool)) {
+            Access::External { read_only, trusted } => {
+                if (*read_only && *trusted) || allow.iter().any(|rule| rule.matches_tool(tool)) {
                     return Decision::Allow;
                 }
-                Decision::Ask(Ask {
-                    reason: format!("runs {tool}"),
-                    suggestions: vec![tool.to_owned()],
-                })
+                let suggestions = vec![tool.to_owned()];
+                Decision::Ask(Ask { reason: format!("uses {tool}"), suggestions })
             }
         }
     }

@@ -3,7 +3,7 @@
 pub mod anthropic;
 pub mod catalog;
 pub mod openai;
-mod sse;
+pub(crate) mod sse;
 
 use std::{
     collections::{BTreeMap, HashMap},

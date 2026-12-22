@@ -6,6 +6,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use crate::util::random_id;
+
 pub const MAX_LINES: usize = 2000;
 pub const MAX_BYTES: usize = 50 * 1024;
 
@@ -78,6 +80,26 @@ pub fn tail(text: &str, max_lines: usize, max_bytes: usize) -> Part {
         return Part { text: text[from..].to_owned(), lines: 1, total_lines, cut_line: true };
     }
     Part { text: text[start..].to_owned(), lines, total_lines, cut_line: false }
+}
+
+/// Cuts a long text after its first lines, and saves all of it in a file that the model can read.
+pub fn shorten(text: &str, logs: &Path, kind: &str) -> String {
+    let part = head(text, MAX_LINES, MAX_BYTES);
+    if part.is_whole() {
+        return part.text;
+    }
+    let path = logs.join(format!("{kind}-{}.md", random_id(8)));
+    let saved = std::fs::create_dir_all(logs).and_then(|()| std::fs::write(&path, text));
+    let rest = match saved {
+        Ok(()) => format!("The full text is in {}.", path.display()),
+        Err(error) => format!("The full text could not be saved: {error}."),
+    };
+    let shown = if part.cut_line {
+        format!("the start of line 1 of {}", part.total_lines)
+    } else {
+        format!("lines 1-{} of {}", part.lines, part.total_lines)
+    };
+    format!("{}\n\n[Showing {shown}. {rest}]", part.text)
 }
 
 /// Collects the output of a command: the end in memory, and everything in a file if it is long.

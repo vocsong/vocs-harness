@@ -87,10 +87,7 @@ impl Rule {
     fn covers(&self, tool: &str) -> bool {
         match (self.tool.as_str(), tool) {
             ("read", "read" | "grep" | "glob") | ("edit" | "write", "edit" | "write") => true,
-            (rule, tool) if rule.starts_with("mcp__") => {
-                wildcard(rule, tool)
-                    || tool.strip_prefix(rule).is_some_and(|rest| rest.starts_with("__"))
-            }
+            (rule, tool) if rule.starts_with("mcp__") => covers_name(rule, tool),
             (rule, tool) => wildcard(rule, tool),
         }
     }
@@ -158,6 +155,11 @@ impl Rule {
     pub fn allows_exactly(&self, text: &str) -> bool {
         self.tool == "bash" && self.spec.as_deref().is_none_or(|spec| spec == text.trim())
     }
+}
+
+/// Whether a name like `mcp__server` or `mcp__server__get_*` covers an MCP tool.
+pub fn covers_name(rule: &str, tool: &str) -> bool {
+    wildcard(rule, tool) || tool.strip_prefix(rule).is_some_and(|rest| rest.starts_with("__"))
 }
 
 fn is_file_tool(tool: &str) -> bool {

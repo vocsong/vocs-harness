@@ -4,199 +4,22 @@
 mod support;
 
 use std::{
-    collections::VecDeque,
-    path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    path::Path,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
-use async_trait::async_trait;
 use serde_json::{Value, json};
-use support::{Call, MockApi, Reply, call, text};
-use tempfile::TempDir;
-use tokio::sync::mpsc::UnboundedReceiver;
+use support::{
+    Call, MockApi, Reply, call, text,
+    world::{Person, World, answer, bash, prompt_entry, until, write_call},
+};
 use vocs_harness::{
-    agent::{
-        Agent, AgentEvent, Approval, ApprovalRequest, Frontend, Options, Outcome, PlanReview,
-        Question, Scope, When,
-    },
-    config,
-    paths::Home,
+    agent::{Agent, AgentEvent, Approval, Outcome, PlanReview, Scope, When},
     permissions::Mode,
-    provider::RetryPolicy,
     session::{INTERRUPTED, Session},
     types::{AssistantMessage, Block, Effort, Message, Origin, StopReason},
 };
-
-/// Someone at the keyboard who has made up their mind in advance.
-#[derive(Default)]
-struct Person {
-    approvals: Mutex<VecDeque<Approval>>,
-    answers: Mutex<VecDeque<String>>,
-    plans: Mutex<VecDeque<PlanReview>>,
-    asked: Mutex<Vec<ApprovalRequest>>,
-}
-
-impl Person {
-    fn will_say(approvals: impl IntoIterator<Item = Approval>) -> Arc<Self> {
-        Arc::new(Self { approvals: Mutex::new(approvals.into_iter().collect()), ..Self::default() })
-    }
-
-    fn asked(&self) -> Vec<String> {
-        self.asked.lock().unwrap().iter().map(|request| request.title.clone()).collect()
-    }
-}
-
-#[async_trait]
-impl Frontend for Person {
-    fn can_ask(&self) -> bool {
-        true
-    }
-
-    async fn approve(&self, request: ApprovalRequest) -> Approval {
-        self.asked.lock().unwrap().push(request);
-        self.approvals.lock().unwrap().pop_front().unwrap_or(Approval::Once)
-    }
-
-    async fn ask(&self, _: Question) -> Option<String> {
-        self.answers.lock().unwrap().pop_front()
-    }
-
-    async fn review_plan(&self, _: String) -> PlanReview {
-        let review = self.plans.lock().unwrap().pop_front();
-        review.unwrap_or(PlanReview::Decline { feedback: None })
-    }
-}
-
-struct World {
-    api: MockApi,
-    home: TempDir,
-    work: TempDir,
-    settings: Value,
-}
-
-impl World {
-    async fn new(replies: impl IntoIterator<Item = Reply>) -> Self {
-        Self::with(MockApi::scripted(replies).await)
-    }
-
-    fn with(api: MockApi) -> Self {
-        let mut settings = api.settings();
-        // The tests must not depend on what the user of this machine has set up.
-        settings["compat"] = json!({"claude": false});
-        Self {
-            api,
-            home: tempfile::tempdir().unwrap(),
-            work: tempfile::tempdir().unwrap(),
-            settings,
-        }
-    }
-
-    fn set(mut self, key: &str, value: Value) -> Self {
-        self.settings[key] = value;
-        self
-    }
-
-    fn home(&self) -> Home {
-        Home(self.home.path().to_owned())
-    }
-
-    fn path(&self, name: &str) -> PathBuf {
-        self.work.path().join(name)
-    }
-
-    fn write(&self, name: &str, content: &str) {
-        std::fs::write(self.path(name), content).unwrap();
-    }
-
-    fn read(&self, name: &str) -> Option<String> {
-        std::fs::read_to_string(self.path(name)).ok()
-    }
-
-    fn new_session(&self) -> Session {
-        Session::create(Some(&self.home().sessions_for(self.work.path())), self.work.path(), None)
-    }
-
-    fn options(&self, session: Session) -> Options {
-        let file = self.home.path().join("settings.json");
-        std::fs::write(file, self.settings.to_string()).unwrap();
-        let loaded = config::load(&self.home(), self.work.path(), Some(true));
-        assert_eq!(loaded.warnings, Vec::<String>::new());
-        let mut options = Options::new(self.home(), self.work.path().to_owned(), loaded, session);
-        options.retry_policy = Some(RetryPolicy {
-            max: 2,
-            first_delay: Duration::from_millis(5),
-            max_delay: Duration::from_millis(20),
-            ..RetryPolicy::default()
-        });
-        options
-    }
-
-    async fn agent(&self) -> Agent {
-        Agent::start(self.options(self.new_session())).await.unwrap()
-    }
-
-    async fn agent_with(&self, person: &Arc<Person>, mode: Mode) -> Agent {
-        let mut options = self.options(self.new_session());
-        options.frontend = person.clone();
-        options.mode = Some(mode);
-        Agent::start(options).await.unwrap()
-    }
-
-    /// An agent that may do anything.
-    async fn free_agent(&self) -> Agent {
-        let mut options = self.options(self.new_session());
-        options.mode = Some(Mode::BypassPermissions);
-        Agent::start(options).await.unwrap()
-    }
-
-    #[track_caller]
-    fn check_history(&self) {
-        assert_eq!(self.api.problems(), Vec::<String>::new());
-    }
-
-    fn input(&self, request: usize) -> String {
-        self.api.calls()[request].last_input()
-    }
-}
-
-/// Reads events until one fits.
-async fn until(
-    events: &mut UnboundedReceiver<AgentEvent>,
-    mut fits: impl FnMut(&AgentEvent) -> bool,
-) -> AgentEvent {
-    let wait = async {
-        loop {
-            let event = events.recv().await.expect("the agent is alive");
-            if fits(&event) {
-                return event;
-            }
-        }
-    };
-    tokio::time::timeout(Duration::from_secs(20), wait).await.expect("the event arrives")
-}
-
-fn answer(agent: &Agent) -> String {
-    let messages = agent.session().context().messages;
-    let last = messages.iter().rev().find_map(|message| match message {
-        Message::Assistant(reply) => Some(reply.text()),
-        _ => None,
-    });
-    last.unwrap_or_default()
-}
-
-fn write_call(path: &str, content: &str) -> Value {
-    call("write", json!({"path": path, "content": content}))
-}
-
-fn bash(command: &str) -> Value {
-    call("bash", json!({"command": command}))
-}
-
-fn prompt_entry(agent: &Agent, text: &str) -> String {
-    let prompts = agent.session().prompts();
-    prompts.into_iter().find(|(_, prompt)| prompt == text).expect("the prompt is there").0
-}
 
 #[tokio::test]
 async fn a_long_session_never_changes_its_history() {

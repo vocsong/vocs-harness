@@ -19,7 +19,7 @@ use crate::{
     session::{EntryKind, Session},
     tools::{
         Tool, ToolContext, ToolOutput,
-        output::{Collector, MAX_BYTES, MAX_LINES, head},
+        output::{Collector, shorten},
         parse, text_arg,
     },
     types::{Message, ToolSpec},
@@ -321,7 +321,7 @@ impl Inner {
                 _ => None,
             });
         let answer = answer.unwrap_or_default();
-        let answer = self.shorten(answer.trim());
+        let answer = shorten(answer.trim(), &self.logs, "answer");
         let problem = match outcome {
             Outcome::Done => None,
             Outcome::Aborted => Some("The user stopped it before it was finished.".to_owned()),
@@ -353,21 +353,6 @@ impl Inner {
         }));
         output.is_error = is_error;
         output
-    }
-
-    fn shorten(&self, answer: &str) -> String {
-        let part = head(answer, MAX_LINES, MAX_BYTES);
-        if part.is_whole() {
-            return part.text;
-        }
-        let path = self.logs.join(format!("answer-{}.md", random_id(8)));
-        let saved =
-            std::fs::create_dir_all(&self.logs).and_then(|()| std::fs::write(&path, answer));
-        let rest = match saved {
-            Ok(()) => format!("The full answer is in {}.", path.display()),
-            Err(error) => format!("The full answer could not be saved: {error}."),
-        };
-        format!("{}\n\n[Cut after {}. {rest}]", part.text, plural(part.lines, "line"))
     }
 }
 

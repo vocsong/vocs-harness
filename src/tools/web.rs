@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use super::{
     Tool, ToolContext, ToolOutput,
     files::{image, image_type, size},
-    output::{MAX_BYTES, MAX_LINES, head},
+    output::shorten,
     text_arg,
 };
 use crate::{
@@ -195,15 +195,7 @@ fn show(url: &Url, kind: &str, body: &[u8], cx: &ToolContext) -> Result<ToolOutp
     if text.is_empty() {
         return Ok(ToolOutput::text(format!("{url} has no readable text.")));
     }
-    let part = head(text, MAX_LINES, MAX_BYTES);
-    if part.is_whole() {
-        return Ok(ToolOutput::text(format!("{url}\n\n{text}")));
-    }
-    let path = save(format!("web-{}.md", random_id(8)), text.as_bytes())?;
-    Ok(ToolOutput::text(format!(
-        "{url}\n\n{}\n\n[Showing lines 1-{} of {}. The full text is in {path}.]",
-        part.text, part.lines, part.total_lines
-    )))
+    Ok(ToolOutput::text(format!("{url}\n\n{}", shorten(text, &cx.logs, "web"))))
 }
 
 fn to_markdown(html: &str) -> String {

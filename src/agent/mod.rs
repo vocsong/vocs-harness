@@ -36,6 +36,7 @@ use crate::{
     checkpoints::{self, Change, Files},
     config::{self, Loaded, Settings},
     hooks::{self, Event, Hooks},
+    mcp::{Host, McpTool, OnProblem, Servers},
     paths::{self, Home, PROJECT_DIR},
     permissions::{
         Engine, Mode, RuleSet,
@@ -127,6 +128,7 @@ pub(crate) struct Shared {
     resources: Mutex<Arc<Resources>>,
     interceptors: Vec<Arc<dyn Interceptor>>,
     extra_tools: Vec<Arc<dyn Tool>>,
+    mcp: Option<Arc<Servers>>,
     policy: RetryPolicy,
     no_instructions: bool,
     /// Limits how many subagents run at once, and how many there can be.
@@ -292,6 +294,8 @@ impl Agent {
         }
 
         let shell = Arc::new(Shell::find(settings.shell.as_deref()));
+        let host = Host { cwd: cwd.clone(), frontend: options.frontend.clone() };
+        let servers = Servers::new(&settings.mcp_servers, host);
         let limits = &settings.subagents;
         let shared = Arc::new(Shared {
             hooks: Hooks::new(settings.hooks.clone(), (*shell).clone(), cwd.clone()),
@@ -307,6 +311,7 @@ impl Agent {
             resources: Mutex::new(Arc::new(resources)),
             interceptors: options.interceptors,
             extra_tools: options.extra_tools,
+            mcp: (!servers.list.is_empty()).then(|| Arc::new(servers)),
             no_instructions: options.no_instructions,
             home: options.home,
             registry,
@@ -338,6 +343,16 @@ impl Agent {
         });
         for warning in warnings {
             inner.notice(Level::Warning, warning);
+        }
+        if let Some(mcp) = &inner.shared.mcp {
+            let agent = Arc::downgrade(&inner);
+            let on_problem: OnProblem = Arc::new(move |name, problem| {
+                if let Some(agent) = agent.upgrade() {
+                    let text = format!("The MCP server {name} is not available: {problem}");
+                    agent.notice(Level::Warning, text);
+                }
+            });
+            mcp.start(&on_problem);
         }
         let agent = Self { inner };
         agent.inner.open_session(if is_new { "startup" } else { "resume" }).await?;
@@ -510,6 +525,11 @@ impl Agent {
 
     pub fn jobs(&self) -> &Jobs {
         &self.inner.jobs
+    }
+
+    /// The MCP servers, if there are any.
+    pub fn mcp(&self) -> Option<&Arc<Servers>> {
+        self.inner.shared.mcp.as_ref()
     }
 
     pub fn tool_names(&self) -> Vec<String> {
@@ -733,6 +753,9 @@ impl Agent {
         self.abort();
         let _ = tokio::time::timeout(Duration::from_secs(5), self.wait()).await;
         self.inner.end_session("exit").await;
+        if let Some(mcp) = self.mcp() {
+            mcp.close().await;
+        }
     }
 }
 
@@ -795,15 +818,27 @@ impl Inner {
             for tool in &parts.shared.extra_tools {
                 tools.add(tool.clone());
             }
-            if let Some(wanted) = &parts.wanted_tools {
-                let wanted: Vec<String> =
-                    wanted.iter().map(|name| canonical_tool(name.trim())).collect();
-                let has = |name: &str| wanted.iter().any(|wanted| wanted == name);
-                if !has("default") {
-                    tools.retain(|name| {
-                        has(name) || (has("minimal") && MINIMAL_TOOLS.contains(&name))
-                    });
+            let wanted = parts.wanted_tools.as_ref().map(|wanted| {
+                wanted.iter().map(|name| canonical_tool(name.trim())).collect::<Vec<String>>()
+            });
+            let has = |name: &str| {
+                wanted.as_ref().is_none_or(|wanted| wanted.iter().any(|other| other == name))
+            };
+            if let Some(mcp) = &parts.shared.mcp {
+                // `mcp__github` offers only the tools of that server.
+                let named = wanted.iter().flatten().filter(|name| name.starts_with("mcp__"));
+                let named: Vec<String> = named.cloned().collect();
+                let all = named.is_empty() || has("mcp") || has("default");
+                if all || !named.is_empty() {
+                    tools.add(Arc::new(McpTool::new(mcp.clone(), (!all).then_some(named))));
                 }
+            }
+            if !has("default") {
+                tools.retain(|name| {
+                    let named = name == "mcp"
+                        && wanted.iter().flatten().any(|other| other.starts_with("mcp__"));
+                    named || has(name) || (has("minimal") && MINIMAL_TOOLS.contains(&name))
+                });
             }
             tools.retain(|name| {
                 !parts.excluded_tools.iter().any(|excluded| canonical_tool(excluded.trim()) == name)
@@ -927,10 +962,28 @@ impl Inner {
         if self.kind.is_some() {
             return Ok(());
         }
+        let missing = self.tools_the_model_lacks();
+        if !missing.is_empty() {
+            let text = format!(
+                "This conversation began without these tools: {}. They come in after a compaction or in a new session.",
+                missing.join(", ")
+            );
+            self.notice(Level::Info, text);
+        }
         let payload = Map::from_iter([("source".to_owned(), source.into())]);
         let outcome = self.hook(Event::SessionStart, source, payload).await;
         lock(&self.state).start_context = outcome.context;
         Ok(())
+    }
+
+    /// A conversation keeps the tools that it began with, because changing them would invalidate
+    /// the model's earlier thinking and the prompt cache.
+    fn tools_the_model_lacks(&self) -> Vec<String> {
+        let Some(prefix) = lock(&self.session).context().prefix else {
+            return Vec::new();
+        };
+        let known = |name: &String| prefix.tools.iter().any(|tool| tool.name == *name);
+        self.tools.names().into_iter().filter(|name| !known(name)).collect()
     }
 
     async fn end_session(&self, reason: &str) {
