@@ -116,6 +116,11 @@ async fn an_old_server_that_ends_when_it_is_surprised() {
 }
 
 #[tokio::test]
+async fn a_slow_server_that_got_both_greetings() {
+    check_server(stdio_settings(Era::SlowBoth)).await;
+}
+
+#[tokio::test]
 async fn a_modern_server_over_http() {
     let server = HttpServer::start(Era::Modern).await;
     check_server(http_settings(&server)).await;

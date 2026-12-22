@@ -22,13 +22,13 @@ use crate::{
     util::{ellipsize, format_tokens, plural},
 };
 
-fn current_dir() -> anyhow::Result<PathBuf> {
+pub fn current_dir() -> anyhow::Result<PathBuf> {
     let dir = std::env::current_dir().context("cannot find the current folder")?;
     Ok(paths::real_path(&dir))
 }
 
 /// Lines up columns with two spaces between them.
-fn table(rows: &[Vec<String>]) {
+pub fn table(rows: &[Vec<String>]) {
     let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
     let width = |column: usize| {
         rows.iter().filter_map(|row| row.get(column)).map(|cell| cell.chars().count()).max()
@@ -401,6 +401,10 @@ pub fn doctor() -> anyhow::Result<u8> {
             plural(resources.agents.len(), "agent type"),
         ),
     );
+    let servers = settings.mcp_servers.values().filter(|server| !server.disabled).count();
+    if servers > 0 {
+        line(true, "mcp", format!("{}. Check with: vh mcp", plural(servers, "server")));
+    }
     line(
         true,
         "project",

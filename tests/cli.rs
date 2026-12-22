@@ -9,7 +9,7 @@ use std::{
 };
 
 use serde_json::{Value, json};
-use support::{MockApi, Reply, call, text};
+use support::{MockApi, Reply, call, mcp_server::run_if_asked, text};
 use tempfile::TempDir;
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
@@ -307,6 +307,60 @@ async fn settings_and_models_can_be_looked_at() {
     assert!(report.contains("anthropic/claude-sonnet-5-6"), "{report}");
 }
 
+/// Becomes the MCP server that the next test uses.
+#[test]
+fn fake_mcp_server() {
+    run_if_asked();
+}
+
+#[tokio::test]
+async fn mcp_servers_can_be_added_checked_and_removed() {
+    let world = World::new([
+        Reply::call("mcp", json!({"tool": "fake/add", "arguments": {"a": 40, "b": 2}})),
+        Reply::text("done"),
+    ])
+    .await;
+    std::fs::create_dir(world.path(".git")).unwrap();
+    let run = async |args: &[&str]| {
+        let output = world.run(&[&["mcp"], args].concat()).await;
+        (output.status.code().unwrap(), stdout(&output) + &stderr(&output))
+    };
+    assert!(run(&[]).await.1.contains("no MCP servers"));
+
+    let program = std::env::current_exe().unwrap();
+    let program = program.to_str().unwrap();
+    let start = ["--", program, "--exact", "fake_mcp_server", "--nocapture"];
+    let mine = [&["add", "fake", "-e", "VH_TEST_MCP=modern"], &start[..]].concat();
+    let (code, text) = run(&mine).await;
+    assert_eq!(code, 0, "{text}");
+    let (code, text) = run(&mine).await;
+    assert!(code == 1 && text.contains("already has a server"), "{text}");
+    let (code, text) = run(&["list"]).await;
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("ok  fake  10 tools (fake 1.2, MCP 2026-07-28)"), "{text}");
+    let (_, text) = run(&["tools", "fake"]).await;
+    assert!(text.contains("fake/add") && text.contains("Calculator: Adds two numbers"), "{text}");
+    let output = world.run(&["-p", "--yolo", "--verbose", "add them"]).await;
+    assert_eq!(stdout(&output), "done\n");
+    assert_eq!(world.api.calls()[1].last_input(), "42");
+
+    // A project's servers need trust, and a secret should not be in its file.
+    let (_, text) =
+        run(&["add", "theirs", "http://127.0.0.1:9/mcp", "--project", "-H", "X: y"]).await;
+    assert!(text.contains("Everyone") && text.contains("vh trust"), "{text}");
+    assert!(run(&["list"]).await.1.contains("you have not trusted this folder"));
+    world.run(&["trust"]).await;
+    let (code, text) = run(&["list", "--json"]).await;
+    let servers: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(code, 1);
+    assert_eq!((&servers[0]["ready"], &servers[1]["ready"]), (&json!(true), &json!(false)));
+    let (code, text) = run(&["remove", "theirs"]).await;
+    assert!(code == 1 && text.contains("use --project"), "{text}");
+    assert_eq!(run(&["remove", "theirs", "--project"]).await.0, 0);
+    assert_eq!(run(&["remove", "fake"]).await.0, 0);
+    assert!(run(&[]).await.1.contains("no MCP servers"));
+}
+
 /// A program that drives `vh rpc`.
 struct Client {
     _child: Child,
@@ -379,6 +433,8 @@ async fn other_programs_can_drive_the_agent() {
     let busy = client.call(json!({"type": "prompt", "message": "more"})).await;
     assert!(busy.unwrap_err().contains("streamingBehavior"));
     let answer = |request: &Value, decision: &str| json!({"type": "answer", "requestId": request["requestId"], "decision": decision});
+    let typo = client.call(answer(&first, "yes")).await;
+    assert!(typo.unwrap_err().contains("\"decision\" has to be"));
     client.send(answer(&first, "once")).await;
     let second = client.until(|line| line["type"] == "request").await;
     client.send(answer(&second, "decline")).await;

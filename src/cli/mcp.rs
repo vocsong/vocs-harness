@@ -1,0 +1,314 @@
+//! `vh mcp`: the MCP servers in the settings.
+
+use std::{path::PathBuf, sync::Arc, time::Duration};
+
+use anyhow::bail;
+use clap::{Args, Subcommand};
+use serde_json::{Map, Value, json};
+
+use super::{
+    admin::{current_dir, table},
+    say,
+    setup::NOT_TRUSTED,
+};
+use crate::{
+    agent::Unattended,
+    config::{self, Loaded},
+    mcp::{Host, Servers, State},
+    paths::{self, Home},
+    util::first_line,
+};
+
+#[derive(Subcommand)]
+pub enum Action {
+    /// List the servers and check that they work. This is the default
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Add a server
+    #[command(after_help = "Examples:
+  vh mcp add docs https://example.com/mcp
+  vh mcp add github https://api.githubcopilot.com/mcp -H 'Authorization: Bearer ${GITHUB_TOKEN}'
+  vh mcp add files -- npx -y @modelcontextprotocol/server-filesystem ~/notes
+  vh mcp add db -e DATABASE_URL='${DATABASE_URL}' -- my-db-server --read-only
+
+${NAME} is replaced when the server starts, so that the secret itself is not in the file.")]
+    Add(AddArgs),
+    /// Remove a server
+    Remove {
+        name: String,
+        /// From this project's .mcp.json instead of your own settings
+        #[arg(long)]
+        project: bool,
+    },
+    /// Show what the tools of a server do
+    Tools {
+        /// Only this server
+        server: Option<String>,
+        /// Include the arguments
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Args)]
+pub struct AddArgs {
+    /// How the agent and permission rules call it, for example github
+    name: String,
+    /// The address of an HTTP server, or a command. Put -- before a command with options
+    #[arg(required = true, value_name = "URL | COMMAND")]
+    target: Vec<String>,
+    /// Save it in this project's .mcp.json, for everyone who works on it
+    #[arg(long)]
+    project: bool,
+    /// An environment variable for the command
+    #[arg(short, long, value_name = "NAME=VALUE")]
+    env: Vec<String>,
+    /// A header for every request to the address
+    #[arg(short = 'H', long, value_name = "NAME: VALUE")]
+    header: Vec<String>,
+    /// Give up on a tool call after this many milliseconds
+    #[arg(long, value_name = "MS")]
+    timeout: Option<u64>,
+}
+
+pub async fn run(action: Option<Action>) -> anyhow::Result<u8> {
+    match action.unwrap_or(Action::List { json: false }) {
+        Action::List { json } => list(json).await,
+        Action::Add(args) => add(&args),
+        Action::Remove { name, project } => remove(&name, project),
+        Action::Tools { server, json } => tools(server.as_deref(), json).await,
+    }
+}
+
+/// The file with the user's own servers, or with those of the project.
+fn file(project: bool) -> anyhow::Result<PathBuf> {
+    Ok(if project {
+        paths::project_root(&current_dir()?).join(".mcp.json")
+    } else {
+        Home::from_env().join("settings.json")
+    })
+}
+
+fn has_server(path: &std::path::Path, name: &str) -> bool {
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    let value: Value = serde_json::from_str(&text).unwrap_or_default();
+    value["mcpServers"].get(name).is_some()
+}
+
+/// Splits `NAME=VALUE` or `Name: value`.
+fn pairs(items: &[String], separator: char) -> anyhow::Result<Map<String, Value>> {
+    let split = |item: &String| match item.split_once(separator) {
+        Some((name, value)) if !name.trim().is_empty() => {
+            Ok((name.trim().to_owned(), Value::from(value.trim())))
+        }
+        _ => bail!("\"{item}\" has no \"{separator}\" between a name and a value"),
+    };
+    items.iter().map(split).collect()
+}
+
+fn describe(args: &AddArgs) -> anyhow::Result<Value> {
+    let first = &args.target[0];
+    let is_url = first.starts_with("http://") || first.starts_with("https://");
+    let mut server = if is_url {
+        if args.target.len() > 1 {
+            bail!("an address takes no arguments; found \"{}\"", args.target[1]);
+        }
+        if !args.env.is_empty() {
+            bail!("--env is for commands. An address takes --header");
+        }
+        let mut server = json!({"type": "http", "url": first});
+        if !args.header.is_empty() {
+            server["headers"] = pairs(&args.header, ':')?.into();
+        }
+        server
+    } else {
+        if !args.header.is_empty() {
+            bail!("--header is for addresses. A command takes --env");
+        }
+        let mut server = json!({"command": first});
+        if args.target.len() > 1 {
+            server["args"] = args.target[1..].into();
+        }
+        if !args.env.is_empty() {
+            server["env"] = pairs(&args.env, '=')?.into();
+        }
+        server
+    };
+    if let Some(timeout) = args.timeout {
+        server["timeout"] = timeout.into();
+    }
+    Ok(server)
+}
+
+fn add(args: &AddArgs) -> anyhow::Result<u8> {
+    let name = &args.name;
+    let fits = |c: char| c.is_ascii_alphanumeric() || "-_.".contains(c);
+    if name.is_empty() || !name.chars().all(fits) {
+        bail!("the name \"{name}\" may only have letters, digits, \"-\", \"_\" and \".\"");
+    }
+    let server = describe(args)?;
+    let path = file(args.project)?;
+    if has_server(&path, name) {
+        let flag = if args.project { " --project" } else { "" };
+        bail!(
+            "{} already has a server \"{name}\". Remove it first: vh mcp remove {name}{flag}",
+            paths::tilde(&path)
+        );
+    }
+    config::update(&path, &["mcpServers", name], Some(server.clone()))?;
+    say(format!("Added {name} to {}. Check it with: vh mcp", paths::tilde(&path)));
+    if args.project {
+        let values = [&server["env"], &server["headers"]].into_iter().filter_map(Value::as_object);
+        let plain = |value: &Value| !value.as_str().unwrap_or_default().contains("${");
+        if let Some((name, _)) = values.flatten().find(|(_, value)| plain(value)) {
+            say(format!(
+                "Everyone with access to the project can read the value of {name} there. For a secret, use a variable such as ${{NAME}}."
+            ));
+        }
+        let loaded = config::load(&Home::from_env(), &current_dir()?, None);
+        if !loaded.trusted {
+            say("The servers of a project only start in trusted folders: vh trust");
+        }
+    }
+    Ok(0)
+}
+
+fn remove(name: &str, project: bool) -> anyhow::Result<u8> {
+    let path = file(project)?;
+    if !has_server(&path, name) {
+        let mut problem = format!("{} has no server \"{name}\"", paths::tilde(&path));
+        if has_server(&file(!project)?, name) {
+            problem += if project {
+                ". Your own settings have it, so leave out --project"
+            } else {
+                ". This project has it: use --project"
+            };
+        }
+        bail!(problem);
+    }
+    config::update(&path, &["mcpServers", name], None)?;
+    say(format!("Removed {name} from {}", paths::tilde(&path)));
+    Ok(0)
+}
+
+/// Connects to the servers of this folder, or to one of them.
+async fn connect(only: Option<&str>) -> anyhow::Result<(Loaded, Servers)> {
+    let cwd = current_dir()?;
+    let loaded = config::load(&Home::from_env(), &cwd, None);
+    for warning in &loaded.warnings {
+        eprintln!("vh: {warning}");
+    }
+    let mut configs = loaded.settings.mcp_servers.clone();
+    if let Some(name) = only {
+        configs.retain(|other, _| other == name);
+        if configs.is_empty() {
+            bail!("there is no server \"{name}\"");
+        }
+    }
+    let servers = Servers::new(&configs, Host { cwd, frontend: Arc::new(Unattended) });
+    servers.start(&(Arc::new(|_: &str, _: &str| {}) as _));
+    servers.settle(Duration::from_secs(90)).await;
+    Ok((loaded, servers))
+}
+
+async fn list(as_json: bool) -> anyhow::Result<u8> {
+    let (loaded, servers) = connect(None).await?;
+    let summary = servers.summary();
+    servers.close().await;
+    let off = loaded.settings.mcp_servers.iter().filter(|(_, config)| config.disabled);
+    if as_json {
+        let rows: Vec<Value> = summary
+            .iter()
+            .map(|(name, ready, text)| json!({"name": name, "ready": ready, "text": text}))
+            .chain(off.map(|(name, _)| json!({"name": name, "ready": false, "text": "disabled"})))
+            .collect();
+        say(serde_json::to_string_pretty(&rows)?);
+    } else {
+        let mut rows: Vec<Vec<String>> = summary
+            .iter()
+            .map(|(name, ready, text)| {
+                vec![if *ready { "ok" } else { "!!" }.into(), name.clone(), text.clone()]
+            })
+            .collect();
+        rows.extend(off.map(|(name, _)| vec!["-".into(), name.clone(), "disabled".into()]));
+        if rows.is_empty() {
+            say("There are no MCP servers here. Add one with: vh mcp add NAME URL | COMMAND");
+        }
+        table(&rows);
+        if loaded.needs_trust {
+            say(format!("\n{NOT_TRUSTED}"));
+        }
+    }
+    Ok(u8::from(summary.iter().any(|(_, ready, _)| !ready)))
+}
+
+async fn tools(only: Option<&str>, as_json: bool) -> anyhow::Result<u8> {
+    let (_, servers) = connect(only).await?;
+    let mut rows = Vec::new();
+    let mut all = Vec::new();
+    let mut failed = false;
+    for server in &servers.list {
+        match server.state() {
+            State::Ready(client) => {
+                for tool in client.known_tools().iter() {
+                    let name = format!("{}/{}", server.name, tool.name);
+                    rows.push(vec![name.clone(), first_line(&tool.description, 100)]);
+                    all.push(json!({
+                        "tool": name,
+                        "description": tool.description,
+                        "readOnly": tool.read_only,
+                        "arguments": tool.schema,
+                    }));
+                }
+            }
+            State::Failed(problem) => {
+                failed = true;
+                eprintln!("vh: {}: {problem}", server.name);
+            }
+            State::Waiting | State::Connecting => {}
+        }
+    }
+    servers.close().await;
+    if as_json {
+        say(serde_json::to_string_pretty(&all)?);
+    } else {
+        table(&rows);
+    }
+    Ok(u8::from(failed))
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::*;
+
+    #[derive(Parser)]
+    struct Line {
+        #[command(flatten)]
+        args: AddArgs,
+    }
+
+    fn server(line: &[&str]) -> anyhow::Result<Value> {
+        describe(&Line::try_parse_from([&["add"], line].concat())?.args)
+    }
+
+    #[test]
+    fn servers_are_described_in_the_usual_way() {
+        assert_eq!(
+            server(&["x", "https://a.b/mcp", "-H", "Authorization: Bearer ${T}"]).unwrap(),
+            json!({"type": "http", "url": "https://a.b/mcp", "headers": {"Authorization": "Bearer ${T}"}})
+        );
+        assert_eq!(
+            server(&["x", "-e", "A=b=c", "--timeout", "5000", "--", "npx", "-y", "thing"]).unwrap(),
+            json!({"command": "npx", "args": ["-y", "thing"], "env": {"A": "b=c"}, "timeout": 5000})
+        );
+        assert!(server(&["-e", "A", "x", "npx"]).is_err());
+        assert!(server(&["-e", "A=1", "x", "https://a.b"]).is_err());
+        assert!(server(&["-H", "A: 1", "x", "npx"]).is_err());
+        assert!(server(&["x", "https://a.b", "more"]).is_err());
+        assert!(server(&["x"]).is_err());
+    }
+}

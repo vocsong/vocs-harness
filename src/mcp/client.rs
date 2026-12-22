@@ -421,25 +421,32 @@ async fn negotiate(link: &Link, incoming: &Arc<Incoming>) -> Result<Hello, Failu
     let mut params = json!({});
     add_metadata(&mut params, &incoming.host);
     let mut probe = pin!(link.request("server/discover", params, &[]));
-    let answer = match timeout(PROBE, &mut probe).await {
-        Ok(answer) => answer,
-        Err(_) => {
-            // It starts slowly, or it is old and ignores the question. Whatever it answers first
-            // decides.
-            let mut handshake = pin!(initialize(link, incoming));
-            let answer = tokio::select! {
-                answer = &mut probe => answer,
-                hello = &mut handshake => return hello,
-            };
-            return match read_discovery(answer) {
-                Some(hello) => hello,
-                None => handshake.await,
-            };
+    if let Ok(answer) = timeout(PROBE, &mut probe).await {
+        return match read_discovery(answer) {
+            Some(hello) => hello,
+            None => initialize(link, incoming).await,
+        };
+    }
+    // It starts slowly, or it is old and ignores the question. Now it gets both greetings.
+    let mut handshake = pin!(initialize(link, incoming));
+    let discovered = tokio::select! {
+        answer = &mut probe => read_discovery(answer),
+        hello = &mut handshake => {
+            let Err(failure) = hello else { return hello };
+            // Perhaps it only speaks the modern version, and is about to say so.
+            let answer = timeout(PROBE, &mut probe).await.ok();
+            return answer.and_then(read_discovery).unwrap_or(Err(failure));
         }
     };
-    match read_discovery(answer) {
+    match discovered {
+        // A process that accepts the handshake speaks the old version from then on, whatever it
+        // said before.
+        Some(Ok(modern)) if !link.is_http() => match timeout(PROBE, handshake).await {
+            Ok(Ok(old)) => Ok(old),
+            _ => Ok(modern),
+        },
         Some(hello) => hello,
-        None => initialize(link, incoming).await,
+        None => handshake.await,
     }
 }
 

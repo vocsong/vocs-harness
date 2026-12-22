@@ -41,7 +41,13 @@ const PROTOCOL: u32 = 1;
 struct Remote {
     out: mpsc::UnboundedSender<String>,
     next: AtomicU64,
-    open: Mutex<HashMap<String, oneshot::Sender<Value>>>,
+    open: Mutex<HashMap<String, Open>>,
+}
+
+/// A question that waits for its answer.
+struct Open {
+    kind: &'static str,
+    answer: oneshot::Sender<Value>,
 }
 
 /// Takes a question back when the agent no longer waits for the answer.
@@ -65,10 +71,10 @@ impl Remote {
         }
     }
 
-    async fn request(&self, kind: &str, request: Value) -> Option<Value> {
+    async fn request(&self, kind: &'static str, request: Value) -> Option<Value> {
         let id = format!("request_{}", self.next.fetch_add(1, Ordering::Relaxed));
         let (sender, answer) = oneshot::channel();
-        lock(&self.open).insert(id.clone(), sender);
+        lock(&self.open).insert(id.clone(), Open { kind, answer: sender });
         let _asked = Asked { remote: self, id: id.clone() };
         self.send(&json!({"type": "request", "requestId": id, "kind": kind, "request": request}));
         answer.await.ok()
@@ -88,10 +94,31 @@ impl Remote {
         self.send(&response);
     }
 
+    /// Passes an answer on. One that makes no sense leaves the question open.
     fn answer(&self, id: &str, answer: Value) -> Result<(), String> {
-        let waiting = lock(&self.open).remove(id);
-        let waiting = waiting.ok_or_else(|| format!("nothing waits for an answer to \"{id}\""))?;
-        waiting.send(answer).map_err(|_| "the agent no longer waits for it".to_owned())
+        let mut open = lock(&self.open);
+        let kind = open.get(id).map(|open| open.kind);
+        let problem = match kind {
+            None => return Err(format!("nothing waits for an answer to \"{id}\"")),
+            Some("approval") => {
+                let decision = answer["decision"].as_str().unwrap_or_default();
+                (!matches!(decision, "once" | "session" | "project" | "decline"))
+                    .then_some("\"decision\" has to be once, session, project or decline")
+            }
+            Some("plan") => {
+                (!answer["approve"].is_boolean()).then_some("\"approve\" has to be true or false")
+            }
+            Some(_) => {
+                let text = answer.get("text");
+                (!text.is_some_and(|text| text.is_string() || text.is_null()))
+                    .then_some("\"text\" has to be the answer, or null to give none")
+            }
+        };
+        if let Some(problem) = problem {
+            return Err(problem.into());
+        }
+        let waiting = open.remove(id).expect("it was just there");
+        waiting.answer.send(answer).map_err(|_| "the agent no longer waits for it".to_owned())
     }
 }
 

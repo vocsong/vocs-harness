@@ -2,6 +2,7 @@
 
 mod admin;
 mod input;
+mod mcp;
 mod print;
 mod rpc;
 mod setup;
@@ -174,6 +175,11 @@ enum Command {
         list: bool,
         dir: Option<PathBuf>,
     },
+    /// List, add and remove MCP servers
+    Mcp {
+        #[command(subcommand)]
+        action: Option<mcp::Action>,
+    },
     /// Show or change your settings
     Config {
         #[command(subcommand)]
@@ -240,6 +246,7 @@ async fn run(cli: Cli) -> anyhow::Result<u8> {
         },
         Some(Command::Models { search, json }) => admin::models(search.as_deref(), json),
         Some(Command::Trust { revoke, list, dir }) => admin::trust(revoke, list, dir),
+        Some(Command::Mcp { action }) => mcp::run(action).await,
         Some(Command::Config { action }) => admin::config(action),
         Some(Command::Doctor) => admin::doctor(),
     }

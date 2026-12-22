@@ -125,8 +125,10 @@ impl Field<'_> {
         if let Some(description) = text("description") {
             line = format!("{line}: {description}");
         }
-        let limit = |low: &str, high: &str| match (&self.schema[low], &self.schema[high]) {
+        let limit = |low_key: &str, high: &str| match (&self.schema[low_key], &self.schema[high]) {
             (Value::Null, Value::Null) => None,
+            // That goes without saying.
+            (low, Value::Null) if low == 1 && low_key != "minimum" => None,
             (low, Value::Null) => Some(format!("at least {low}")),
             (Value::Null, high) => Some(format!("at most {high}")),
             (low, high) => Some(format!("{low} to {high}")),
@@ -344,6 +346,7 @@ mod tests {
             }})
         );
         assert!(questions[0].question.starts_with("The MCP server db asks: Who are you?"));
+        assert!(questions[0].question.ends_with("name (at least 2 characters)"));
         assert!(questions[2].question.contains("whole number"));
         assert!(questions[3].question.contains("out of range"));
         // The default is offered first.

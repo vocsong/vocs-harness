@@ -395,8 +395,13 @@ impl Servers {
             let (ready, text) = match server.state() {
                 State::Ready(client) if client.is_closed() => (false, "ended".to_owned()),
                 State::Ready(client) => {
-                    let count = client.known_tools().len();
-                    (true, format!("{} ({})", plural(count, "tool"), client.about()))
+                    let count = plural(client.known_tools().len(), "tool");
+                    let mut text = format!("{count} ({})", client.about());
+                    let rejected = client.rejected_tools();
+                    if !rejected.is_empty() {
+                        text += &format!(". Left out: {}", rejected.join("; "));
+                    }
+                    (true, text)
                 }
                 State::Failed(problem) => (false, problem),
                 State::Waiting | State::Connecting => (false, "starting".to_owned()),

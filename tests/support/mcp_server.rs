@@ -27,6 +27,9 @@ pub enum Era {
     Silent,
     /// Old, and ends when something comes before the handshake.
     Touchy,
+    /// Speaks both versions, but only the old one after a handshake. It starts so slowly that a
+    /// client has time to try everything first.
+    SlowBoth,
 }
 
 impl Era {
@@ -36,6 +39,7 @@ impl Era {
             Self::Old => "old",
             Self::Silent => "silent",
             Self::Touchy => "touchy",
+            Self::SlowBoth => "slow-both",
         }
     }
 }
@@ -129,15 +133,16 @@ enum Step {
 
 fn handle(era: Era, greeted: &mut bool, message: &Value) -> Step {
     let (method, params) = (message["method"].as_str().unwrap_or(""), &message["params"]);
-    let modern = era == Era::Modern;
+    let modern = era == Era::Modern || era == Era::SlowBoth && !*greeted && method != "initialize";
+    let meta = &params["_meta"];
+    let is_marked = meta["io.modelcontextprotocol/protocolVersion"] == MODERN
+        && meta["io.modelcontextprotocol/clientCapabilities"].is_object();
     if modern {
-        let meta = &params["_meta"];
-        if message.get("id").is_some()
-            && (meta["io.modelcontextprotocol/protocolVersion"] != MODERN
-                || !meta["io.modelcontextprotocol/clientCapabilities"].is_object())
-        {
+        if message.get("id").is_some() && !is_marked {
             return Step::Error(-32602, "the request has no metadata".into());
         }
+    } else if *greeted && is_marked {
+        return Step::Error(-32602, "this connection speaks an older version".into());
     } else if !*greeted && method != "initialize" {
         return match era {
             Era::Silent => Step::Nothing,
@@ -235,8 +240,11 @@ pub fn stdio_settings(era: Era) -> Value {
 /// Becomes a server on stdin and stdout if the environment says so.
 pub fn run_if_asked() {
     let Ok(era) = std::env::var("VH_TEST_MCP") else { return };
-    let eras = [Era::Modern, Era::Old, Era::Silent, Era::Touchy];
+    let eras = [Era::Modern, Era::Old, Era::Silent, Era::Touchy, Era::SlowBoth];
     let era = eras.into_iter().find(|other| other.name() == era).unwrap();
+    if era == Era::SlowBoth {
+        std::thread::sleep(Duration::from_millis(3500));
+    }
     let send = |message: Value| {
         let mut out = std::io::stdout().lock();
         writeln!(out, "{message}").unwrap();
