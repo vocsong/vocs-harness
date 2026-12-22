@@ -1,0 +1,313 @@
+//! What an agent tells the program around it, and what it asks of it.
+
+use std::path::PathBuf;
+
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::{
+    hooks,
+    permissions::Mode,
+    tools::ToolOutput,
+    types::{AssistantMessage, Block, Effort, Origin, ToolCall, ToolResult, Usage},
+};
+
+/// Something that happened. Every front end gets the same events, in the same order.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case", rename_all_fields = "camelCase")]
+pub enum AgentEvent {
+    /// The agent begins to work.
+    RunStart,
+    /// The agent is idle again.
+    RunEnd {
+        outcome: Outcome,
+        /// Messages that were waiting and did not get sent.
+        unsent: Vec<UserInput>,
+    },
+    /// A message became part of the conversation.
+    UserMessage {
+        entry: String,
+        origin: Origin,
+        content: Vec<Block>,
+    },
+    /// A request goes out to the model.
+    ReplyStart {
+        model: String,
+    },
+    /// The model thinks. It can take a while until the first text arrives.
+    ThinkingStart,
+    ThinkingDelta {
+        text: String,
+    },
+    TextDelta {
+        text: String,
+    },
+    /// The model writes a tool call.
+    CallStart {
+        id: String,
+        name: String,
+    },
+    CallDelta {
+        id: String,
+        json: String,
+    },
+    /// The complete reply. It replaces the deltas.
+    ReplyEnd {
+        entry: String,
+        message: AssistantMessage,
+    },
+    /// The deltas since `reply_start` are void, and nothing of them was kept.
+    ReplyDiscarded {
+        reason: String,
+    },
+    /// A request failed and is sent again. The deltas since `reply_start` are void.
+    Retry {
+        attempt: u32,
+        max: u32,
+        delay_ms: u64,
+        error: String,
+    },
+    /// A tool call was accepted and runs, or was refused and ends at once.
+    ToolStart {
+        id: String,
+        name: String,
+        title: String,
+        input: Value,
+    },
+    /// The latest output of a tool that still runs.
+    ToolProgress {
+        id: String,
+        text: String,
+    },
+    ToolEnd {
+        id: String,
+        result: ToolResult,
+    },
+    /// The messages that wait to be sent.
+    Queue {
+        steering: Vec<UserInput>,
+        follow_ups: Vec<UserInput>,
+    },
+    CompactionStart {
+        trigger: String,
+    },
+    CompactionEnd {
+        tokens_before: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    /// How full the context is and what the session has cost, after every reply.
+    Usage {
+        context_tokens: u64,
+        context_limit: u64,
+        total: Usage,
+    },
+    ModeChanged {
+        mode: Mode,
+    },
+    ModelChanged {
+        model: String,
+        effort: Option<Effort>,
+    },
+    /// A background job started or ended.
+    Job {
+        id: String,
+        title: String,
+        running: bool,
+        text: String,
+    },
+    /// A subagent did something.
+    Subagent {
+        id: String,
+        kind: String,
+        description: String,
+        event: Box<AgentEvent>,
+    },
+    /// The conversation moved to another point of the session. What was shown before is out of date.
+    Moved {
+        restored: Vec<PathBuf>,
+        skipped: Vec<(PathBuf, String)>,
+    },
+    Notice {
+        level: Level,
+        text: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Level {
+    Info,
+    Warning,
+    Error,
+}
+
+/// How a run ended.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Outcome {
+    /// The agent finished.
+    Done,
+    /// The user stopped it.
+    Aborted,
+    /// The user declined a tool call and wants to say something first.
+    Declined,
+    /// The model would not answer.
+    Refused {
+        reason: String,
+    },
+    /// A hook or a limit ended the run.
+    Stopped {
+        reason: String,
+    },
+    Failed {
+        error: String,
+    },
+}
+
+/// A message from the user.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UserInput {
+    pub content: Vec<Block>,
+    #[serde(default)]
+    pub origin: Origin,
+}
+
+impl UserInput {
+    pub fn text(&self) -> String {
+        let texts: Vec<&str> = self.content.iter().filter_map(Block::as_text).collect();
+        texts.join("\n")
+    }
+}
+
+impl<T: Into<String>> From<T> for UserInput {
+    fn from(text: T) -> Self {
+        Self { content: vec![Block::text(text)], origin: Origin::Prompt }
+    }
+}
+
+/// A tool call that needs approval.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalRequest {
+    pub call: ToolCall,
+    /// The call in a few words.
+    pub title: String,
+    /// Why it needs approval.
+    pub reason: String,
+    /// Rules that would allow this and similar calls from now on.
+    pub suggestions: Vec<String>,
+    /// The subagent that wants it, if it is not the main agent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Approval {
+    Once,
+    /// Also allow these rules from now on.
+    Always {
+        rules: Vec<String>,
+        scope: Scope,
+    },
+    Decline {
+        /// What the user wants instead, for the model.
+        feedback: Option<String>,
+        /// End the run, so that the user can say something.
+        stop: bool,
+    },
+}
+
+/// How long an approval lasts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scope {
+    Session,
+    /// Saved in the project's settings for this machine.
+    Project,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Question {
+    pub question: String,
+    #[serde(default)]
+    pub options: Vec<Choice>,
+    /// Several options can be chosen.
+    #[serde(default)]
+    pub multiple: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Choice {
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum PlanReview {
+    /// Go ahead, in this mode.
+    Approve(Mode),
+    Decline {
+        feedback: Option<String>,
+    },
+}
+
+/// The program around an agent, as far as the agent has questions for it.
+#[async_trait]
+pub trait Frontend: Send + Sync {
+    /// Whether someone is there to answer. If not, whatever needs approval is refused.
+    fn can_ask(&self) -> bool;
+
+    /// Whether the agent may start to work on its own when a background job ends.
+    fn wakes_up(&self) -> bool {
+        self.can_ask()
+    }
+
+    async fn approve(&self, request: ApprovalRequest) -> Approval;
+
+    /// Returns `None` if the user does not want to answer.
+    async fn ask(&self, question: Question) -> Option<String>;
+
+    async fn review_plan(&self, plan: String) -> PlanReview;
+}
+
+/// For runs without anyone to ask.
+pub struct Unattended;
+
+#[async_trait]
+impl Frontend for Unattended {
+    fn can_ask(&self) -> bool {
+        false
+    }
+
+    async fn approve(&self, _: ApprovalRequest) -> Approval {
+        Approval::Decline { feedback: None, stop: false }
+    }
+
+    async fn ask(&self, _: Question) -> Option<String> {
+        None
+    }
+
+    async fn review_plan(&self, _: String) -> PlanReview {
+        PlanReview::Decline { feedback: None }
+    }
+}
+
+/// Takes part in what an agent does. Extensions use this.
+#[async_trait]
+pub trait Interceptor: Send + Sync {
+    /// Can block or change a tool call, like a `PreToolUse` hook.
+    async fn before_tool(&self, _call: &ToolCall) -> hooks::Outcome {
+        hooks::Outcome::default()
+    }
+
+    async fn after_tool(&self, _call: &ToolCall, _output: &mut ToolOutput) {}
+
+    /// Can block a prompt or add context to it.
+    async fn before_prompt(&self, _text: &str) -> hooks::Outcome {
+        hooks::Outcome::default()
+    }
+
+    fn observe(&self, _event: &AgentEvent) {}
+}

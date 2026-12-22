@@ -1,0 +1,1000 @@
+//! The agent: a conversation with a model that can use tools.
+//!
+//! An [`Agent`] is a cheap handle. It works in the background, and everything that happens arrives
+//! as an [`AgentEvent`]. Front ends differ only in how they show events and answer questions.
+
+mod calls;
+mod compact;
+pub mod events;
+mod prompt;
+pub mod resources;
+mod run;
+mod tools;
+
+use std::{
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex, MutexGuard, Weak,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+use anyhow::{Context as _, bail};
+use serde::Serialize;
+use serde_json::{Map, Value, json};
+use tokio::sync::{Semaphore, mpsc, watch};
+use tokio_util::sync::CancellationToken;
+
+pub use self::events::{
+    AgentEvent, Approval, ApprovalRequest, Choice, Frontend, Interceptor, Level, Outcome,
+    PlanReview, Question, Scope, Unattended, UserInput,
+};
+use self::resources::{AgentKind, Resources};
+use crate::{
+    checkpoints::{self, Change, Files},
+    config::{self, Loaded, Settings},
+    hooks::{self, Event, Hooks},
+    paths::{self, Home, PROJECT_DIR},
+    permissions::{
+        Engine, Mode, RuleSet,
+        rules::{Base, Rule, canonical_tool},
+    },
+    proc::Shell,
+    provider::{
+        Registry, RetryPolicy,
+        catalog::{DEFAULT_MODEL, Model},
+    },
+    session::{EntryKind, Session, is_prompt},
+    tools::{
+        Tool, ToolBox, ToolContext,
+        jobs::{Job, Jobs},
+    },
+    types::{Block, Effort, Message, Origin, Usage},
+    util::{lock, random_id},
+};
+
+/// pi's four tools.
+const MINIMAL_TOOLS: &[&str] = &["read", "write", "edit", "bash"];
+
+/// How to start an agent.
+pub struct Options {
+    pub home: Home,
+    pub cwd: PathBuf,
+    pub loaded: Loaded,
+    pub session: Session,
+    pub frontend: Arc<dyn Frontend>,
+    /// These override the settings and what the session was using.
+    pub model: Option<String>,
+    pub effort: Option<Effort>,
+    pub mode: Option<Mode>,
+    /// The tools to offer: names, `minimal` or `default`.
+    pub tools: Option<Vec<String>>,
+    pub exclude_tools: Vec<String>,
+    /// Replaces the built-in system prompt.
+    pub system_prompt: Option<String>,
+    pub append_system_prompt: Option<String>,
+    /// Leaves out AGENTS.md and similar files.
+    pub no_instructions: bool,
+    pub extra_dirs: Vec<PathBuf>,
+    pub allow: Vec<String>,
+    pub deny: Vec<String>,
+    pub max_turns: Option<u32>,
+    pub extra_tools: Vec<Arc<dyn Tool>>,
+    pub interceptors: Vec<Arc<dyn Interceptor>>,
+    /// Uses these providers instead of the ones in the settings.
+    pub registry: Option<Arc<Registry>>,
+    pub retry_policy: Option<RetryPolicy>,
+}
+
+impl Options {
+    pub fn new(home: Home, cwd: PathBuf, loaded: Loaded, session: Session) -> Self {
+        Self {
+            home,
+            cwd,
+            loaded,
+            session,
+            frontend: Arc::new(Unattended),
+            model: None,
+            effort: None,
+            mode: None,
+            tools: None,
+            exclude_tools: Vec::new(),
+            system_prompt: None,
+            append_system_prompt: None,
+            no_instructions: false,
+            extra_dirs: Vec::new(),
+            allow: Vec::new(),
+            deny: Vec::new(),
+            max_turns: None,
+            extra_tools: Vec::new(),
+            interceptors: Vec::new(),
+            registry: None,
+            retry_policy: None,
+        }
+    }
+}
+
+/// What an agent and its subagents have in common.
+pub(crate) struct Shared {
+    home: Home,
+    settings: Settings,
+    registry: Arc<Registry>,
+    shell: Arc<Shell>,
+    env: Arc<BTreeMap<String, String>>,
+    hooks: Hooks,
+    resources: Mutex<Arc<Resources>>,
+    interceptors: Vec<Arc<dyn Interceptor>>,
+    extra_tools: Vec<Arc<dyn Tool>>,
+    policy: RetryPolicy,
+    no_instructions: bool,
+    /// Limits how many subagents run at once, and how many there can be.
+    slots: Arc<Semaphore>,
+    subagents: AtomicUsize,
+    max_subagents: usize,
+    /// Where approvals for this project are saved.
+    project_settings: PathBuf,
+}
+
+#[derive(Default)]
+struct State {
+    model: Option<Arc<Model>>,
+    effort: Option<Effort>,
+    steering: VecDeque<UserInput>,
+    follow_ups: VecDeque<UserInput>,
+    /// Texts from the harness for the model, sent with the next request.
+    notes: Vec<String>,
+    /// What hooks want the model to know at the start.
+    start_context: Vec<String>,
+    ended_jobs: Vec<Arc<Job>>,
+    run: Option<RunHandle>,
+    /// Folders whose instruction files were looked for already.
+    visited: HashSet<PathBuf>,
+    save_failed: bool,
+    failed_compactions: u32,
+    /// Stops the commands that the user runs.
+    user_commands: CancellationToken,
+}
+
+struct RunHandle {
+    cancel: CancellationToken,
+    outcome: watch::Receiver<Option<Outcome>>,
+}
+
+pub(crate) struct Inner {
+    shared: Arc<Shared>,
+    cwd: PathBuf,
+    extra_dirs: Vec<PathBuf>,
+    frontend: Arc<dyn Frontend>,
+    engine: Engine,
+    tools: ToolBox,
+    files: Arc<Files>,
+    jobs: Arc<Jobs>,
+    logs: PathBuf,
+    session: Mutex<Session>,
+    state: Mutex<State>,
+    listeners: Mutex<Vec<mpsc::UnboundedSender<AgentEvent>>>,
+    system: String,
+    max_turns: Option<u32>,
+    /// Set for a subagent.
+    kind: Option<AgentKind>,
+    parent: Weak<Inner>,
+    /// Subagents of this session that can go on.
+    children: Mutex<HashMap<String, Agent>>,
+    next_child: AtomicUsize,
+}
+
+#[derive(Clone)]
+pub struct Agent {
+    inner: Arc<Inner>,
+}
+
+/// The current state, for status lines and machine interfaces.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Status {
+    pub session_id: String,
+    pub session_name: Option<String>,
+    pub session_file: Option<PathBuf>,
+    pub cwd: PathBuf,
+    pub model: String,
+    pub effort: Option<Effort>,
+    pub mode: Mode,
+    pub running: bool,
+    pub context_tokens: u64,
+    pub context_limit: u64,
+    pub usage: Usage,
+    pub running_jobs: usize,
+}
+
+/// The result of moving to another point of the session.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Moved {
+    /// The prompt that was there, to edit and send again.
+    pub prompt: Option<String>,
+    pub restored: Vec<PathBuf>,
+    pub skipped: Vec<(PathBuf, String)>,
+}
+
+/// When to send a message while the agent works.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum When {
+    /// After the tools that run right now.
+    Steer,
+    /// When the agent would otherwise stop.
+    Later,
+}
+
+impl Agent {
+    pub async fn start(options: Options) -> anyhow::Result<Self> {
+        let cwd = paths::real_path(&options.cwd);
+        let root = paths::project_root(&cwd);
+        let Loaded { settings, warnings, rule_roots, .. } = options.loaded;
+        let mut warnings = warnings;
+
+        let user_base = Base { cwd: cwd.clone(), root: options.home.0.clone() };
+        let base = Base { cwd: cwd.clone(), root: root.clone() };
+        let mut parse = |rules: &[String], from_user: usize| -> Vec<Rule> {
+            let parsed = rules.iter().enumerate().filter_map(|(index, rule)| {
+                let base = if index < from_user { &user_base } else { &base };
+                Rule::parse(rule, base)
+                    .map_err(|error| warnings.push(format!("Permission rule ignored: {error}")))
+                    .ok()
+            });
+            parsed.collect()
+        };
+        let permissions = &settings.permissions;
+        let mut rules = RuleSet {
+            allow: parse(&permissions.allow, rule_roots.allow),
+            ask: parse(&permissions.ask, rule_roots.ask),
+            deny: parse(&permissions.deny, rule_roots.deny),
+        };
+        rules.allow.extend(parse(&options.allow, 0));
+        rules.deny.extend(parse(&options.deny, 0));
+
+        let mut extra_dirs: Vec<PathBuf> = permissions
+            .additional_directories
+            .iter()
+            .map(|dir| paths::resolve(&cwd, dir))
+            .chain(options.extra_dirs)
+            .collect();
+        extra_dirs.dedup();
+
+        let registry = options.registry.unwrap_or_else(|| Arc::new(Registry::new(&settings)));
+        let before = options.session.context();
+        let is_new = before.messages.is_empty();
+        let (model, model_effort) = match (&options.model, &before.model) {
+            (Some(query), _) => registry.resolve(query).map_err(anyhow::Error::msg)?,
+            (None, Some((provider, id))) => (registry.catalog.get(provider, id), None),
+            (None, None) => {
+                let query = settings.model.as_deref().unwrap_or(DEFAULT_MODEL);
+                registry.resolve(query).map_err(anyhow::Error::msg)?
+            }
+        };
+        let effort = options.effort.or(model_effort).or(before.effort).or(settings.effort);
+        let effort = effort.or(model.default_effort).and_then(|effort| model.clamp_effort(effort));
+        // A session does not bring back a mode that switches off questions.
+        let old_mode = before
+            .mode
+            .filter(|mode| matches!(mode, Mode::Default | Mode::AcceptEdits | Mode::Plan));
+        let mode = options.mode.or(old_mode).or(settings.permission_mode).unwrap_or_default();
+
+        let engine = Engine::new(base, &extra_dirs, rules, mode);
+        let logs = options.home.join("logs").join(&options.session.id()[..12]);
+        let claude = settings.compat.claude != Some(false);
+        let resources = Resources::load(&options.home, &cwd, claude, !options.no_instructions);
+        warnings.extend(resources.warnings.iter().cloned());
+        engine.add_readable(&options.home.join("logs"));
+        engine.add_readable(&options.home.join("docs"));
+        for skill in &resources.skills {
+            engine.add_readable(skill.path.parent().unwrap_or(&skill.path));
+        }
+
+        let shell = Arc::new(Shell::find(settings.shell.as_deref()));
+        let limits = &settings.subagents;
+        let shared = Arc::new(Shared {
+            hooks: Hooks::new(settings.hooks.clone(), (*shell).clone(), cwd.clone()),
+            env: Arc::new(settings.env.clone()),
+            policy: options.retry_policy.unwrap_or_else(|| RetryPolicy {
+                max: settings.max_retries.unwrap_or(RetryPolicy::default().max),
+                ..RetryPolicy::default()
+            }),
+            slots: Arc::new(Semaphore::new(limits.max_concurrent.unwrap_or(6).max(1))),
+            subagents: AtomicUsize::new(0),
+            max_subagents: limits.max_total.unwrap_or(100),
+            project_settings: root.join(PROJECT_DIR).join("settings.local.json"),
+            resources: Mutex::new(Arc::new(resources)),
+            interceptors: options.interceptors,
+            extra_tools: options.extra_tools,
+            no_instructions: options.no_instructions,
+            home: options.home,
+            registry,
+            shell,
+            settings,
+        });
+
+        let mut system = options.system_prompt.unwrap_or_else(|| prompt::SYSTEM.trim().to_owned());
+        if let Some(more) = &options.append_system_prompt {
+            system.push_str(&format!("\n\n{more}"));
+        }
+        let wanted = options.tools.or_else(|| shared.settings.tools.clone());
+        let inner = Inner::new(Parts {
+            shared,
+            cwd,
+            extra_dirs,
+            frontend: options.frontend,
+            engine,
+            logs,
+            session: options.session,
+            system,
+            max_turns: options.max_turns,
+            kind: None,
+            parent: Weak::new(),
+            wanted_tools: wanted,
+            excluded_tools: options.exclude_tools,
+            model,
+            effort,
+        });
+        for warning in warnings {
+            inner.notice(Level::Warning, warning);
+        }
+        let agent = Self { inner };
+        agent.inner.open_session(if is_new { "startup" } else { "resume" }).await?;
+        tokio::task::spawn_blocking({
+            let home = agent.inner.shared.home.clone();
+            move || clean_up(&home)
+        });
+        Ok(agent)
+    }
+
+    /// Everything that happens from now on.
+    pub fn subscribe(&self) -> mpsc::UnboundedReceiver<AgentEvent> {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        lock(&self.inner.listeners).push(sender);
+        receiver
+    }
+
+    /// Sends a message. Starts to work if the agent is idle; otherwise the message waits.
+    pub fn send(&self, input: impl Into<UserInput>, when: When) {
+        let mut input = input.into();
+        let mut state = lock(&self.inner.state);
+        if state.run.is_none() {
+            self.inner.start_run(&mut state, vec![input]);
+            return;
+        }
+        let queue = match when {
+            When::Steer => {
+                input.origin = Origin::Steer;
+                &mut state.steering
+            }
+            When::Later => {
+                input.origin = Origin::FollowUp;
+                &mut state.follow_ups
+            }
+        };
+        queue.push_back(input);
+        self.inner.emit_queue(&state);
+    }
+
+    /// Sends a message and waits until the agent is idle again.
+    pub async fn prompt(&self, input: impl Into<UserInput>) -> Outcome {
+        self.send(input, When::Later);
+        self.wait().await
+    }
+
+    /// Waits until the agent is idle. Returns how the last run ended.
+    pub async fn wait(&self) -> Outcome {
+        let mut last = Outcome::Done;
+        loop {
+            let run = lock(&self.inner.state).run.as_ref().map(|run| run.outcome.clone());
+            let Some(mut run) = run else { return last };
+            let outcome = run.wait_for(Option::is_some).await.map(|outcome| outcome.clone());
+            last = match outcome {
+                Ok(Some(outcome)) => outcome,
+                _ => return Outcome::Failed { error: "the run ended unexpectedly".into() },
+            };
+        }
+    }
+
+    pub fn is_running(&self) -> bool {
+        lock(&self.inner.state).run.is_some()
+    }
+
+    /// Stops the current run and the user's own commands. Messages that were waiting come back with
+    /// the `run_end` event.
+    pub fn abort(&self) {
+        let mut state = lock(&self.inner.state);
+        std::mem::take(&mut state.user_commands).cancel();
+        if let Some(run) = &state.run {
+            run.cancel.cancel();
+        }
+    }
+
+    /// Takes back all messages that wait, oldest first.
+    pub fn take_queue(&self) -> Vec<UserInput> {
+        let mut state = lock(&self.inner.state);
+        let messages = state.take_queue();
+        self.inner.emit_queue(&state);
+        messages
+    }
+
+    pub fn mode(&self) -> Mode {
+        self.inner.engine.mode()
+    }
+
+    /// The model learns about it with the next request, if it matters to it.
+    pub fn set_mode(&self, mode: Mode) {
+        self.inner.set_mode(mode);
+    }
+
+    pub fn model(&self) -> Arc<Model> {
+        self.inner.model()
+    }
+
+    pub fn effort(&self) -> Option<Effort> {
+        lock(&self.inner.state).effort
+    }
+
+    /// Switches to another model, given as `provider/model:effort` or a part of it.
+    pub fn set_model(&self, query: &str) -> Result<Arc<Model>, String> {
+        let (model, effort) = self.inner.shared.registry.resolve(query)?;
+        {
+            let mut state = lock(&self.inner.state);
+            let effort = effort.or(state.effort).or(model.default_effort);
+            state.effort = effort.and_then(|effort| model.clamp_effort(effort));
+            state.model = Some(model.clone());
+        }
+        self.inner.model_changed();
+        Ok(model)
+    }
+
+    pub fn set_effort(&self, effort: Effort) -> Result<Effort, String> {
+        let model = self.model();
+        let effort = model
+            .clamp_effort(effort)
+            .ok_or_else(|| format!("{} has no adjustable effort", model.name))?;
+        lock(&self.inner.state).effort = Some(effort);
+        self.inner.model_changed();
+        Ok(effort)
+    }
+
+    pub fn status(&self) -> Status {
+        let model = self.model();
+        let (running, effort) = {
+            let state = lock(&self.inner.state);
+            (state.run.is_some(), state.effort)
+        };
+        let context_tokens = self.inner.context_tokens();
+        let session = self.session();
+        Status {
+            session_id: session.id().to_owned(),
+            session_name: session.name().map(str::to_owned),
+            session_file: session.path().map(Path::to_owned),
+            cwd: self.inner.cwd.clone(),
+            model: model.full_name(),
+            effort,
+            mode: self.mode(),
+            running,
+            context_tokens,
+            context_limit: model.context,
+            usage: session.total_usage(),
+            running_jobs: self.inner.jobs.running(),
+        }
+    }
+
+    /// The session. Do not hold on to it: the agent waits for it.
+    pub fn session(&self) -> MutexGuard<'_, Session> {
+        lock(&self.inner.session)
+    }
+
+    pub fn cwd(&self) -> &Path {
+        &self.inner.cwd
+    }
+
+    pub fn home(&self) -> &Home {
+        &self.inner.shared.home
+    }
+
+    pub fn settings(&self) -> &Settings {
+        &self.inner.shared.settings
+    }
+
+    pub fn registry(&self) -> &Registry {
+        &self.inner.shared.registry
+    }
+
+    pub fn resources(&self) -> Arc<Resources> {
+        lock(&self.inner.shared.resources).clone()
+    }
+
+    pub fn jobs(&self) -> &Jobs {
+        &self.inner.jobs
+    }
+
+    pub fn tool_names(&self) -> Vec<String> {
+        self.inner.tools.names()
+    }
+
+    /// Adds a rule for the rest of the session.
+    pub fn allow(&self, rule: &str) -> Result<(), String> {
+        self.inner.engine.allow(rule)
+    }
+
+    /// Names the session.
+    pub fn rename(&self, name: &str) {
+        self.inner.record(EntryKind::Name { name: name.to_owned() });
+    }
+
+    /// Summarizes the conversation and goes on with the summary.
+    pub async fn compact(&self, instructions: Option<&str>) -> Result<(), String> {
+        let cancel = CancellationToken::new();
+        let (sender, outcome) = watch::channel(None);
+        {
+            let mut state = lock(&self.inner.state);
+            if state.run.is_some() {
+                return Err("the agent is working".into());
+            }
+            state.run = Some(RunHandle { cancel: cancel.clone(), outcome });
+        }
+        self.inner.emit(AgentEvent::RunStart);
+        let result = self.inner.compact("manual", instructions, &cancel).await;
+        let outcome = if cancel.is_cancelled() { Outcome::Aborted } else { Outcome::Done };
+        let next = self.inner.finish(outcome.clone());
+        sender.send_replace(Some(outcome));
+        if let Some(next) = next {
+            // A message arrived in the meantime.
+            let mut state = lock(&self.inner.state);
+            self.inner.start_run(&mut state, next);
+        }
+        result
+    }
+
+    /// Runs a command for the user. The model sees it with the next message, unless it is private.
+    pub async fn shell(&self, command: &str, private: bool) -> crate::tools::ToolOutput {
+        let bash = crate::tools::bash::Bash::new(&self.inner.shared.shell);
+        let id = format!("shell_{}", random_id(6));
+        let cancel = lock(&self.inner.state).user_commands.child_token();
+        let mut cx = self.inner.tool_context(&id, &cancel);
+        // What the user's command changes is not the agent's doing, so a rewind leaves it alone.
+        cx.files = Arc::new(Files::new(None));
+        self.inner.emit(AgentEvent::ToolStart {
+            id: id.clone(),
+            name: "shell".into(),
+            title: command.to_owned(),
+            input: json!({"command": command}),
+        });
+        let output = bash.run(json!({"command": command, "timeout": 86_400}), &cx).await;
+        let result = calls::result(&id, "shell", output.clone());
+        if !private {
+            let text = format!("I ran this command myself:\n$ {command}\n\n{}", result.text());
+            let input = UserInput { content: vec![Block::text(text)], origin: Origin::Shell };
+            let waits = {
+                let mut state = lock(&self.inner.state);
+                let running = state.run.is_some();
+                if running {
+                    state.steering.push_back(input.clone());
+                }
+                running
+            };
+            if !waits {
+                self.inner.open_context().await;
+                self.inner
+                    .record_message(Message::User { content: input.content, origin: input.origin });
+            }
+        }
+        self.inner.emit(AgentEvent::ToolEnd { id, result });
+        output
+    }
+
+    /// Goes to another entry of the session. If a person wrote it, the conversation continues from
+    /// just before it. With `files`, the agent's changes to files are undone or redone to match.
+    pub fn move_to(&self, entry: &str, files: bool) -> anyhow::Result<Moved> {
+        if self.is_running() {
+            bail!("the agent is working");
+        }
+        let mut moved = Moved::default();
+        {
+            let mut session = self.session();
+            let target = session.entry(entry).context("there is no such entry")?;
+            let leaf = if is_prompt(&target.kind) {
+                if let EntryKind::Message { message } = &target.kind {
+                    moved.prompt = Some(message.text());
+                }
+                target.parent_id.clone()
+            } else {
+                Some(target.id.clone())
+            };
+            if files {
+                let old = session.current_path();
+                let new = session.path_to(leaf.as_deref());
+                let shared = old.iter().zip(&new).take_while(|(a, b)| a.id == b.id).count();
+                let mut undo = changes(&old[shared..]);
+                undo.reverse();
+                let result = self.inner.files.switch(&undo, &changes(&new[shared..]));
+                moved.restored = result.restored;
+                moved.skipped = result.skipped;
+            }
+            session.checkout(leaf.as_deref())?;
+            session.close_open_calls()?;
+        }
+        self.inner.new_context_state();
+        self.inner.emit(AgentEvent::Moved {
+            restored: moved.restored.clone(),
+            skipped: moved.skipped.clone(),
+        });
+        Ok(moved)
+    }
+
+    /// Undoes the changes to files since an entry, and keeps the conversation.
+    pub fn restore_files(&self, entry: &str) -> anyhow::Result<Moved> {
+        if self.is_running() {
+            bail!("the agent is working");
+        }
+        let undo = {
+            let session = self.session();
+            let path = session.current_path();
+            let at = path.iter().position(|other| other.id == entry);
+            let mut undo = changes(&path[at.context("that entry is on another branch")?..]);
+            undo.reverse();
+            undo
+        };
+        let result = self.inner.files.switch(&undo, &[]);
+        for change in undo.iter().filter(|change| result.restored.contains(&change.path)) {
+            self.inner.record(EntryKind::FileChange {
+                path: change.path.clone(),
+                before: change.after.clone(),
+                after: change.before.clone(),
+            });
+        }
+        if !result.restored.is_empty() {
+            let names: Vec<String> =
+                result.restored.iter().map(|path| paths::display(path, &self.inner.cwd)).collect();
+            lock(&self.inner.state).notes.push(format!(
+                "The user undid your changes to these files, so they are as they were before: {}",
+                names.join(", ")
+            ));
+        }
+        Ok(Moved { prompt: None, restored: result.restored, skipped: result.skipped })
+    }
+
+    /// Replaces the conversation with another session, for example a new one.
+    pub async fn switch_session(&self, session: Session) -> anyhow::Result<()> {
+        if self.is_running() {
+            bail!("the agent is working");
+        }
+        self.inner.end_session("clear").await;
+        let context = session.context();
+        let is_new = context.messages.is_empty();
+        *self.session() = session;
+        {
+            let mut state = lock(&self.inner.state);
+            if let Some((provider, id)) = &context.model {
+                let model = self.inner.shared.registry.catalog.get(provider, id);
+                let effort = context.effort.or(state.effort).or(model.default_effort);
+                state.effort = effort.and_then(|effort| model.clamp_effort(effort));
+                state.model = Some(model);
+            }
+            state.notes.clear();
+            state.ended_jobs.clear();
+        }
+        self.inner.open_session(if is_new { "clear" } else { "resume" }).await?;
+        self.inner.emit(AgentEvent::Moved { restored: Vec::new(), skipped: Vec::new() });
+        self.inner.model_changed();
+        Ok(())
+    }
+
+    /// Looks for instructions, skills, commands and agent types again.
+    pub fn reload_resources(&self) {
+        let shared = &self.inner.shared;
+        let claude = shared.settings.compat.claude != Some(false);
+        let resources =
+            Resources::load(&shared.home, &self.inner.cwd, claude, !shared.no_instructions);
+        for skill in &resources.skills {
+            self.inner.engine.add_readable(skill.path.parent().unwrap_or(&skill.path));
+        }
+        *lock(&shared.resources) = Arc::new(resources);
+    }
+
+    /// Stops everything. Call this before the program ends.
+    pub async fn close(&self) {
+        self.abort();
+        let _ = tokio::time::timeout(Duration::from_secs(5), self.wait()).await;
+        self.inner.end_session("exit").await;
+    }
+}
+
+/// The file changes among some entries, in order.
+fn changes(entries: &[&crate::session::Entry]) -> Vec<Change> {
+    let changes = entries.iter().filter_map(|entry| match &entry.kind {
+        EntryKind::FileChange { path, before, after } => {
+            Some(Change { path: path.clone(), before: before.clone(), after: after.clone() })
+        }
+        _ => None,
+    });
+    changes.collect()
+}
+
+/// Deletes logs and old file versions that are no longer useful.
+fn clean_up(home: &Home) {
+    const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+    checkpoints::prune(&home.join("logs"), 14 * DAY);
+    checkpoints::prune(&home.join("checkpoints"), 60 * DAY);
+}
+
+struct Parts {
+    shared: Arc<Shared>,
+    cwd: PathBuf,
+    extra_dirs: Vec<PathBuf>,
+    frontend: Arc<dyn Frontend>,
+    engine: Engine,
+    logs: PathBuf,
+    session: Session,
+    system: String,
+    max_turns: Option<u32>,
+    kind: Option<AgentKind>,
+    parent: Weak<Inner>,
+    wanted_tools: Option<Vec<String>>,
+    excluded_tools: Vec<String>,
+    model: Arc<Model>,
+    effort: Option<Effort>,
+}
+
+impl State {
+    fn take_queue(&mut self) -> Vec<UserInput> {
+        self.steering.drain(..).chain(self.follow_ups.drain(..)).collect()
+    }
+}
+
+impl Inner {
+    fn new(parts: Parts) -> Arc<Self> {
+        let store = parts.session.path().map(|_| parts.shared.home.join("checkpoints"));
+        Arc::new_cyclic(|weak: &Weak<Self>| {
+            let mut tools = ToolBox::builtin(&parts.shared.shell);
+            if parts.kind.is_none() {
+                if parts.shared.max_subagents > 0 {
+                    tools.add(Arc::new(tools::AgentTool::new(weak.clone())));
+                }
+                if parts.frontend.can_ask() {
+                    tools.add(Arc::new(tools::AskUser::new(weak.clone())));
+                    tools.add(Arc::new(tools::ExitPlan::new(weak.clone())));
+                }
+            }
+            for tool in &parts.shared.extra_tools {
+                tools.add(tool.clone());
+            }
+            if let Some(wanted) = &parts.wanted_tools {
+                let wanted: Vec<String> =
+                    wanted.iter().map(|name| canonical_tool(name.trim())).collect();
+                let has = |name: &str| wanted.iter().any(|wanted| wanted == name);
+                if !has("default") {
+                    tools.retain(|name| {
+                        has(name) || (has("minimal") && MINIMAL_TOOLS.contains(&name))
+                    });
+                }
+            }
+            tools.retain(|name| {
+                !parts.excluded_tools.iter().any(|excluded| canonical_tool(excluded.trim()) == name)
+            });
+
+            let agent = weak.clone();
+            let jobs = Jobs::new(Box::new(move |job| {
+                if let Some(agent) = agent.upgrade() {
+                    agent.job_changed(job);
+                }
+            }));
+            Self {
+                files: Arc::new(Files::new(store)),
+                jobs: Arc::new(jobs),
+                state: Mutex::new(State {
+                    model: Some(parts.model),
+                    effort: parts.effort,
+                    ..State::default()
+                }),
+                session: Mutex::new(parts.session),
+                listeners: Mutex::default(),
+                children: Mutex::default(),
+                next_child: AtomicUsize::new(1),
+                shared: parts.shared,
+                cwd: parts.cwd,
+                extra_dirs: parts.extra_dirs,
+                frontend: parts.frontend,
+                engine: parts.engine,
+                tools,
+                logs: parts.logs,
+                system: parts.system,
+                max_turns: parts.max_turns,
+                kind: parts.kind,
+                parent: parts.parent,
+            }
+        })
+    }
+
+    fn emit(&self, event: AgentEvent) {
+        for interceptor in &self.shared.interceptors {
+            interceptor.observe(&event);
+        }
+        lock(&self.listeners).retain(|listener| listener.send(event.clone()).is_ok());
+    }
+
+    fn emit_queue(&self, state: &State) {
+        self.emit(AgentEvent::Queue {
+            steering: state.steering.iter().cloned().collect(),
+            follow_ups: state.follow_ups.iter().cloned().collect(),
+        });
+    }
+
+    fn notice(&self, level: Level, text: impl Into<String>) {
+        self.emit(AgentEvent::Notice { level, text: text.into() });
+    }
+
+    fn model(&self) -> Arc<Model> {
+        lock(&self.state).model.clone().expect("set when the agent is created")
+    }
+
+    fn model_changed(&self) {
+        let (model, effort) = (self.model().full_name(), lock(&self.state).effort);
+        self.emit(AgentEvent::ModelChanged { model, effort });
+    }
+
+    fn set_mode(&self, mode: Mode) {
+        if self.engine.mode() != mode {
+            self.engine.set_mode(mode);
+            self.emit(AgentEvent::ModeChanged { mode });
+        }
+    }
+
+    /// Adds an entry to the session and returns its id. A full disk must not end the conversation,
+    /// so a failure is only reported, and only once.
+    fn record(&self, kind: EntryKind) -> String {
+        let (result, id) = {
+            let mut session = lock(&self.session);
+            let result = session.append(kind);
+            let id = session.entries().last().map(|entry| entry.id.clone()).unwrap_or_default();
+            (result, id)
+        };
+        if let Err(error) = result
+            && !std::mem::replace(&mut lock(&self.state).save_failed, true)
+        {
+            self.notice(Level::Error, format!("The session cannot be saved: {error:#}"));
+        }
+        id
+    }
+
+    fn record_message(&self, message: Message) -> String {
+        self.record(EntryKind::Message { message })
+    }
+
+    /// Forgets what only made sense in the previous context.
+    fn new_context_state(&self) {
+        lock(&self.state).visited.clear();
+    }
+
+    /// Prepares a session that was just created or opened.
+    async fn open_session(self: &Arc<Self>, source: &str) -> anyhow::Result<()> {
+        let damaged = {
+            let mut session = lock(&self.session);
+            session.close_open_calls()?;
+            self.files.track(&changes(&session.current_path()));
+            let agents = session.entries().iter();
+            let agents =
+                agents.filter(|entry| matches!(entry.kind, EntryKind::Agent { .. })).count();
+            self.next_child.store(agents + 1, Ordering::Relaxed);
+            session.damaged_lines
+        };
+        if damaged > 0 {
+            self.notice(
+                Level::Warning,
+                format!("{damaged} lines of the session file could not be read and were skipped."),
+            );
+        }
+        self.new_context_state();
+        if self.kind.is_some() {
+            return Ok(());
+        }
+        let payload = Map::from_iter([("source".to_owned(), source.into())]);
+        let outcome = self.hook(Event::SessionStart, source, payload).await;
+        lock(&self.state).start_context = outcome.context;
+        Ok(())
+    }
+
+    async fn end_session(&self, reason: &str) {
+        self.jobs.stop_all().await;
+        lock(&self.children).clear();
+        let payload = Map::from_iter([("reason".to_owned(), reason.into())]);
+        self.hook(Event::SessionEnd, reason, payload).await;
+    }
+
+    /// Runs the hooks for an event and shows what they have to say to the user.
+    async fn hook(
+        &self,
+        event: Event,
+        subject: &str,
+        mut payload: Map<String, Value>,
+    ) -> hooks::Outcome {
+        if !self.shared.hooks.has(event) {
+            return hooks::Outcome::default();
+        }
+        {
+            let session = lock(&self.session);
+            payload.insert("session_id".into(), session.id().into());
+            payload.insert("transcript_path".into(), json!(session.path()));
+        }
+        payload.insert("permission_mode".into(), self.engine.mode().as_str().into());
+        let mut outcome = self.shared.hooks.run(event, subject, payload).await;
+        for message in outcome.messages.drain(..) {
+            self.notice(Level::Warning, message);
+        }
+        outcome
+    }
+
+    /// Tells `Notification` hooks that the user is needed.
+    fn notify(self: &Arc<Self>, kind: &'static str, message: String) {
+        if self.shared.hooks.has(Event::Notification) {
+            let inner = self.clone();
+            tokio::spawn(async move {
+                let payload = Map::from_iter([
+                    ("notification_type".to_owned(), kind.into()),
+                    ("message".to_owned(), message.into()),
+                ]);
+                inner.hook(Event::Notification, kind, payload).await;
+            });
+        }
+    }
+
+    fn job_changed(self: &Arc<Self>, job: &Arc<Job>) {
+        let running = job.is_running();
+        self.emit(AgentEvent::Job {
+            id: job.id.clone(),
+            title: job.title.clone(),
+            running,
+            text: job.describe(),
+        });
+        // Whoever stopped a job knows about its end.
+        if running || job.cancel.is_cancelled() {
+            return;
+        }
+        let mut state = lock(&self.state);
+        state.ended_jobs.push(job.clone());
+        if state.run.is_none() && self.kind.is_none() && self.frontend.wakes_up() {
+            self.start_run(&mut state, Vec::new());
+        }
+    }
+
+    fn tool_context(self: &Arc<Self>, call_id: &str, cancel: &CancellationToken) -> ToolContext {
+        let (hidden, progress) = (self.clone(), self.clone());
+        let id = call_id.to_owned();
+        ToolContext {
+            call_id: call_id.to_owned(),
+            cwd: self.cwd.clone(),
+            shell: self.shared.shell.clone(),
+            env: self.shared.env.clone(),
+            logs: self.logs.clone(),
+            images: self.model().images,
+            files: self.files.clone(),
+            hidden: Arc::new(move |path| hidden.engine.forbids_reading(path)),
+            jobs: self.jobs.clone(),
+            cancel: cancel.clone(),
+            progress: Arc::new(move |text| {
+                progress.emit(AgentEvent::ToolProgress { id: id.clone(), text });
+            }),
+        }
+    }
+}
+
+impl Shared {
+    /// Counts a new subagent. Fails at the limit.
+    fn count_subagent(&self) -> Result<(), String> {
+        if self.subagents.fetch_add(1, Ordering::Relaxed) >= self.max_subagents {
+            return Err(format!(
+                "This session has already started {} subagents, which is the limit. Do the work yourself.",
+                self.max_subagents
+            ));
+        }
+        Ok(())
+    }
+
+    fn save_rule(&self, rule: &str) -> anyhow::Result<()> {
+        config::add_allow_rule(&self.project_settings, rule)
+    }
+}

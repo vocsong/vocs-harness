@@ -74,6 +74,10 @@ impl Job {
         self.end_seen.load(Ordering::Relaxed)
     }
 
+    pub fn mark_end_seen(&self) {
+        self.end_seen.store(true, Ordering::Relaxed);
+    }
+
     /// One line about the state, such as "job_1 ended after 3 s with exit code 0".
     pub fn describe(&self) -> String {
         match self.status() {
@@ -97,24 +101,24 @@ impl Job {
     /// What the model gets to see. It then needs no separate notice about the end.
     fn report(&self) -> String {
         if !self.is_running() {
-            self.end_seen.store(true, Ordering::Relaxed);
+            self.mark_end_seen();
         }
         format!("{}: {}\n\n{}", self.describe(), self.title, self.text())
     }
 }
 
-type OnEnd = Box<dyn Fn(&Arc<Job>) + Send + Sync>;
+type OnChange = Box<dyn Fn(&Arc<Job>) + Send + Sync>;
 
 pub struct Jobs {
     list: Mutex<Vec<Arc<Job>>>,
     next: AtomicUsize,
-    /// Called when a job ends that was not stopped on purpose.
-    on_end: OnEnd,
+    /// Called when a job starts and when it ends.
+    on_change: OnChange,
 }
 
 impl Jobs {
-    pub fn new(on_end: OnEnd) -> Self {
-        Self { list: Mutex::default(), next: AtomicUsize::new(1), on_end }
+    pub fn new(on_change: OnChange) -> Self {
+        Self { list: Mutex::default(), next: AtomicUsize::new(1), on_change }
     }
 
     pub fn start(&self, title: String, output: Collector) -> Arc<Job> {
@@ -129,15 +133,14 @@ impl Jobs {
             end_seen: AtomicBool::new(false),
         });
         lock(&self.list).push(job.clone());
+        (self.on_change)(&job);
         job
     }
 
     pub fn end(&self, job: &Arc<Job>, ok: bool, how: String) {
         let took = job.started.elapsed();
         job.status.send_replace(Status::Ended { ok, how, took });
-        if !job.cancel.is_cancelled() {
-            (self.on_end)(job);
-        }
+        (self.on_change)(job);
     }
 
     pub fn list(&self) -> Vec<Arc<Job>> {
@@ -253,7 +256,9 @@ mod tests {
         let mut f = fixture();
         let (sender, mut ended) = tokio::sync::mpsc::unbounded_channel();
         f.cx.jobs = Arc::new(Jobs::new(Box::new(move |job| {
-            let _ = sender.send(job.describe());
+            if !job.is_running() {
+                let _ = sender.send(job.describe());
+            }
         })));
         let bash = Bash::new(&f.cx.shell);
         let input = json!({"command": "echo one; sleep 1; echo two; exit 4", "background": true});

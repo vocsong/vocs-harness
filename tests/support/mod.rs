@@ -3,4 +3,4 @@
 
 pub mod mock_api;
 
-pub use mock_api::{MockApi, Reply, call, text};
+pub use mock_api::{Call, MockApi, Reply, call, text};

@@ -398,6 +398,18 @@ impl Usage {
         self.prompt_tokens() + self.output
     }
 
+    /// What was added since an earlier total.
+    pub fn since(&self, earlier: &Self) -> Self {
+        Self {
+            input: self.input.saturating_sub(earlier.input),
+            output: self.output.saturating_sub(earlier.output),
+            cache_read: self.cache_read.saturating_sub(earlier.cache_read),
+            cache_write: self.cache_write.saturating_sub(earlier.cache_write),
+            thinking: self.thinking.saturating_sub(earlier.thinking),
+            cost: (self.cost - earlier.cost).max(0.0),
+        }
+    }
+
     pub fn add(&mut self, other: &Self) {
         self.input += other.input;
         self.output += other.output;

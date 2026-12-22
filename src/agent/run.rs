@@ -1,0 +1,551 @@
+//! The loop: ask the model, run its tools, and repeat until it is done.
+
+use std::{panic::AssertUnwindSafe, sync::Arc};
+
+use futures_util::FutureExt;
+use serde_json::Map;
+use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
+
+use super::{
+    AgentEvent, Inner, Level, Outcome, RunHandle, State, UserInput,
+    prompt::{self, Facts},
+};
+use crate::{
+    hooks::Event,
+    permissions::Mode,
+    provider::{Delta, ErrorKind, ProviderError, Request, StreamEvent, stream_with_retries},
+    session::{EntryKind, Prefix},
+    types::{AssistantMessage, Block, Message, Origin, StopReason, ToolCall},
+    util::lock,
+};
+
+const PLAN_ON: &str = "Plan mode is on. Look around and think, but change nothing: edits, and commands that could change something, are refused. Work out what to do and how you will check it.";
+const PLAN_ON_ASK: &str = "When the plan is ready, present it with exit_plan. Use ask_user if a choice is open that only the user can make.";
+const PLAN_ON_PRINT: &str = "Give the plan as your answer.";
+const PLAN_OFF: &str = "Plan mode is off. You can make changes again.";
+const STOPPED: &str =
+    "The user stopped you before you were finished. What you were doing may be incomplete.";
+const CUT_OFF: &str = "Your reply was cut off because it reached the output limit. Go on exactly where it stopped, without repeating anything.";
+
+/// Why a request gave no reply.
+enum NoReply {
+    Aborted,
+    Failed(ProviderError),
+}
+
+impl Inner {
+    /// Starts to work in the background. The caller holds the state, so nothing can come between.
+    pub(super) fn start_run(self: &Arc<Self>, state: &mut State, first: Vec<UserInput>) {
+        let cancel = CancellationToken::new();
+        let (sender, outcome) = watch::channel(None);
+        state.run = Some(RunHandle { cancel: cancel.clone(), outcome });
+        let inner = self.clone();
+        tokio::spawn(async move {
+            inner.emit(AgentEvent::RunStart);
+            inner.files.before_prompt();
+            let mut incoming = first;
+            let outcome = loop {
+                let work = AssertUnwindSafe(inner.work(incoming, &cancel)).catch_unwind();
+                let outcome = work.await.unwrap_or_else(|_| Outcome::Failed {
+                    error: "internal error; the session is saved and can be resumed".into(),
+                });
+                if outcome == Outcome::Aborted {
+                    lock(&inner.state).notes.push(STOPPED.into());
+                }
+                match inner.finish(outcome.clone()) {
+                    Some(next) => incoming = next,
+                    None => break outcome,
+                }
+            };
+            if inner.kind.is_none() && outcome != Outcome::Aborted {
+                inner.notify("idle_prompt", "The agent is waiting for you.".into());
+            }
+            sender.send_replace(Some(outcome));
+        });
+    }
+
+    /// Ends the run, or returns what to go on with.
+    pub(super) fn finish(&self, outcome: Outcome) -> Option<Vec<UserInput>> {
+        let mut state = lock(&self.state);
+        if outcome == Outcome::Done {
+            let steering: Vec<UserInput> = state.steering.drain(..).collect();
+            let next = if steering.is_empty() {
+                state.follow_ups.pop_front().into_iter().collect()
+            } else {
+                steering
+            };
+            let wakes = self.kind.is_none() && self.frontend.wakes_up();
+            let job_ended = state.ended_jobs.iter().any(|job| !job.end_seen());
+            if !next.is_empty() || (job_ended && wakes) {
+                self.emit_queue(&state);
+                return Some(next);
+            }
+        }
+        let unsent = state.take_queue();
+        state.run = None;
+        // Still under the lock, so that the end comes before the start of the next run.
+        self.emit(AgentEvent::RunEnd { outcome, unsent });
+        None
+    }
+
+    async fn work(
+        self: &Arc<Self>,
+        incoming: Vec<UserInput>,
+        cancel: &CancellationToken,
+    ) -> Outcome {
+        self.open_context().await;
+        if !incoming.is_empty() && !self.admit_all(incoming).await {
+            return Outcome::Stopped { reason: "a hook blocked the message".into() };
+        }
+        let mut turns = 0;
+        let mut cut_offs = 0;
+        let mut pauses = 0;
+        let mut failed_schemas = 0;
+        let mut stop_blocks = 0;
+        let mut compacted = false;
+        loop {
+            if cancel.is_cancelled() {
+                return Outcome::Aborted;
+            }
+            if self.max_turns.is_some_and(|max| turns >= max) {
+                return Outcome::Stopped {
+                    reason: format!("the limit of {turns} turns was reached"),
+                };
+            }
+            if !compacted && self.is_full() {
+                // If it fails, the request below may still fit.
+                compacted = self.compact("auto", None, cancel).await.is_ok();
+                if cancel.is_cancelled() {
+                    return Outcome::Aborted;
+                }
+            }
+            self.flush_notes();
+            turns += 1;
+            let reply = match self.request(cancel).await {
+                Ok(reply) => reply,
+                Err(NoReply::Aborted) => return Outcome::Aborted,
+                Err(NoReply::Failed(error)) if is_too_big(&error) && !compacted => {
+                    match self.compact("overflow", None, cancel).await {
+                        Ok(()) => {
+                            compacted = true;
+                            continue;
+                        }
+                        Err(_) if cancel.is_cancelled() => return Outcome::Aborted,
+                        Err(reason) => {
+                            return Outcome::Failed {
+                                error: format!(
+                                    "The conversation is too long, and it could not be summarized: {reason}"
+                                ),
+                            };
+                        }
+                    }
+                }
+                Err(NoReply::Failed(error)) => return Outcome::Failed { error: error.to_string() },
+            };
+            compacted = false;
+
+            match reply.stop_reason {
+                StopReason::Refusal => {
+                    let reason = reply.detail.clone().unwrap_or_default();
+                    self.discard(&reply, &format!("The model declined to answer: {reason}"));
+                    return Outcome::Refused { reason };
+                }
+                StopReason::SchemaEnforcementFailed => {
+                    self.discard(&reply, "The model could not write a valid tool call.");
+                    failed_schemas += 1;
+                    if failed_schemas > 2 {
+                        return Outcome::Failed {
+                            error: "the model repeatedly failed to write a valid tool call".into(),
+                        };
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+            let stop = reply.stop_reason.clone();
+            let calls = reply.tool_calls();
+            if calls.is_empty() && reply.is_empty() {
+                self.discard(&reply, "The model sent an empty reply.");
+            } else {
+                self.keep(reply);
+            }
+
+            if !calls.is_empty() {
+                let batch = if stop == StopReason::ToolUse {
+                    self.run_calls(&calls, cancel).await
+                } else {
+                    self.refuse_calls(&calls, &stop)
+                };
+                self.record_message(Message::ToolResults { results: batch.results });
+                self.attach_instructions(&batch.visited);
+                if let Some(outcome) = batch.outcome {
+                    return outcome;
+                }
+                self.steer().await;
+                continue;
+            }
+            match stop {
+                StopReason::PauseTurn if pauses < 5 => {
+                    pauses += 1;
+                    continue;
+                }
+                StopReason::MaxTokens | StopReason::ContextExceeded if cut_offs < 3 => {
+                    cut_offs += 1;
+                    lock(&self.state).notes.push(CUT_OFF.into());
+                    continue;
+                }
+                _ => {}
+            }
+            if self.steer().await {
+                continue;
+            }
+            match self.stop_hook(stop_blocks).await {
+                Ok(true) => stop_blocks += 1,
+                Ok(false) => return Outcome::Done,
+                Err(reason) => return Outcome::Stopped { reason },
+            }
+        }
+    }
+
+    /// Makes sure that the context has its system prompt, tools and facts.
+    pub(super) async fn open_context(self: &Arc<Self>) {
+        let context = lock(&self.session).context();
+        if context.prefix.is_some() {
+            return;
+        }
+        let (model, effort) = (self.model(), lock(&self.state).effort);
+        let names = Some((model.provider.clone(), model.id.clone()));
+        if context.model != names {
+            self.record(EntryKind::Model {
+                provider: model.provider.clone(),
+                model: model.id.clone(),
+            });
+        }
+        if let Some(level) = effort.filter(|_| effort != context.effort) {
+            self.record(EntryKind::Effort { level });
+        }
+        self.record(EntryKind::Prefix(Prefix {
+            system: self.system.clone(),
+            tools: self.tools.specs(),
+            web_search: self.shared.settings.web_search != Some(false)
+                && self.tools.get("web_fetch").is_some(),
+            effort,
+        }));
+        let resources = lock(&self.shared.resources).clone();
+        let names = self.tools.names();
+        let has = |tool: &str| names.iter().any(|name| name == tool);
+        let facts = Facts {
+            cwd: &self.cwd,
+            extra_dirs: &self.extra_dirs,
+            shell: &self.shared.shell,
+            resources: &resources,
+            agents: has("agent"),
+            skills: has("read") || has("bash"),
+        };
+        let text = prompt::context_message(&facts).await;
+        self.record_message(Message::user_from(Origin::Context, text));
+        let from_hooks = std::mem::take(&mut lock(&self.state).start_context);
+        for text in from_hooks {
+            self.record_message(Message::user_from(Origin::System, text));
+        }
+    }
+
+    /// Adds messages from the user. Returns whether at least one got through.
+    async fn admit_all(&self, messages: Vec<UserInput>) -> bool {
+        let mut any = false;
+        for message in messages {
+            any |= self.admit(message).await;
+        }
+        any
+    }
+
+    async fn admit(&self, input: UserInput) -> bool {
+        let mut context = Vec::new();
+        if self.kind.is_none() && input.origin.is_human() {
+            let text = input.text();
+            let payload = Map::from_iter([("prompt".to_owned(), text.clone().into())]);
+            let mut outcomes = vec![self.hook(Event::UserPromptSubmit, "", payload).await];
+            for interceptor in &self.shared.interceptors {
+                outcomes.push(interceptor.before_prompt(&text).await);
+            }
+            for outcome in outcomes {
+                for message in outcome.messages {
+                    self.notice(Level::Info, message);
+                }
+                if let Some(reason) = outcome.block.or(outcome.stop) {
+                    self.notice(Level::Warning, format!("The message was not sent: {reason}"));
+                    return false;
+                }
+                context.extend(outcome.context);
+            }
+        }
+        let mut content = input.content;
+        if !self.model().images && content.iter().any(|block| matches!(block, Block::Image { .. }))
+        {
+            content.retain(|block| !matches!(block, Block::Image { .. }));
+            self.notice(Level::Warning, "This model cannot see images, so they were left out.");
+        }
+        self.announce_model();
+        let origin = input.origin;
+        let entry = self.record_message(Message::User { content: content.clone(), origin });
+        self.emit(AgentEvent::UserMessage { entry, origin, content });
+        for text in context {
+            self.record_message(Message::user_from(Origin::System, text));
+        }
+        true
+    }
+
+    /// Records a new model or effort. The effort also becomes part of the conversation, because
+    /// changing it at the top of the request would throw away the prompt cache.
+    fn announce_model(&self) {
+        let context = lock(&self.session).context();
+        let (model, effort) = (self.model(), lock(&self.state).effort);
+        if context.model != Some((model.provider.clone(), model.id.clone())) {
+            self.record(EntryKind::Model {
+                provider: model.provider.clone(),
+                model: model.id.clone(),
+            });
+        }
+        if let Some(level) = effort.filter(|_| effort != context.effort) {
+            self.record(EntryKind::Effort { level });
+            self.record_message(Message::Effort { level });
+        }
+    }
+
+    /// Sends the messages that arrived while the agent worked. Returns whether there were any.
+    async fn steer(&self) -> bool {
+        let messages: Vec<UserInput> = {
+            let mut state = lock(&self.state);
+            let messages = state.steering.drain(..).collect();
+            self.emit_queue(&state);
+            messages
+        };
+        !messages.is_empty() && self.admit_all(messages).await
+    }
+
+    /// Adds what the harness has to say to the conversation.
+    pub(super) fn flush_notes(&self) {
+        let mut notes = Vec::new();
+        let told = lock(&self.session).context().mode.unwrap_or_default();
+        let mode = self.engine.mode();
+        if self.kind.is_none() && mode != told {
+            self.record(EntryKind::Mode { mode });
+            if mode == Mode::Plan {
+                notes.push(self.plan_note());
+            } else if told == Mode::Plan {
+                notes.push(PLAN_OFF.into());
+            }
+        }
+        let (jobs, more) = {
+            let mut state = lock(&self.state);
+            (std::mem::take(&mut state.ended_jobs), std::mem::take(&mut state.notes))
+        };
+        for job in jobs.into_iter().filter(|job| !job.end_seen()) {
+            job.mark_end_seen();
+            notes.push(format!("{}. The jobs tool shows its output.", job.describe()));
+        }
+        notes.extend(more);
+        if !notes.is_empty() {
+            self.record_message(Message::note(notes.join("\n\n")));
+        }
+    }
+
+    /// What plan mode means for the model.
+    pub(super) fn plan_note(&self) -> String {
+        let how = if self.frontend.can_ask() { PLAN_ON_ASK } else { PLAN_ON_PRINT };
+        format!("{PLAN_ON} {how}")
+    }
+
+    async fn request(&self, cancel: &CancellationToken) -> Result<AssistantMessage, NoReply> {
+        let request = self.build_request();
+        let model = request.model.clone();
+        self.emit(AgentEvent::ReplyStart { model: model.full_name() });
+        let provider = match self.shared.registry.provider(&model.provider) {
+            Ok(provider) => provider,
+            Err(error) => {
+                self.emit(AgentEvent::ReplyDiscarded { reason: error.to_string() });
+                return Err(NoReply::Failed(error));
+            }
+        };
+        let mut partial = String::new();
+        let mut on_event = |event| match event {
+            StreamEvent::Delta(delta) => {
+                if let Delta::Text(text) = &delta {
+                    partial.push_str(text);
+                }
+                self.emit(match delta {
+                    Delta::ThinkingStarted => AgentEvent::ThinkingStart,
+                    Delta::Thinking(text) => AgentEvent::ThinkingDelta { text },
+                    Delta::Text(text) => AgentEvent::TextDelta { text },
+                    Delta::ToolStarted { id, name } => AgentEvent::CallStart { id, name },
+                    Delta::ToolInput { id, json } => AgentEvent::CallDelta { id, json },
+                    Delta::Notice(text) => AgentEvent::Notice { level: Level::Warning, text },
+                });
+            }
+            StreamEvent::Retry { attempt, max, delay, error } => {
+                partial.clear();
+                let delay_ms = delay.as_millis() as u64;
+                self.emit(AgentEvent::Retry { attempt, max, delay_ms, error });
+            }
+        };
+        let policy = &self.shared.policy;
+        let result = tokio::select! {
+            result = stream_with_retries(&*provider, &request, policy, &mut on_event) => Some(result),
+            () = cancel.cancelled() => None,
+        };
+        match result {
+            Some(Ok(reply)) => Ok(reply),
+            Some(Err(error)) => {
+                self.emit(AgentEvent::ReplyDiscarded { reason: error.to_string() });
+                Err(NoReply::Failed(error))
+            }
+            None => {
+                if partial.trim().is_empty() {
+                    self.emit(AgentEvent::ReplyDiscarded { reason: "stopped".into() });
+                } else {
+                    // Thinking and tool calls that were cut off could not be sent back.
+                    self.keep(AssistantMessage {
+                        content: vec![Block::text(partial.trim_end())],
+                        provider: model.provider.clone(),
+                        model: model.id.clone(),
+                        stop_reason: StopReason::Aborted,
+                        ..AssistantMessage::default()
+                    });
+                }
+                Err(NoReply::Aborted)
+            }
+        }
+    }
+
+    pub(super) fn build_request(&self) -> Request {
+        let effort = lock(&self.state).effort;
+        let session = lock(&self.session);
+        let context = session.context();
+        // A context has its own cache and its own bound thinking.
+        let start = session
+            .current_path()
+            .iter()
+            .rev()
+            .find(|entry| matches!(entry.kind, EntryKind::Prefix(_)))
+            .map(|entry| entry.id.clone())
+            .unwrap_or_default();
+        Request {
+            conversation: format!("{}-{start}", session.id()),
+            model: self.model(),
+            prefix: Arc::new(context.prefix.unwrap_or_default()),
+            messages: context.messages,
+            effort,
+        }
+    }
+
+    /// Adds a reply to the conversation.
+    fn keep(&self, reply: AssistantMessage) {
+        let entry = self.record_message(Message::Assistant(reply.clone()));
+        self.emit(AgentEvent::ReplyEnd { entry, message: reply });
+        self.emit_usage();
+    }
+
+    /// Leaves a reply out of the conversation. It still has to be paid for.
+    fn discard(&self, reply: &AssistantMessage, reason: &str) {
+        self.record(EntryKind::Spend { source: "discarded reply".into(), usage: reply.usage });
+        self.emit(AgentEvent::ReplyDiscarded { reason: reason.into() });
+        self.emit_usage();
+    }
+
+    pub(super) fn emit_usage(&self) {
+        let context_tokens = self.context_tokens();
+        let total = lock(&self.session).total_usage();
+        let context_limit = self.model().context;
+        self.emit(AgentEvent::Usage { context_tokens, context_limit, total });
+    }
+
+    /// Asks the `Stop` hooks. Returns `true` if the agent has to go on.
+    async fn stop_hook(&self, blocks: u32) -> Result<bool, String> {
+        let event = if self.kind.is_some() { Event::SubagentStop } else { Event::Stop };
+        let payload = Map::from_iter([("stop_hook_active".to_owned(), (blocks > 0).into())]);
+        let outcome = self.hook(event, "", payload).await;
+        if let Some(reason) = outcome.stop {
+            return Err(reason);
+        }
+        let Some(reason) = outcome.block else { return Ok(false) };
+        if blocks >= 5 {
+            self.notice(
+                Level::Warning,
+                "The stop hook blocked five times in a row, so it was ignored.",
+            );
+            return Ok(false);
+        }
+        self.record_message(Message::user_from(
+            Origin::System,
+            format!("A hook wants you to go on: {reason}"),
+        ));
+        Ok(true)
+    }
+
+    /// Answers calls that must not run because the reply was not complete.
+    fn refuse_calls(&self, calls: &[ToolCall], stop: &StopReason) -> super::calls::Batch {
+        let reason = match stop {
+            StopReason::MaxTokens | StopReason::ContextExceeded => {
+                "The reply reached the output limit before this call was complete, so it was not run. Send it again, and split it into smaller parts if it is long."
+            }
+            _ => {
+                "The reply ended before this call was complete, so it was not run. Send it again if it is still needed."
+            }
+        };
+        self.answer_all(calls, reason)
+    }
+
+    /// Adds the instruction files of folders that the agent went into for the first time.
+    fn attach_instructions(&self, visited: &[std::path::PathBuf]) {
+        if self.shared.no_instructions {
+            return;
+        }
+        let resources = lock(&self.shared.resources).clone();
+        for path in visited {
+            let start = if path.is_dir() { path.as_path() } else { path.parent().unwrap_or(path) };
+            // The working directory and its parents were part of the first message.
+            let mut dirs: Vec<_> = start
+                .ancestors()
+                .take_while(|dir| *dir != self.cwd)
+                .map(ToOwned::to_owned)
+                .collect();
+            if !start.starts_with(&self.cwd) {
+                continue;
+            }
+            dirs.reverse();
+            for dir in dirs {
+                if !lock(&self.state).visited.insert(dir.clone()) {
+                    continue;
+                }
+                for file in resources.instructions_in(&dir) {
+                    let text = prompt::instructions(&file);
+                    let head = text.lines().next().unwrap_or_default().to_owned();
+                    let known = lock(&self.session).context().messages.iter().any(|message| {
+                        matches!(message, Message::User { origin: Origin::Context, .. })
+                            && message.text().contains(&head)
+                    });
+                    if !known {
+                        self.record_message(Message::user_from(
+                            Origin::Context,
+                            format!(
+                                "These instructions apply to the files in {}.\n\n{text}",
+                                dir.display()
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Whether a fresh, shorter context would help.
+fn is_too_big(error: &ProviderError) -> bool {
+    let message = error.message.to_lowercase();
+    // Limits on images count over the whole conversation, so one more can break it for good.
+    error.kind == ErrorKind::ContextTooLong
+        || (error.kind == ErrorKind::Invalid
+            && message.contains("image")
+            && message.contains("exceed"))
+}

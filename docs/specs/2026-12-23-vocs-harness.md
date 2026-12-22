@@ -100,9 +100,9 @@ native binary called `vh`.
 
 - [x] S1
 - [x] S2
-- [ ] S3
-- [ ] S4
-- [ ] S5
+- [x] S3
+- [x] S4
+- [x] S5
 - [ ] S6
 - [ ] S7
 - [ ] S8

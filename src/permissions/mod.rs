@@ -9,7 +9,7 @@ pub mod shell;
 use std::{
     fmt,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
 
 use serde::{Deserialize, Serialize};
@@ -164,9 +164,11 @@ pub struct Engine {
     /// Folders that the agent works in. Real paths, so that a symlink cannot lead out.
     workspace: Vec<PathBuf>,
     /// Folders that can always be read, such as skills and tool logs.
-    readable: Mutex<Vec<PathBuf>>,
-    rules: Mutex<RuleSet>,
-    mode: Mutex<Mode>,
+    readable: Arc<Mutex<Vec<PathBuf>>>,
+    rules: Arc<Mutex<RuleSet>>,
+    mode: Arc<Mutex<Mode>>,
+    /// Nothing may be changed, whatever the mode and the rules say.
+    read_only: bool,
 }
 
 /// Files that change what the harness or the shell may do. Editing them always asks.
@@ -191,20 +193,23 @@ impl Engine {
         Self {
             base,
             workspace,
-            readable: Mutex::default(),
-            rules: Mutex::new(rules),
-            mode: Mutex::new(mode),
+            readable: Arc::default(),
+            rules: Arc::new(Mutex::new(rules)),
+            mode: Arc::new(Mutex::new(mode)),
+            read_only: false,
         }
     }
 
-    /// An engine for a subagent: the same rules and folders, and its own mode.
-    pub fn child(&self) -> Self {
+    /// An engine for a subagent. It shares the rules and the mode, so what the user changes while
+    /// it runs applies to it as well.
+    pub fn child(&self, read_only: bool) -> Self {
         Self {
             base: self.base.clone(),
             workspace: self.workspace.clone(),
-            readable: Mutex::new(lock(&self.readable).clone()),
-            rules: Mutex::new(lock(&self.rules).clone()),
-            mode: Mutex::new(self.mode()),
+            readable: self.readable.clone(),
+            rules: self.rules.clone(),
+            mode: self.mode.clone(),
+            read_only: self.read_only || read_only,
         }
     }
 
@@ -232,6 +237,11 @@ impl Engine {
         self.workspace.iter().any(|root| paths::is_inside(&path, root))
     }
 
+    /// Whether a deny rule keeps the file from being read.
+    pub fn forbids_reading(&self, path: &Path) -> bool {
+        lock(&self.rules).deny.iter().any(|rule| rule.matches_path("read", path))
+    }
+
     /// Checks a call. `tool` is the canonical tool name, or `mcp__server__tool`.
     pub fn check(&self, tool: &str, access: &Access) -> Decision {
         let mode = self.mode();
@@ -242,9 +252,15 @@ impl Engine {
                 rule.text
             ));
         }
+        if self.read_only && !self.fits_plan(access) {
+            return Decision::Deny(
+                "This agent may only look and not change anything. Say in your answer what should be done instead.".into(),
+            );
+        }
         if mode == Mode::Plan && !self.fits_plan(access) {
             return Decision::Deny(
-                "Plan mode is on, so nothing may be changed yet. Finish the plan and present it with exit_plan.".into(),
+                "Plan mode is on, so nothing may be changed yet. Finish the plan and present it."
+                    .into(),
             );
         }
         let decision =

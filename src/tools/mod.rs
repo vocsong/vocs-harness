@@ -82,6 +82,8 @@ pub struct ToolOutput {
     pub is_error: bool,
     /// For front ends only.
     pub details: Option<Value>,
+    /// The run ends after this call, so that the user can say something.
+    pub ends_run: bool,
 }
 
 impl ToolOutput {

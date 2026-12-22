@@ -1,0 +1,175 @@
+//! What a context starts with: the system prompt, and a message with the facts of the session.
+//!
+//! The system prompt never holds anything that differs between sessions. That lets sessions share
+//! a prompt cache, and it keeps facts that can change out of the part that must not.
+
+use std::{path::Path, time::Duration};
+
+use super::resources::{Instructions, Resources, Skill};
+use crate::{
+    proc::{self, Shell},
+    util::{ellipsize, plural},
+};
+
+pub const SYSTEM: &str = include_str!("system.md");
+
+/// Skills beyond this many characters are listed by name only.
+const MAX_SKILL_LIST: usize = 16_000;
+
+/// Facts about the session.
+pub struct Facts<'a> {
+    pub cwd: &'a Path,
+    pub extra_dirs: &'a [std::path::PathBuf],
+    pub shell: &'a Shell,
+    pub resources: &'a Resources,
+    /// Whether to list the agent types and skills.
+    pub agents: bool,
+    pub skills: bool,
+}
+
+/// The first message of a context.
+pub async fn context_message(facts: &Facts<'_>) -> String {
+    let mut parts = vec![environment(facts).await];
+    parts.extend(facts.resources.instructions.iter().map(instructions));
+    if facts.skills {
+        parts.extend(skills(&facts.resources.skills));
+    }
+    if facts.agents {
+        let lines: Vec<String> = facts
+            .resources
+            .agents
+            .iter()
+            .map(|agent| format!("- {}: {}", agent.name, ellipsize(&agent.description, 500)))
+            .collect();
+        parts.push(format!(
+            "<agent_types>\nTypes for the agent tool:\n{}\n</agent_types>",
+            lines.join("\n")
+        ));
+    }
+    parts.join("\n\n")
+}
+
+async fn environment(facts: &Facts<'_>) -> String {
+    let os = match std::env::consts::OS {
+        "windows" => "Windows",
+        "macos" => "macOS",
+        "linux" => "Linux",
+        other => other,
+    };
+    let shell = match (facts.shell.is_posix(), cfg!(windows)) {
+        (true, true) => {
+            "bash (Git for Windows). Write Unix commands and paths; C:/dir and /c/dir both work"
+        }
+        (true, false) => "bash",
+        (false, _) => "PowerShell",
+    };
+    let mut lines = vec![format!("Working directory: {}", facts.cwd.display())];
+    for dir in facts.extra_dirs {
+        lines.push(format!("Also open: {}", dir.display()));
+    }
+    lines.push(format!("Git: {}", git_state(facts.cwd).await));
+    lines.push(format!("System: {os} ({})", std::env::consts::ARCH));
+    lines.push(format!("Shell: {shell}"));
+    lines.push(format!("Date: {}", jiff::ZonedDateTime::now().date()));
+    format!("<environment>\n{}\n</environment>", lines.join("\n"))
+}
+
+async fn git_state(cwd: &Path) -> String {
+    let mut command = proc::program("git");
+    command.args(["status", "--porcelain=v1", "--branch"]).current_dir(cwd);
+    // Do not take a lock that could disturb a git command that the user runs.
+    command.env("GIT_OPTIONAL_LOCKS", "0");
+    let result = proc::capture(command, None, Duration::from_secs(3)).await;
+    let Some(status) = result.ok().filter(|result| result.code == Some(0)) else {
+        return "not a repository".into();
+    };
+    let mut lines = status.stdout.lines();
+    let head = lines.next().unwrap_or("").trim_start_matches("## ");
+    let head = head.trim_start_matches("No commits yet on ");
+    let branch = head.split("...").next().unwrap_or(head);
+    let state = match lines.count() {
+        0 => "clean".to_owned(),
+        changed => format!("{} changed or untracked", plural(changed, "file")),
+    };
+    if branch.starts_with("HEAD (no branch)") {
+        format!("no branch checked out, {state}")
+    } else {
+        format!("branch {branch}, {state}")
+    }
+}
+
+/// Wraps instructions so that the model knows where they come from.
+pub fn instructions(file: &Instructions) -> String {
+    format!("<instructions path=\"{}\">\n{}\n</instructions>", file.path.display(), file.text)
+}
+
+fn skills(skills: &[Skill]) -> Option<String> {
+    let mut length = 0;
+    let lines: Vec<String> = skills
+        .iter()
+        .filter(|skill| !skill.manual)
+        .map(|skill| {
+            let line = format!(
+                "- {}: {} ({})",
+                skill.name,
+                ellipsize(&skill.description, 500),
+                skill.path.display()
+            );
+            length += line.len();
+            if length <= MAX_SKILL_LIST {
+                line
+            } else {
+                format!("- {} ({})", skill.name, skill.path.display())
+            }
+        })
+        .collect();
+    (!lines.is_empty()).then(|| {
+        format!(
+            "<skills>\nEach skill is a file with instructions for one kind of task. When a task fits one, read its file first and follow it. Paths in it are relative to its folder.\n{}\n</skills>",
+            lines.join("\n")
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn the_context_message_has_facts_instructions_and_skills() {
+        let dir = tempfile::tempdir().unwrap();
+        let skill = |name: &str, manual| Skill {
+            name: name.into(),
+            description: format!("about {name}"),
+            path: "/s/SKILL.md".into(),
+            manual,
+        };
+        let resources = Resources {
+            instructions: vec![Instructions {
+                path: "/p/AGENTS.md".into(),
+                text: "Be nice.".into(),
+            }],
+            skills: vec![skill("one", false), skill("two", true)],
+            ..Resources::default()
+        };
+        let facts = Facts {
+            cwd: dir.path(),
+            extra_dirs: &[],
+            shell: &Shell::find(None),
+            resources: &resources,
+            agents: false,
+            skills: true,
+        };
+        let text = context_message(&facts).await;
+        assert!(text.contains(&format!("Working directory: {}", dir.path().display())));
+        assert!(text.contains("Git: not a repository"), "{text}");
+        assert!(text.contains("AGENTS.md\">\nBe nice.\n</instructions>"));
+        assert!(text.contains("- one: about one") && !text.contains("two"));
+        assert!(!text.contains("<agent_types>"));
+    }
+
+    #[test]
+    fn the_system_prompt_has_no_session_facts() {
+        assert!(!SYSTEM.contains("claude-") && !SYSTEM.contains("202"));
+    }
+}
