@@ -1,0 +1,75 @@
+[package]
+name = "vocs-harness"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94.1"
+description = "A coding-agent harness in Rust: pi's small core and session tree, with Claude Code's permissions, hooks, subagents and rewind"
+license = "MIT"
+readme = "README.md"
+default-run = "vh"
+
+[lib]
+name = "vocs_harness"
+path = "src/lib.rs"
+
+[[bin]]
+name = "vh"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0.105"
+async-trait = "0.1.92"
+base64 = "0.23.1"
+clap = { version = "4.6.10", features = ["derive", "env", "wrap_help"] }
+crossterm = { version = "0.29.0", features = ["event-stream"] }
+futures-util = "0.3.34"
+globset = "0.4.22"
+grep-matcher = "0.1.9"
+grep-regex = "0.1.14"
+grep-searcher = "0.1.17"
+htmd = "0.8.1"
+ignore = "0.4.35"
+jiff = "1.1.1"
+process-wrap = { version = "11.1.0", features = ["tokio1"] }
+pulldown-cmark = "0.13.6"
+rand = "0.10.5"
+regex = "1.13.2"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["preserve_order", "float_roundtrip"] }
+sha2 = "0.11.3"
+similar = "3.3.0"
+thiserror = "2.0.21"
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "process", "io-util", "io-std", "fs", "sync", "time", "signal", "net"] }
+tokio-util = "0.7.20"
+unicode-normalization = "0.1.26"
+unicode-segmentation = "1.14.0"
+unicode-width = "0.2.3"
+
+[dev-dependencies]
+portable-pty = "0.9.0"
+tempfile = "3.27.0"
+vt100 = "0.18.1"
+
+# The system TLS library needs no C compiler on Windows and macOS; Linux builds avoid a libssl dependency.
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+anthropic = { version = "=0.4.0", default-features = false, features = ["native-tls", "http2"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["native-tls", "http2", "gzip", "json", "stream", "query", "form", "system-proxy"] }
+
+[target.'cfg(not(any(windows, target_os = "macos")))'.dependencies]
+anthropic = { version = "=0.4.0", default-features = false, features = ["rustls", "http2"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2", "gzip", "json", "stream", "query", "form", "system-proxy"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.release]
+lto = "thin"
+strip = "symbols"
+codegen-units = 1
+panic = "unwind"

@@ -1,0 +1,6 @@
+/target
+/.scratch
+/.vstack-state
+*.log
+.env
+.env.*

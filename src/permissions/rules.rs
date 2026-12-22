@@ -1,0 +1,373 @@
+//! Permission rules in Claude Code's syntax: `Bash(npm test:*)`, `Read(./.env)`,
+//! `WebFetch(domain:example.com)`, `mcp__server__tool`.
+
+use std::path::{Path, PathBuf};
+
+use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
+
+use super::shell::{Command, Script};
+use crate::paths;
+
+/// Maps the tool names of Claude Code and pi to the names used here.
+pub fn canonical_tool(name: &str) -> String {
+    match name.to_ascii_lowercase().as_str() {
+        "multiedit" | "notebookedit" => "edit".into(),
+        "ls" | "find" => "glob".into(),
+        "webfetch" => "web_fetch".into(),
+        "task" => "agent".into(),
+        "askuserquestion" => "ask_user".into(),
+        "exitplanmode" => "exit_plan".into(),
+        // MCP names are case-sensitive.
+        _ if name.starts_with("mcp__") => name.to_owned(),
+        lower => lower.to_owned(),
+    }
+}
+
+/// The name that Claude Code uses for a tool, for hook scripts written for it.
+pub fn claude_tool(name: &str) -> &str {
+    match name {
+        "read" => "Read",
+        "write" => "Write",
+        "edit" => "Edit",
+        "bash" => "Bash",
+        "grep" => "Grep",
+        "glob" => "Glob",
+        "web_fetch" => "WebFetch",
+        "agent" => "Task",
+        "ask_user" => "AskUserQuestion",
+        "exit_plan" => "ExitPlanMode",
+        other => other,
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Rule {
+    /// The rule as written.
+    pub text: String,
+    tool: String,
+    spec: Option<String>,
+    paths: Option<GlobSet>,
+}
+
+/// Where relative patterns in a rule start.
+#[derive(Debug, Clone)]
+pub struct Base {
+    /// The folder that the agent works in.
+    pub cwd: PathBuf,
+    /// The folder that a pattern with one leading `/` starts from.
+    pub root: PathBuf,
+}
+
+impl Rule {
+    pub fn parse(text: &str, base: &Base) -> Result<Self, String> {
+        let text = text.trim();
+        let (tool, spec) = match text.split_once('(') {
+            Some((tool, rest)) => {
+                let spec = rest
+                    .strip_suffix(')')
+                    .ok_or_else(|| format!("rule \"{text}\" has no closing parenthesis"))?;
+                (tool, Some(spec.trim()).filter(|spec| !matches!(*spec, "" | "*")))
+            }
+            None => (text, None),
+        };
+        let valid = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '*' | '.' | ':');
+        if tool.is_empty() || !tool.chars().all(valid) {
+            return Err(format!("rule \"{text}\" does not start with a tool name"));
+        }
+        let tool = canonical_tool(tool);
+        let paths = match spec {
+            Some(spec) if is_file_tool(&tool) => Some(path_globs(spec, base)?),
+            _ => None,
+        };
+        Ok(Self { text: text.to_owned(), tool, spec: spec.map(str::to_owned), paths })
+    }
+
+    /// Whether the rule is about this tool. `Read` covers all tools that read files, and `Edit`
+    /// all tools that change them.
+    fn covers(&self, tool: &str) -> bool {
+        match (self.tool.as_str(), tool) {
+            ("read", "read" | "grep" | "glob") | ("edit" | "write", "edit" | "write") => true,
+            (rule, tool) if rule.starts_with("mcp__") => {
+                wildcard(rule, tool)
+                    || tool.strip_prefix(rule).is_some_and(|rest| rest.starts_with("__"))
+            }
+            (rule, tool) => wildcard(rule, tool),
+        }
+    }
+
+    /// Whether the rule matches a tool by name alone.
+    pub fn matches_tool(&self, tool: &str) -> bool {
+        self.spec.is_none() && self.covers(tool)
+    }
+
+    pub fn matches_path(&self, tool: &str, path: &Path) -> bool {
+        self.covers(tool)
+            && match &self.paths {
+                Some(globs) => globs.is_match(slashes(path)),
+                None => self.spec.is_none(),
+            }
+    }
+
+    pub fn matches_domain(&self, tool: &str, host: &str) -> bool {
+        self.covers(tool)
+            && match self.spec.as_deref() {
+                None => true,
+                Some(spec) => {
+                    let domain = spec.strip_prefix("domain:").unwrap_or(spec);
+                    wildcard(&domain.to_ascii_lowercase(), &host.to_ascii_lowercase())
+                }
+            }
+    }
+
+    /// For tools whose rules name one thing, such as `Agent(explore)`.
+    pub fn matches_name(&self, tool: &str, name: &str) -> bool {
+        self.covers(tool) && self.spec.as_deref().is_none_or(|spec| wildcard(spec, name))
+    }
+
+    /// Whether the rule allows this command. Strict: anything unusual does not match.
+    pub fn allows_command(&self, command: &Command) -> bool {
+        if self.tool != "bash" {
+            return false;
+        }
+        let Some(spec) = self.spec.as_deref() else {
+            return true;
+        };
+        command.env_is_safe()
+            && (matches_line(spec, &command.line())
+                || matches_line(spec, &command.unwrapped().line()))
+    }
+
+    /// Whether the rule forbids something in this command line. Broad: it also looks behind
+    /// wrappers, assignments and substitutions.
+    pub fn forbids_script(&self, text: &str) -> bool {
+        if self.tool != "bash" {
+            return false;
+        }
+        let Some(spec) = self.spec.as_deref() else {
+            return true;
+        };
+        matches_line(spec, text.trim())
+            || Script::fragments(text).iter().any(|command| {
+                [command.line(), command.innermost().line()]
+                    .iter()
+                    .any(|line| matches_line(spec, line))
+            })
+    }
+
+    /// Whether the rule allows a command line that is exactly what it says.
+    pub fn allows_exactly(&self, text: &str) -> bool {
+        self.tool == "bash" && self.spec.as_deref().is_none_or(|spec| spec == text.trim())
+    }
+}
+
+fn is_file_tool(tool: &str) -> bool {
+    matches!(tool, "read" | "grep" | "glob" | "edit" | "write")
+}
+
+/// `npm test:*` and `npm test *` match the command with or without arguments.
+fn matches_line(spec: &str, line: &str) -> bool {
+    if let Some(prefix) = spec.strip_suffix(":*").or_else(|| spec.strip_suffix(" *"))
+        && !prefix.contains('*')
+    {
+        return line
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '));
+    }
+    wildcard(spec, line)
+}
+
+/// Matches `*` against any text. Everything else is literal.
+fn wildcard(pattern: &str, text: &str) -> bool {
+    let mut parts = pattern.split('*');
+    let first = parts.next().unwrap_or("");
+    let Some(mut rest) = text.strip_prefix(first) else {
+        return false;
+    };
+    let mut parts: Vec<&str> = parts.collect();
+    let Some(last) = parts.pop() else {
+        return rest.is_empty();
+    };
+    for part in parts {
+        match rest.find(part) {
+            Some(at) => rest = &rest[at + part.len()..],
+            None => return false,
+        }
+    }
+    rest.ends_with(last)
+}
+
+fn slashes(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+/// Builds the globs for a path pattern, following Claude Code's rules:
+/// `//x` is absolute, `~/x` is in the home folder, `/x` starts at the settings' project, and
+/// anything else starts at the working folder. A name without a slash matches at any depth.
+fn path_globs(spec: &str, base: &Base) -> Result<GlobSet, String> {
+    let spec = spec.replace('\\', "/");
+    let (root, pattern) = if let Some(rest) = spec.strip_prefix("//") {
+        let absolute = paths::resolve(Path::new("/"), &format!("/{}", literal_prefix(rest)));
+        (slashes(&absolute), rest[literal_prefix(rest).len()..].to_owned())
+    } else if let Some(rest) = spec.strip_prefix("~/") {
+        (slashes(&paths::user_home()), rest.to_owned())
+    } else if spec.as_bytes().get(1) == Some(&b':') {
+        (String::new(), spec.clone())
+    } else if let Some(rest) = spec.strip_prefix('/') {
+        (slashes(&base.root), rest.to_owned())
+    } else {
+        let rest = spec.strip_prefix("./").unwrap_or(&spec);
+        let anywhere = !spec.starts_with("./") && !rest.trim_end_matches('/').contains('/');
+        let rest = if anywhere { format!("**/{rest}") } else { rest.to_owned() };
+        (slashes(&base.cwd), rest)
+    };
+    let pattern = pattern.trim_matches('/');
+    let root = root.trim_end_matches('/');
+    let full = match (root.is_empty(), pattern.is_empty()) {
+        (true, _) => pattern.to_owned(),
+        (_, true) => escape(root),
+        _ => format!("{}/{pattern}", escape(root)),
+    };
+    let mut globs = GlobSetBuilder::new();
+    // A rule for a folder covers what is inside it.
+    for glob in [full.clone(), format!("{full}/**")] {
+        let glob = GlobBuilder::new(&glob)
+            .literal_separator(true)
+            .case_insensitive(cfg!(windows))
+            .backslash_escape(true)
+            .build()
+            .map_err(|error| format!("bad path pattern \"{spec}\": {error}"))?;
+        globs.add(glob);
+    }
+    globs.build().map_err(|error| error.to_string())
+}
+
+/// Makes every character of a path literal in a pattern.
+pub fn escape(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for c in path.chars() {
+        if matches!(c, '*' | '?' | '[' | ']' | '{' | '}') {
+            out.extend(['[', c, ']']);
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The part of a pattern before the first folder with a wildcard.
+fn literal_prefix(pattern: &str) -> &str {
+    match pattern.find(['*', '?', '[', '{']) {
+        Some(at) => &pattern[..pattern[..at].rfind('/').map_or(0, |slash| slash + 1)],
+        None => pattern,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base() -> Base {
+        let root = if cfg!(windows) { r"C:\work\app" } else { "/work/app" };
+        Base { cwd: Path::new(root).join("sub"), root: root.into() }
+    }
+
+    fn rule(text: &str) -> Rule {
+        Rule::parse(text, &base()).unwrap()
+    }
+
+    fn allows(rule_text: &str, command: &str) -> bool {
+        rule(rule_text).allows_command(&Script::parse(command).commands[0])
+    }
+
+    #[test]
+    fn matches_commands_by_prefix_on_word_boundaries() {
+        assert!(allows("Bash(npm test:*)", "npm test"));
+        assert!(allows("Bash(npm test:*)", "npm test -- -w"));
+        assert!(allows("Bash(npm test *)", "npm test a"));
+        assert!(!allows("Bash(npm test:*)", "npm testing"));
+        assert!(allows("Bash(git status)", "git status"));
+        assert!(!allows("Bash(git status)", "git status -s"));
+        assert!(allows("Bash(git * main)", "git push origin main"));
+        assert!(!allows("Bash(git * main)", "git push origin main2"));
+        assert!(allows("Bash", "anything at all"));
+        assert!(allows("bash(ls:*)", "timeout 5 ls x"));
+        assert!(!allows("Bash(ls:*)", "LD_PRELOAD=x ls"));
+    }
+
+    #[test]
+    fn deny_rules_look_everywhere() {
+        let deny = rule("Bash(rm:*)");
+        for text in [
+            "rm x",
+            "ls && rm x",
+            "sudo rm x",
+            "A=b rm x",
+            "echo $(rm x)",
+            "bash -c 'rm x'",
+            "find . | xargs rm",
+            "if true; then rm x; fi",
+        ] {
+            assert!(deny.forbids_script(text), "{text}");
+        }
+        assert!(!deny.forbids_script("ls && echo warm"));
+    }
+
+    #[test]
+    fn path_rules_follow_their_anchor() {
+        let base = base();
+        let inside = base.cwd.join("src/a.rs");
+        assert!(rule("Edit(src/**)").matches_path("write", &inside));
+        assert!(!rule("Edit(/src/**)").matches_path("edit", &inside));
+        assert!(rule("Edit(/sub/src/**)").matches_path("edit", &inside));
+        assert!(rule("Read(.env)").matches_path("read", &base.cwd.join("deep/.env")));
+        assert!(rule("Read(./.env)").matches_path("grep", &base.cwd.join(".env")));
+        assert!(!rule("Read(./.env)").matches_path("read", &base.cwd.join("deep/.env")));
+        assert!(rule("Read(secrets)").matches_path("read", &base.cwd.join("secrets/a/b")));
+        assert!(rule("Read(~/.ssh/**)").matches_path("read", &paths::user_home().join(".ssh/id")));
+        assert!(rule("Read").matches_path("glob", &inside));
+        assert!(!rule("Read").matches_path("edit", &inside));
+        assert!(!rule("Edit(src/*.rs)").matches_path("edit", &base.cwd.join("src/a/b.rs")));
+    }
+
+    #[test]
+    fn absolute_path_rules() {
+        let (text, path) = if cfg!(windows) {
+            ("Read(//c/data/**)", r"C:\data\x\y")
+        } else {
+            ("Read(//data/**)", "/data/x/y")
+        };
+        assert!(rule(text).matches_path("read", Path::new(path)));
+    }
+
+    #[test]
+    fn mcp_rules_cover_a_server_or_a_tool() {
+        assert!(rule("mcp__github").matches_tool("mcp__github__get_issue"));
+        assert!(rule("mcp__github__get_*").matches_tool("mcp__github__get_issue"));
+        assert!(!rule("mcp__github__get_*").matches_tool("mcp__github__delete"));
+        assert!(!rule("mcp__git").matches_tool("mcp__github__get_issue"));
+    }
+
+    #[test]
+    fn domain_rules() {
+        let exact = rule("WebFetch(domain:example.com)");
+        assert!(exact.matches_domain("web_fetch", "Example.com"));
+        assert!(!exact.matches_domain("web_fetch", "evil-example.com"));
+        assert!(
+            rule("WebFetch(domain:*.example.com)").matches_domain("web_fetch", "a.example.com")
+        );
+        assert!(rule("WebFetch").matches_domain("web_fetch", "x.org"));
+    }
+
+    #[test]
+    fn rejects_malformed_rules() {
+        for text in ["", "Bash(ls", "(x)", "Ba sh(x)"] {
+            assert!(Rule::parse(text, &base()).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn wildcards() {
+        assert!(wildcard("a*c", "abc") && wildcard("*", "") && wildcard("a*b*c", "a1b2c"));
+        assert!(!wildcard("a*c", "ab") && !wildcard("a", "ab") && !wildcard("ab*b", "ab"));
+    }
+}
