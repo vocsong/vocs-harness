@@ -243,14 +243,22 @@ impl Message {
         }
     }
 
-    pub fn has_images(&self) -> bool {
+    /// How many images there are in it.
+    pub fn images(&self) -> usize {
         match self {
             Self::User { content, .. } => {
-                content.iter().any(|block| matches!(block, Block::Image { .. }))
+                content.iter().filter(|block| matches!(block, Block::Image { .. })).count()
             }
-            Self::ToolResults { results } => results.iter().any(ToolResult::has_images),
-            _ => false,
+            Self::ToolResults { results } => {
+                let parts = results.iter().flat_map(|result| &result.content);
+                parts.filter(|part| matches!(part, ResultContent::Image { .. })).count()
+            }
+            _ => 0,
         }
+    }
+
+    pub fn has_images(&self) -> bool {
+        self.images() > 0
     }
 
     /// Puts a text in the place of every image.

@@ -207,6 +207,8 @@ impl Inner {
                             continue;
                         }
                         Err(_) if cancel.is_cancelled() => return Outcome::Aborted,
+                        // There is nothing to summarize yet, so these are too many by themselves.
+                        Err(_) if about_images && self.leave_out_images(&error) => continue,
                         Err(reason) => {
                             let error = if is_too_long {
                                 "The conversation is too long".to_owned()
@@ -781,12 +783,22 @@ impl Inner {
     /// Leaves out the images that came since the last reply, because the provider refused one of
     /// them. All later requests would fail, too. Returns whether there were any.
     fn leave_out_images(&self, error: &ProviderError) -> bool {
-        let targets = lock(&self.session).new_images();
+        let (targets, count) = {
+            let session = lock(&self.session);
+            let targets = session.new_images();
+            let images = targets.iter().filter_map(|id| match &session.entry(id)?.kind {
+                EntryKind::Message { message } => Some(message.images()),
+                _ => None,
+            });
+            let count: usize = images.sum();
+            (targets, count)
+        };
         if targets.is_empty() {
             return false;
         }
         let reason = ellipsize(&error.message, 300);
-        self.notice(Level::Warning, format!("An image was left out: {reason}"));
+        let what = if count == 1 { "An image was".into() } else { format!("{count} images were") };
+        self.notice(Level::Warning, format!("{what} left out: {reason}"));
         let kinds = targets
             .into_iter()
             .map(|target| EntryKind::NoImages { target, reason: reason.clone() });

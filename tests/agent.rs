@@ -564,6 +564,29 @@ async fn a_picture_that_the_api_refuses_is_left_out_for_good() {
     world.check_history();
 }
 
+/// There is nothing to summarize yet, so a new context cannot help.
+#[tokio::test]
+async fn too_many_pictures_in_the_first_message_are_left_out() {
+    let api = MockApi::start(|call| match call.images() {
+        0..=2 => Reply::text("ok"),
+        _ => Reply::error(400, "invalid_request_error", "Too many images"),
+    });
+    let world = World::with(api.await);
+    let agent = world.free_agent().await;
+    let mut events = agent.subscribe();
+    let mut three = picture("look");
+    let image = three.content[1].clone();
+    three.content.extend([image.clone(), image]);
+    assert_eq!(agent.prompt(three).await, Outcome::Done);
+    let notice = until(&mut events, |event| matches!(event, AgentEvent::Notice { .. })).await;
+    let text = "3 images were left out: Too many images";
+    assert!(matches!(&notice, AgentEvent::Notice { text: own, .. } if own == text), "{notice:?}");
+    assert_eq!(agent.prompt(picture("and this one?")).await, Outcome::Done);
+    let images: Vec<usize> = world.api.calls().iter().map(Call::images).collect();
+    assert_eq!(images, [3, 0, 1]);
+    world.check_history();
+}
+
 #[tokio::test]
 async fn a_new_context_helps_when_older_pictures_are_too_much() {
     let refuse = |message| Reply::error(400, "invalid_request_error", message);
