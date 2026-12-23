@@ -296,7 +296,7 @@ impl Inner {
         let kind = resources.agent(&kind).cloned().ok_or_else(gone)?;
         let session = path.and_then(|path| Session::open(&path).ok()).ok_or_else(gone)?;
         let child = self.child(id, kind, session, None);
-        child.inner.open_session("resume").await;
+        child.inner.open_session("resume", &CancellationToken::new()).await;
         lock(&self.children).insert(id.to_owned(), child.clone());
         Ok(child)
     }

@@ -11,6 +11,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+use serde::{Deserialize, Serialize};
 use tokio::sync::OwnedMutexGuard;
 
 use crate::{
@@ -57,9 +58,14 @@ pub fn prune(dir: &Path, max_age: Duration) {
     for entry in entries.flatten() {
         let Ok(kind) = entry.file_type() else { continue };
         if kind.is_dir() {
+            // Somebody could be about to put something into a new one.
+            let modified = entry.metadata().and_then(|data| data.modified());
+            let age = modified.ok().and_then(|time| time.elapsed().ok());
             prune(&entry.path(), max_age);
-            // Fails unless it is empty, as intended.
-            let _ = std::fs::remove_dir(entry.path());
+            if age.is_some_and(|age| age > max_age) {
+                // Fails unless it is empty, as intended.
+                let _ = std::fs::remove_dir(entry.path());
+            }
         } else if kind.is_file() {
             let modified = entry.metadata().and_then(|data| data.modified());
             let age = modified.ok().and_then(|time| time.elapsed().ok());
@@ -70,12 +76,27 @@ pub fn prune(dir: &Path, max_age: Duration) {
     }
 }
 
-/// A change that the agent made to a file. `None` means that the file does not exist.
+/// How a file came to have another content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Cause {
+    /// A tool of the agent wrote it.
+    #[default]
+    Tool,
+    /// It changed while a command or a hook ran. That was probably their work, for example that of
+    /// a formatter, but the user can have saved the file just then.
+    Command,
+    /// The user took back what the agent had done.
+    Undo,
+}
+
+/// A change to a file that the agent works on. `None` means that the file does not exist.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Change {
     pub path: PathBuf,
     pub before: Option<String>,
     pub after: Option<String>,
+    pub cause: Cause,
 }
 
 /// What a rewind did.
@@ -84,6 +105,8 @@ pub struct Restored {
     pub restored: Vec<PathBuf>,
     /// Files that were left alone, and why.
     pub skipped: Vec<(PathBuf, String)>,
+    /// For restored files, where the version is that could be the user's.
+    pub copies: Vec<(PathBuf, PathBuf)>,
 }
 
 #[derive(Debug, Default)]
@@ -197,7 +220,8 @@ impl Files {
         self.replace(&real, before, Some(after))?;
         state.seen.insert(real.clone(), new.clone());
         state.tracked.insert(real.clone(), Some(new.clone()));
-        state.changes.push(Change { path: real, before: old, after: Some(new) });
+        let (before, after) = (old, Some(new));
+        state.changes.push(Change { path: real, before, after, cause: Cause::Tool });
         Ok(())
     }
 
@@ -252,7 +276,8 @@ impl Files {
             }
             let before = std::mem::replace(known, hash.clone());
             if record {
-                state.changes.push(Change { path: path.clone(), before, after: hash });
+                let (path, after) = (path.clone(), hash);
+                state.changes.push(Change { path, before, after, cause: Cause::Command });
             }
         }
     }
@@ -279,15 +304,24 @@ impl Files {
         let mut result = Restored::default();
         for (path, expected, wanted) in plans {
             let own: Vec<&Change> = all.iter().filter(|change| change.path == path).collect();
-            // A version that the agent found, but had not written, must live on in the result.
-            let is_lost = |version: &Option<String>| {
-                !own.iter().any(|change| change.after == *version)
-                    && !leads_to(&own, version, &wanted)
+            // A version that the agent found, but had not written, must live on in the result. It
+            // is not the agent's either if the user went back to it.
+            let is_own = |version: &Option<String>| {
+                own.iter().any(|change| change.cause != Cause::Undo && change.after == *version)
             };
-            let mut undone = undo.iter().filter(|change| change.path == path);
-            let loses_work = undone.any(|change| is_lost(&change.before));
+            let is_lost =
+                |version: &Option<String>| !is_own(version) && !leads_to(&own, version, &wanted);
+            let undone = || undo.iter().filter(|change| change.path == path);
+            let loses_work = undone().any(|change| is_lost(&change.before));
             match self.restore(&path, expected.as_ref(), wanted.as_ref(), loses_work) {
-                Ok(true) => result.restored.push(path),
+                Ok(true) => {
+                    let unsure = undone().find(|change| change.cause == Cause::Command);
+                    let version = unsure.and_then(|change| change.after.as_deref());
+                    if let (Some(version), Some(store)) = (version, &self.store) {
+                        result.copies.push((path.clone(), store.path(version)));
+                    }
+                    result.restored.push(path);
+                }
                 Ok(false) => {}
                 Err(reason) => result.skipped.push((path, reason)),
             }

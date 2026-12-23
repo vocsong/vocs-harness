@@ -65,6 +65,7 @@ impl Inner {
         let cancel = CancellationToken::new();
         let (sender, outcome) = watch::channel(None);
         state.has_reply = false;
+        state.unsent = None;
         state.run = Some(RunHandle { cancel: cancel.clone(), outcome });
         let inner = self.clone();
         tokio::spawn(async move {
@@ -84,41 +85,61 @@ impl Inner {
                 if outcome == Outcome::Aborted {
                     lock(&inner.state).notes.push(STOPPED.into());
                 }
-                match inner.finish(outcome.clone()) {
-                    Some(next) => incoming = next,
-                    None => break outcome,
+                if let Some(next) = inner.finish(&outcome, &sender) {
+                    incoming = next;
+                } else {
+                    break outcome;
                 }
             };
             if inner.kind.is_none() && outcome != Outcome::Aborted {
                 inner.notify("idle_prompt", "The agent is waiting for you.".into());
             }
-            sender.send_replace(Some(outcome));
         });
     }
 
-    /// Ends the run, or returns what to go on with.
-    pub(super) fn finish(&self, outcome: Outcome) -> Option<Vec<UserInput>> {
+    /// Ends the run, or returns what to go on with. `sender` tells those who wait for the end.
+    pub(super) fn finish(
+        self: &Arc<Self>,
+        outcome: &Outcome,
+        sender: &watch::Sender<Option<Outcome>>,
+    ) -> Option<Vec<UserInput>> {
         let mut state = lock(&self.state);
         self.add_outputs(&mut state);
-        if outcome == Outcome::Done {
-            let steering: Vec<UserInput> = state.steering.drain(..).collect();
-            let next = if steering.is_empty() {
-                state.follow_ups.pop_front().into_iter().collect()
-            } else {
-                steering
-            };
-            let wakes = self.kind.is_none() && self.frontend.wakes_up();
-            let has_news = state.is_urgent || state.ended_jobs.iter().any(|job| !job.end_seen());
-            if !next.is_empty() || (has_news && wakes) {
-                self.emit_queue(&state);
-                return Some(next);
-            }
+        if *outcome == Outcome::Done
+            && let Some(next) = self.next(&mut state)
+        {
+            return Some(next);
         }
-        let unsent = state.take_queue();
+        let unsent = state.take_unsent(outcome);
         state.run = None;
         // Still under the lock, so that the end comes before the start of the next run.
-        self.emit(AgentEvent::RunEnd { outcome, unsent });
+        self.emit(AgentEvent::RunEnd { outcome: outcome.clone(), unsent });
+        sender.send_replace(Some(outcome.clone()));
+        // The user has sent something since they stopped this one.
+        if !(state.steering.is_empty() && state.follow_ups.is_empty())
+            && let Some(next) = self.next(&mut state)
+        {
+            self.start_run(&mut state, next);
+        }
         None
+    }
+
+    /// What there is to go on with: messages that waited, or news that cannot wait. For these, the
+    /// list is empty.
+    pub(super) fn next(&self, state: &mut State) -> Option<Vec<UserInput>> {
+        let steering: Vec<UserInput> = state.steering.drain(..).collect();
+        let next = if steering.is_empty() {
+            state.follow_ups.pop_front().into_iter().collect()
+        } else {
+            steering
+        };
+        let wakes = self.kind.is_none() && self.frontend.wakes_up();
+        let has_news = state.is_urgent || state.ended_jobs.iter().any(|job| !job.end_seen());
+        if next.is_empty() && !(has_news && wakes) {
+            return None;
+        }
+        self.emit_queue(state);
+        Some(next)
     }
 
     async fn work(
@@ -341,16 +362,8 @@ impl Inner {
         };
         let text = prompt::context_message(&facts).await;
 
-        let context = lock(&self.session).context();
-        let (model, effort) = (self.model(), lock(&self.state).effort);
-        let (provider, model) = (model.provider.clone(), model.id.clone());
-        let mut start = Vec::new();
-        if context.model != Some((provider.clone(), model.clone())) {
-            start.push(EntryKind::Model { provider, model });
-        }
-        if let Some(level) = effort.filter(|_| effort != context.effort) {
-            start.push(EntryKind::Effort { level });
-        }
+        let mut start = self.new_model();
+        let effort = lock(&self.state).effort;
         start.push(EntryKind::Prefix(Prefix {
             system: self.system.clone(),
             tools: tools.specs(),
@@ -494,19 +507,27 @@ impl Inner {
         self.model_changed();
     }
 
-    /// Records the model and the effort if they are new.
-    fn record_model(&self) {
+    /// What to record about the model and the effort, if they are new.
+    fn new_model(&self) -> Vec<EntryKind> {
         let context = lock(&self.session).context();
-        let (model, effort) = (self.model(), lock(&self.state).effort);
-        if context.model != Some((model.provider.clone(), model.id.clone())) {
-            self.record(EntryKind::Model {
-                provider: model.provider.clone(),
-                model: model.id.clone(),
-            });
+        let model = self.model();
+        let (effort, lent) = {
+            let state = lock(&self.state);
+            (state.effort, state.own_model.is_some())
+        };
+        let (provider, model) = (model.provider.clone(), model.id.clone());
+        let mut new = Vec::new();
+        if context.last_model != Some((provider.clone(), model.clone())) {
+            new.push(EntryKind::Model { provider, model, lent });
         }
-        if let Some(level) = effort.filter(|_| effort != context.effort) {
-            self.record(EntryKind::Effort { level });
+        if let Some(level) = effort.filter(|_| effort != context.last_effort) {
+            new.push(EntryKind::Effort { level, lent });
         }
+        new
+    }
+
+    fn record_model(&self) {
+        self.record_all(self.new_model());
     }
 
     /// Records a new model or effort. The effort also becomes part of the conversation, because

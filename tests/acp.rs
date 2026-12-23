@@ -376,6 +376,42 @@ async fn a_turn_can_be_cancelled_at_any_time() {
 }
 
 #[tokio::test]
+async fn the_next_prompt_can_come_right_after_a_cancellation() {
+    let world = World::new([
+        Reply::text("One."),
+        Reply::Hang(Vec::new()),
+        Reply::text("Two."),
+        Reply::Hang(vec![text("Hm")]),
+        Reply::text("Three."),
+    ])
+    .await;
+    let mut client = Client::start(&world, &[], json!({})).await;
+    let session = client.new_session().await;
+    client.prompt(&session, "one").await;
+
+    // The request is gone at once, and the work ends behind it.
+    let prompt = client.send_prompt(&session, "/compact").await;
+    let began = std::time::Instant::now();
+    while world.api.calls().len() < 2 && began.elapsed() < PATIENCE {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    client.notify("$/cancel_request", json!({"requestId": prompt})).await;
+    let next = client.send_prompt(&session, "two").await;
+    assert_eq!(client.answer(prompt).await.unwrap_err()["code"], -32800);
+    assert_eq!(client.stop_reason(next).await, "end_turn");
+
+    let prompt = client.send_prompt(&session, "count").await;
+    client.until(|message| is(&message["params"]["update"], "agent_message_chunk")).await;
+    client.notify("session/cancel", json!({"sessionId": session})).await;
+    let next = client.send_prompt(&session, "three").await;
+    assert_eq!(client.stop_reason(prompt).await, "cancelled");
+    assert_eq!(client.stop_reason(next).await, "end_turn");
+    assert!(world.api.calls()[4].last_input().ends_with("three"));
+    world.check_history();
+    client.close().await;
+}
+
+#[tokio::test]
 async fn sessions_go_on_in_another_process() {
     let world = World::new([
         Reply::new([text("Looking."), bash("echo hi")]),

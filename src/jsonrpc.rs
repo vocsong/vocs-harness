@@ -2,7 +2,7 @@
 
 use std::{
     collections::HashMap,
-    future::Future,
+    future::{Future, poll_fn},
     io::Write as _,
     panic::AssertUnwindSafe,
     pin::Pin,
@@ -114,8 +114,25 @@ struct State {
     /// Our requests that have no answer yet.
     calls: HashMap<u64, oneshot::Sender<Result<Value, RpcError>>>,
     /// Requests from the other side that we work on.
-    served: HashMap<String, AbortHandle>,
+    served: HashMap<String, Served>,
     closed: bool,
+}
+
+type Work = Pin<Box<dyn Future<Output = Result<Value, RpcError>> + Send>>;
+
+struct Served {
+    /// Missing once the request was taken back.
+    work: Arc<Mutex<Option<Work>>>,
+    task: AbortHandle,
+}
+
+impl Served {
+    /// Stops the work here and now and not some time later, so that it cannot get in the way of
+    /// what comes next.
+    fn stop(self) {
+        drop(lock(&self.work).take());
+        self.task.abort();
+    }
 }
 
 /// One end of a connection.
@@ -287,7 +304,7 @@ impl Peer {
         let (sent, answered) = oneshot::channel();
         let work = handler.clone().request(method, params, answered);
         let work = AssertUnwindSafe(work).catch_unwind();
-        let mut work = Box::pin(
+        let mut work: Work = Box::pin(
             work.map(|result| result.unwrap_or_else(|_| Err(RpcError::internal("it crashed")))),
         );
         // The first step happens here, so that a request and a notification right after it take
@@ -299,25 +316,30 @@ impl Peer {
         }
         let peer = self.clone();
         let key = id.to_string();
+        let work = Arc::new(Mutex::new(Some(work)));
         // The task cannot end before it is listed, because it needs the same lock for that.
         let mut state = lock(&self.state);
         let task = tokio::spawn({
-            let key = key.clone();
+            let (work, key) = (work.clone(), key.clone());
             async move {
-                let result = work.await;
+                let result = poll_fn(|cx| match lock(&work).as_mut() {
+                    Some(work) => work.as_mut().poll(cx),
+                    None => Poll::Pending,
+                });
+                let result = result.await;
                 if lock(&peer.state).served.remove(&key).is_some() {
                     peer.respond(&id, result);
                 }
                 let _ = sent.send(());
             }
         });
-        state.served.insert(key, task.abort_handle());
+        state.served.insert(key, Served { work, task: task.abort_handle() });
     }
 
     fn cancel(&self, id: &Value) {
-        let task = lock(&self.state).served.remove(&id.to_string());
-        if let Some(task) = task {
-            task.abort();
+        let served = lock(&self.state).served.remove(&id.to_string());
+        if let Some(served) = served {
+            served.stop();
             self.respond(id, Err(RpcError::new(CANCELLED, "Request cancelled")));
         }
     }
@@ -338,9 +360,7 @@ impl Peer {
         self.closing.cancel();
         // Dropping the senders tells the callers.
         drop(calls);
-        for task in served.into_values() {
-            task.abort();
-        }
+        served.into_values().for_each(Served::stop);
     }
 }
 
@@ -539,7 +559,10 @@ mod tests {
             let _call = client.call("forever", Value::Null);
             client.notify("stop", Value::Null);
             until(&echo, "stop").await;
-            assert_eq!(lock(&echo.seen)[..2], ["forever", "stop"]);
+            // The call from the round before was taken back. It ends before the next one starts.
+            let seen = lock(&echo.seen).clone();
+            let seen = seen.strip_prefix(&["gone".to_owned()]).unwrap_or(&seen);
+            assert_eq!(seen, ["forever", "stop"]);
         }
     }
 

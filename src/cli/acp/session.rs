@@ -403,12 +403,21 @@ impl Open {
                 self.agent.send(input, When::Later);
             }
         }
+        // Another prompt can come after a cancellation and before the end of this one.
+        let ended = self.agent.end_of_run();
         if prompt.cancel.is_cancelled() {
             self.agent.abort();
         }
-        // An extension can also have started something.
-        let outcome = self.agent.wait().await;
-        if prompt.cancel.is_cancelled() { Outcome::Aborted } else { outcome }
+        let cancelled = async {
+            prompt.cancel.cancelled().await;
+            ended.await;
+        };
+        tokio::select! {
+            biased;
+            () = cancelled => Outcome::Aborted,
+            // An extension can also have started something.
+            outcome = self.agent.wait() => outcome,
+        }
     }
 
     /// After a refusal, clients take the prompt out of the conversation. So the agent does, too:

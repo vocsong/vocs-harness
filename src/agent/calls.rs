@@ -312,6 +312,7 @@ impl Inner {
             path: change.path,
             before: change.before,
             after: change.after,
+            cause: change.cause,
         });
     }
 

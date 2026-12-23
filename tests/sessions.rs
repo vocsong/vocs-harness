@@ -9,6 +9,7 @@ use support::{
 };
 use vocs_harness::{
     agent::{Agent, AgentEvent, Level, Outcome, When},
+    paths,
     session::Session,
     types::{Message, Origin},
 };
@@ -89,6 +90,75 @@ async fn a_rewind_also_undoes_what_a_hook_formatted() {
 }
 
 #[tokio::test]
+async fn a_rewind_tells_where_a_version_of_the_user_is() {
+    let world = World::new([
+        Reply::new([write_call("a.txt", "from the agent")]),
+        Reply::new([bash("touch began; until [ -e go ]; do sleep 0.05; done")]),
+        Reply::text("done"),
+    ])
+    .await;
+    world.write("a.txt", "original");
+    let agent = world.free_agent().await;
+    agent.send("go", When::Later);
+    appears(&world.path("began")).await;
+    // Nobody can tell whether that is the work of the command.
+    world.write("a.txt", "from the user");
+    world.write("go", "");
+    agent.wait().await;
+    let mut events = agent.subscribe();
+    let moved = agent.move_to(&prompt_entry(&agent, "go"), true).unwrap();
+    assert_eq!((moved.restored.len(), world.read("a.txt").unwrap()), (1, "original".into()));
+    let notice = until(&mut events, |event| matches!(event, AgentEvent::Notice { .. })).await;
+    let AgentEvent::Notice { text, .. } = notice else { unreachable!() };
+    let (about, copy) = text.split_once(" is in ").unwrap();
+    assert!(about.starts_with("a.txt had also changed while a command"), "{text}");
+    let copy = paths::resolve(world.work.path(), copy.trim_end_matches('.'));
+    assert_eq!(std::fs::read_to_string(copy).unwrap(), "from the user");
+}
+
+#[tokio::test]
+async fn a_version_that_the_user_went_back_to_stays_theirs() {
+    let world = World::new([
+        Reply::new([write_call("a.txt", "one\n")]),
+        Reply::text("done"),
+        Reply::new([call("read", json!({"path": "a.txt"}))]),
+        Reply::new([write_call("a.txt", "two\n")]),
+        Reply::text("done"),
+    ])
+    .await;
+    world.write("a.txt", "original\n");
+    let agent = world.free_agent().await;
+    agent.prompt("one").await;
+    world.write("a.txt", "one\nfrom the user\n");
+    agent.prompt("two").await;
+    assert_eq!(world.read("a.txt").unwrap(), "two\n");
+    let moved = agent.restore_files(&prompt_entry(&agent, "two")).unwrap();
+    assert_eq!((moved.restored.len(), moved.skipped.len()), (1, 0));
+    assert_eq!(world.read("a.txt").unwrap(), "one\nfrom the user\n");
+
+    let moved = agent.move_to(&prompt_entry(&agent, "one"), true).unwrap();
+    assert!(moved.restored.is_empty());
+    assert!(moved.skipped[0].1.contains("someone else changed it"), "{:?}", moved.skipped);
+    assert_eq!(world.read("a.txt").unwrap(), "one\nfrom the user\n");
+}
+
+#[tokio::test]
+async fn a_message_of_a_hook_does_not_make_changes_the_agents() {
+    let world = World::new([Reply::new([write_call("a.txt", "one")]), Reply::text("done")]).await;
+    let world = world.set("hooks", gate("Notification", ""));
+    world.write("a.txt", "original");
+    let agent = world.free_agent().await;
+    agent.prompt("go").await;
+    appears(&world.path("began")).await;
+    world.write("a.txt", "from the user");
+    world.write("go", "");
+    agent.close().await;
+    let moved = agent.move_to(&prompt_entry(&agent, "go"), true).unwrap();
+    assert!(moved.restored.is_empty() && moved.skipped.len() == 1, "{moved:?}");
+    assert_eq!(world.read("a.txt").unwrap(), "from the user");
+}
+
+#[tokio::test]
 async fn a_prompt_during_a_switch_goes_to_the_new_session() {
     let world = World::new([Reply::text("first answer"), Reply::text("second answer")]).await;
     let world = world.set("hooks", gate("SessionEnd", ""));
@@ -143,6 +213,27 @@ async fn a_session_catches_up_once_it_can_be_saved() {
     let session = Session::open(&path).unwrap();
     assert_eq!(prompts(&session), ["first", "second", "third"]);
     assert!(session.context().prefix.is_some() && session.damaged_lines == 0);
+}
+
+#[tokio::test]
+async fn a_compaction_that_nobody_waits_for_stops() {
+    let world = World::new([Reply::text("one"), Reply::Hang(Vec::new()), Reply::text("two")]).await;
+    let agent = world.agent().await;
+    agent.prompt("go").await;
+    let mut events = agent.subscribe();
+    let work = tokio::spawn({
+        let agent = agent.clone();
+        async move { agent.compact(None).await }
+    });
+    until(&mut events, |event| matches!(event, AgentEvent::RunStart)).await;
+    agent.send("in between", When::Later);
+    work.abort();
+    let end = until(&mut events, |event| matches!(event, AgentEvent::RunEnd { .. })).await;
+    let AgentEvent::RunEnd { outcome, unsent } = end else { unreachable!() };
+    assert_eq!((outcome, unsent.len()), (Outcome::Aborted, 1));
+    assert_eq!(agent.prompt("again").await, Outcome::Done);
+    assert_eq!(prompts(&agent.session()), ["go", "again"]);
+    world.check_history();
 }
 
 #[tokio::test]

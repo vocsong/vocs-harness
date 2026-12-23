@@ -32,8 +32,10 @@ You choose what goes back:
 - only the files.
 
 `vh` restores the files that the agent changed with its tools, also through subagents, and undoes what
-its commands and your hooks did to these files afterwards, such as formatting them. A file that
-somebody else has changed since, or between two changes of the agent, stays as it is, and you are told.
+its commands and your hooks did to these files afterwards, such as formatting them. If one of these
+files changed while a command or a hook was running, that can also have been you, so you are told where
+that version is. A file that somebody else has changed since, or between two changes of the agent,
+stays as it is, and you are told.
 What commands did to other files, for example `rm` or a code generator, cannot be undone. This is no
 replacement for git.
 
@@ -73,11 +75,11 @@ the last entry up to the root; an entry of the type `head` says that it goes on 
 | --- | --- | --- |
 | `prefix` | `system`, `tools`, `web_search`, `effort` | the system prompt and tools, which stay the same until a compaction |
 | `message` | `message` | see below |
-| `model` | `provider`, `model` | from here on, this model |
-| `effort` | `level` | |
+| `model` | `provider`, `model`, `lent` | from here on, this model. If `lent` is `true`, a command wants it only until the agent is done |
+| `effort` | `level`, `lent` | the same for the effort |
 | `mode` | `mode` | the permission mode that the model knows of |
 | `compaction` | `trigger`, `tokens_before`, `usage` | the context starts anew here, and what follows repeats what is still needed |
-| `file_change` | `path`, `before`, `after` | hashes of the contents in `~/.vocs-harness/checkpoints`, or `null` if there was no file |
+| `file_change` | `path`, `before`, `after`, `cause` | hashes of the contents in `~/.vocs-harness/checkpoints`, or `null` if there was no file. `cause` is `tool`, `command` if it changed while a command or a hook ran, or `undo` for a rewind |
 | `agent` | `agent`, `kind`, `description`, `session` | a subagent and its file |
 | `spend` | `source`, `usage` | tokens outside the conversation |
 | `label` | `target`, `label` | a name for an entry |

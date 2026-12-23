@@ -9,12 +9,8 @@ use std::{
 use anyhow::{Context as _, bail};
 use serde::Serialize;
 
-use super::{Entry, EntryKind, Header, Session};
-use crate::{
-    paths::Home,
-    types::{Message, Origin},
-    util::first_line,
-};
+use super::{Entry, EntryKind, Header, Session, is_prompt};
+use crate::{paths::Home, util::first_line};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Summary {
@@ -67,8 +63,9 @@ impl Summary {
             }
             match serde_json::from_str::<Entry>(&line).map(|entry| entry.kind) {
                 Ok(EntryKind::Message { message }) => {
-                    if let Message::User { origin: Origin::Prompt, .. } = message {
-                        summary.first_prompt = first_line(&message.text(), 200);
+                    let text = message.text();
+                    if is_prompt(&EntryKind::Message { message }) {
+                        summary.first_prompt = first_line(&text, 200);
                     }
                 }
                 Ok(EntryKind::Name { name }) => summary.name = Some(name),
@@ -157,6 +154,7 @@ pub fn delete(path: &Path) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::{Message, Origin};
 
     #[test]
     fn lists_and_finds_sessions() {

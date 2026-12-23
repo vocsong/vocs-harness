@@ -137,7 +137,8 @@ mod tests {
     }
 
     fn change(path: &str) -> EntryKind {
-        EntryKind::FileChange { path: path.into(), before: None, after: None }
+        let cause = crate::checkpoints::Cause::Tool;
+        EntryKind::FileChange { path: path.into(), before: None, after: None, cause }
     }
 
     #[test]

@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
+    checkpoints::Cause,
     permissions::Mode,
     types::{Block, Effort, Message, Origin, ResultContent, ToolResult, ToolSpec, Usage},
     util::{now, random_id},
@@ -71,9 +72,14 @@ pub enum EntryKind {
     Model {
         provider: String,
         model: String,
+        /// Only until the agent is done, because a command wants it so.
+        #[serde(default)]
+        lent: bool,
     },
     Effort {
         level: Effort,
+        #[serde(default)]
+        lent: bool,
     },
     Mode {
         mode: Mode,
@@ -91,6 +97,8 @@ pub enum EntryKind {
         path: PathBuf,
         before: Option<String>,
         after: Option<String>,
+        #[serde(default)]
+        cause: Cause,
     },
     /// A subagent, so that it can be resumed.
     Agent {
@@ -148,8 +156,12 @@ pub struct Prefix {
 pub struct Context {
     pub prefix: Option<Prefix>,
     pub messages: Vec<Message>,
+    /// What the user chose.
     pub model: Option<(String, String)>,
     pub effort: Option<Effort>,
+    /// What was recorded last, which can also be only for a while.
+    pub last_model: Option<(String, String)>,
+    pub last_effort: Option<Effort>,
     pub mode: Option<Mode>,
 }
 
@@ -458,10 +470,18 @@ impl Session {
                         context.messages[at].leave_out_images(reason);
                     }
                 }
-                EntryKind::Model { provider, model } => {
-                    context.model = Some((provider.clone(), model.clone()));
+                EntryKind::Model { provider, model, lent } => {
+                    context.last_model = Some((provider.clone(), model.clone()));
+                    if !lent {
+                        context.model = context.last_model.clone();
+                    }
                 }
-                EntryKind::Effort { level } => context.effort = Some(*level),
+                EntryKind::Effort { level, lent } => {
+                    context.last_effort = Some(*level);
+                    if !lent {
+                        context.effort = context.last_effort;
+                    }
+                }
                 EntryKind::Mode { mode } => context.mode = Some(*mode),
                 _ => {}
             }
@@ -638,7 +658,7 @@ mod tests {
     fn an_unused_session_leaves_no_file() {
         let dir = tempfile::tempdir().unwrap();
         let mut session = Session::create(Some(dir.path()), dir.path(), None);
-        session.append(EntryKind::Effort { level: Effort::High });
+        session.append(EntryKind::Effort { level: Effort::High, lent: false });
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
         session.append_message(Message::user("hi"));
         let path = session.path().unwrap().to_owned();

@@ -15,6 +15,7 @@ mod tools;
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    panic::AssertUnwindSafe,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, Weak,
@@ -24,6 +25,7 @@ use std::{
 };
 
 use anyhow::{Context as _, bail};
+use futures_util::FutureExt;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use tokio::sync::{Semaphore, mpsc, watch};
@@ -39,7 +41,7 @@ use self::{
     templates::Part,
 };
 use crate::{
-    checkpoints::{self, Change, Files},
+    checkpoints::{self, Cause, Change, Files},
     config::{self, Loaded, Settings},
     docs,
     extensions::{self, Extensions, Place},
@@ -177,6 +179,9 @@ struct State {
     is_urgent: bool,
     ended_jobs: Vec<Arc<Job>>,
     run: Option<RunHandle>,
+    /// What waited when the user stopped the run. It goes back to them when the run has ended. What
+    /// they send after that is for the next run.
+    unsent: Option<Vec<UserInput>>,
     /// Folders whose instruction files were looked for already, and files that came in from there.
     visited: HashSet<PathBuf>,
     /// Instructions from these folders that are only about some files.
@@ -205,18 +210,17 @@ impl Drop for Busy {
     fn drop(&mut self) {
         let mut state = lock(&self.agent.state);
         self.agent.add_outputs(&mut state);
-        let waiting = state.take_queue();
         state.run = None;
         let outcome = if self.cancel.is_cancelled() { Outcome::Aborted } else { Outcome::Done };
-        if !waiting.is_empty() {
+        let unsent = state.take_unsent(&outcome);
+        if !unsent.is_empty() {
             self.agent.emit_queue(&state);
-            if outcome == Outcome::Done {
-                self.agent.start_run(&mut state, waiting);
-            } else {
-                self.agent.emit(AgentEvent::RunEnd { outcome: outcome.clone(), unsent: waiting });
-            }
+            self.agent.emit(AgentEvent::RunEnd { outcome: outcome.clone(), unsent });
         }
         self.outcome.send_replace(Some(outcome));
+        if let Some(next) = self.agent.next(&mut state) {
+            self.agent.start_run(&mut state, next);
+        }
     }
 }
 
@@ -479,7 +483,8 @@ impl Agent {
             mcp.start(&on_problem);
         }
         let agent = Self { inner };
-        agent.inner.open_session(if is_new { "startup" } else { "resume" }).await;
+        let source = if is_new { "startup" } else { "resume" };
+        agent.inner.open_session(source, &CancellationToken::new()).await;
         agent.inner.shared.extensions.attach(agent.downgrade());
         tokio::task::spawn_blocking({
             let home = agent.inner.shared.home.clone();
@@ -568,6 +573,25 @@ impl Agent {
         std::mem::take(&mut state.user_commands).cancel();
         if let Some(run) = &state.run {
             run.cancel.cancel();
+            let waiting = state.take_queue();
+            state.unsent.get_or_insert_default().extend(waiting);
+        }
+    }
+
+    /// Stops the current run, and waits until it has ended.
+    pub async fn stop(&self) {
+        let ended = self.end_of_run();
+        self.abort();
+        ended.await;
+    }
+
+    /// Waits until the run that is going on now has ended, whatever comes after it.
+    pub fn end_of_run(&self) -> impl Future<Output = ()> + use<> {
+        let run = lock(&self.inner.state).run.as_ref().map(|run| run.outcome.clone());
+        async move {
+            if let Some(mut run) = run {
+                let _ = run.wait_for(Option::is_some).await;
+            }
         }
     }
 
@@ -875,7 +899,8 @@ impl Agent {
         self.inner.rename(name);
     }
 
-    /// Summarizes the conversation and goes on with the summary.
+    /// Summarizes the conversation and goes on with the summary. If nobody waits for that any more,
+    /// it stops.
     pub async fn compact(&self, instructions: Option<&str>) -> Result<(), String> {
         let cancel = CancellationToken::new();
         let (sender, outcome) = watch::channel(None);
@@ -886,16 +911,23 @@ impl Agent {
             }
             state.run = Some(RunHandle { cancel: cancel.clone(), outcome });
         }
-        self.inner.emit(AgentEvent::RunStart);
-        let result = self.inner.compact("manual", instructions, &cancel).await;
-        let outcome = if cancel.is_cancelled() { Outcome::Aborted } else { Outcome::Done };
-        let next = self.inner.finish(outcome.clone());
-        sender.send_replace(Some(outcome));
-        if let Some(next) = next {
-            // A message arrived in the meantime.
-            let mut state = lock(&self.inner.state);
-            self.inner.start_run(&mut state, next);
-        }
+        let guard = cancel.clone().drop_guard();
+        let (inner, instructions) = (self.inner.clone(), instructions.map(str::to_owned));
+        // A task of its own comes to its end in any case, so that the agent is free again.
+        let work = tokio::spawn(async move {
+            inner.emit(AgentEvent::RunStart);
+            let summary = inner.compact("manual", instructions.as_deref(), &cancel);
+            let summary = AssertUnwindSafe(summary).catch_unwind().await;
+            let outcome = if cancel.is_cancelled() { Outcome::Aborted } else { Outcome::Done };
+            if let Some(next) = inner.finish(&outcome, &sender) {
+                // A message arrived in the meantime.
+                inner.start_run(&mut lock(&inner.state), next);
+                sender.send_replace(Some(outcome));
+            }
+            summary.unwrap_or_else(|_| Err("internal error; nothing was summarized".into()))
+        });
+        let result = work.await.unwrap_or_else(|error| Err(error.to_string()));
+        guard.disarm();
         result
     }
 
@@ -929,6 +961,7 @@ impl Agent {
     pub fn move_to(&self, entry: &str, files: bool) -> anyhow::Result<Moved> {
         let _busy = self.occupy().map_err(anyhow::Error::msg)?;
         let mut moved = Moved::default();
+        let mut copies = Vec::new();
         {
             let mut session = self.session();
             let target = session.entry(entry).context("there is no such entry")?;
@@ -950,16 +983,20 @@ impl Agent {
                 let result = self.inner.files.switch(&undo, &redo, &changes(session.entries()));
                 moved.restored = result.restored;
                 moved.skipped = result.skipped;
+                copies = result.copies;
             }
             session.checkout(leaf.as_deref())?;
             session.close_open_calls();
         }
         self.inner.report_saving();
         self.inner.new_context_state();
+        // What there was to say was about the place that the conversation was at.
+        lock(&self.inner.state).notes.clear();
         self.inner.emit(AgentEvent::Moved {
             restored: moved.restored.clone(),
             skipped: moved.skipped.clone(),
         });
+        self.inner.tell_copies(&copies);
         Ok(moved)
     }
 
@@ -981,7 +1018,9 @@ impl Agent {
             path: change.path.clone(),
             before: change.after.clone(),
             after: change.before.clone(),
+            cause: Cause::Undo,
         }));
+        self.inner.tell_copies(&result.copies);
         if !result.restored.is_empty() {
             let names: Vec<String> =
                 result.restored.iter().map(|path| paths::display(path, &self.inner.cwd)).collect();
@@ -1002,6 +1041,9 @@ impl Agent {
     /// Goes on with a copy of the conversation up to an entry, or of all of it. If a person wrote
     /// that entry, the copy ends just before it.
     pub async fn fork(&self, entry: Option<&str>) -> anyhow::Result<()> {
+        if self.is_running() {
+            bail!("the agent is working");
+        }
         let dir = self.session_dir();
         let fork = {
             let session = self.session();
@@ -1028,39 +1070,31 @@ impl Agent {
     }
 
     /// `source` is what hooks get to know about it.
-    async fn replace_session(&self, session: Session, source: &str) -> anyhow::Result<()> {
-        let _busy = self.occupy().map_err(anyhow::Error::msg)?;
+    async fn replace_session(&self, session: Session, source: &'static str) -> anyhow::Result<()> {
+        let busy = self.occupy().map_err(anyhow::Error::msg)?;
         if paths::real_path(&session.header.cwd) != self.inner.cwd {
             bail!("that session belongs to {}", session.header.cwd.display());
         }
-        self.inner.end_session(if source == "clear" { "clear" } else { "resume" }).await;
-        *lock(&self.inner.logs) = open_logs(self.home(), &session, &self.inner.engine);
-        let context = session.context();
-        *self.session() = session;
-        {
-            let mut state = lock(&self.inner.state);
-            if let Some((provider, id)) = &context.model {
-                let model = self.inner.shared.registry.catalog.get(provider, id);
-                let effort = context.effort.or(state.effort).or(model.default_effort);
-                state.effort = effort.and_then(|effort| model.clamp_effort(effort));
-                state.model = Some(model);
-            }
-            state.outputs.clear();
-            state.notes.clear();
-            state.more_context.clear();
-            state.is_urgent = false;
-            state.ended_jobs.clear();
-        }
-        self.inner.open_session(source).await;
-        self.inner.emit(AgentEvent::Moved { restored: Vec::new(), skipped: Vec::new() });
-        self.inner.model_changed();
+        // This goes through even if nobody waits for it any more. Otherwise somebody could see one
+        // conversation and go on with the other.
+        let work = async move { busy.agent.replace_session(session, source, &busy.cancel).await };
+        tokio::spawn(work).await?;
         Ok(())
     }
 
     /// Looks for instructions, skills, commands, agent types and extensions again. Problems arrive
     /// as notices.
     pub async fn reload(&self) -> Result<(), String> {
-        let _busy = self.occupy()?;
+        let busy = self.occupy()?;
+        let agent = self.clone();
+        let work = async move {
+            agent.read_again().await;
+            drop(busy);
+        };
+        tokio::spawn(work).await.map_err(|error| error.to_string())
+    }
+
+    async fn read_again(&self) {
         let shared = &self.inner.shared;
         let resources = Resources::load(&shared.home, &self.inner.cwd, shared.sources);
         for skill in &resources.skills {
@@ -1075,7 +1109,6 @@ impl Agent {
         // They come back from their sessions when they are needed, with the new tools.
         lock(&self.inner.children).clear();
         self.extensions_changed();
-        Ok(())
     }
 
     /// Takes in what the extensions offer now.
@@ -1089,7 +1122,7 @@ impl Agent {
     pub async fn close(&self) {
         self.abort();
         let _ = tokio::time::timeout(Duration::from_secs(5), self.wait()).await;
-        self.inner.end_session("other").await;
+        self.inner.end_session("other", &CancellationToken::new()).await;
         let mcp = async {
             if let Some(mcp) = self.mcp() {
                 mcp.close().await;
@@ -1117,9 +1150,12 @@ fn slash_command(text: &str) -> Option<(&str, &str)> {
 /// The file changes among some entries, in order.
 fn changes<'a>(entries: impl IntoIterator<Item = &'a Entry>) -> Vec<Change> {
     let changes = entries.into_iter().filter_map(|entry| match &entry.kind {
-        EntryKind::FileChange { path, before, after } => {
-            Some(Change { path: path.clone(), before: before.clone(), after: after.clone() })
-        }
+        EntryKind::FileChange { path, before, after, cause } => Some(Change {
+            path: path.clone(),
+            before: before.clone(),
+            after: after.clone(),
+            cause: *cause,
+        }),
         _ => None,
     });
     changes.collect()
@@ -1167,6 +1203,16 @@ struct Parts {
 impl State {
     fn take_queue(&mut self) -> Vec<UserInput> {
         self.steering.drain(..).chain(self.follow_ups.drain(..)).collect()
+    }
+
+    /// What goes back to the user at the end of a run. After a stop, that is what waited then.
+    fn take_unsent(&mut self, outcome: &Outcome) -> Vec<UserInput> {
+        let mut unsent = self.unsent.take();
+        let is_stopped = unsent.is_some() && *outcome == Outcome::Aborted;
+        if *outcome != Outcome::Done && !is_stopped {
+            unsent.get_or_insert_default().extend(self.take_queue());
+        }
+        unsent.unwrap_or_default()
     }
 }
 
@@ -1375,8 +1421,38 @@ impl Inner {
         state.scoped.clear();
     }
 
+    /// Goes on with another session. `cancel` only makes the hooks shorter.
+    async fn replace_session(
+        self: &Arc<Self>,
+        session: Session,
+        source: &str,
+        cancel: &CancellationToken,
+    ) {
+        self.end_session(if source == "clear" { "clear" } else { "resume" }, cancel).await;
+        *lock(&self.logs) = open_logs(&self.shared.home, &session, &self.engine);
+        let context = session.context();
+        *lock(&self.session) = session;
+        {
+            let mut state = lock(&self.state);
+            if let Some((provider, id)) = &context.model {
+                let model = self.shared.registry.catalog.get(provider, id);
+                let effort = context.effort.or(state.effort).or(model.default_effort);
+                state.effort = effort.and_then(|effort| model.clamp_effort(effort));
+                state.model = Some(model);
+            }
+            state.outputs.clear();
+            state.notes.clear();
+            state.more_context.clear();
+            state.is_urgent = false;
+            state.ended_jobs.clear();
+        }
+        self.open_session(source, cancel).await;
+        self.emit(AgentEvent::Moved { restored: Vec::new(), skipped: Vec::new() });
+        self.model_changed();
+    }
+
     /// Prepares a session that was just created or opened.
-    async fn open_session(self: &Arc<Self>, source: &str) {
+    async fn open_session(self: &Arc<Self>, source: &str, cancel: &CancellationToken) {
         let damaged = {
             let mut session = lock(&self.session);
             session.close_open_calls();
@@ -1397,7 +1473,11 @@ impl Inner {
         self.new_context_state();
         if self.kind.is_none() {
             self.report_missing_tools();
-            self.session_started(source).await;
+            lock(&self.state).start_context.clear();
+            tokio::select! {
+                () = self.session_started(source) => {}
+                () = cancel.cancelled() => {}
+            }
         }
     }
 
@@ -1441,11 +1521,14 @@ impl Inner {
         }
     }
 
-    async fn end_session(self: &Arc<Self>, reason: &str) {
+    async fn end_session(self: &Arc<Self>, reason: &str, cancel: &CancellationToken) {
         self.jobs.stop_all().await;
         lock(&self.children).clear();
         let payload = Map::from_iter([("reason".to_owned(), reason.into())]);
-        self.hook(Event::SessionEnd, reason, payload).await;
+        tokio::select! {
+            _ = self.hook(Event::SessionEnd, reason, payload) => {}
+            () = cancel.cancelled() => {}
+        }
         // The last chance for what could not be saved before.
         lock(&self.session).save();
         self.report_saving();
@@ -1498,7 +1581,12 @@ impl Inner {
         let effort = lock(&self.state).effort;
         payload.extend(effort.map(|level| ("effort".to_owned(), json!({"level": level}))));
         let occasion = Occasion { event, subject, payload, is_meant, later: self.hear_later() };
-        let watch = self.files.watch();
+        // These come after the work of the agent, so they can be about its files.
+        let formats = matches!(
+            event,
+            Event::PostToolUse | Event::PostToolUseFailure | Event::Stop | Event::SubagentStop
+        );
+        let watch = formats.then(|| self.files.watch());
         let mut outcome = self.shared.hooks.run(occasion).await;
         drop(watch);
         self.record_changes();
@@ -1506,6 +1594,18 @@ impl Inner {
             self.notice(Level::Warning, message);
         }
         outcome
+    }
+
+    /// Says where to find versions that a rewind has replaced and that could be the user's.
+    fn tell_copies(&self, copies: &[(PathBuf, PathBuf)]) {
+        for (path, copy) in copies {
+            let path = paths::display(path, &self.cwd);
+            let text = format!(
+                "{path} had also changed while a command or a hook was running. If that was you, your version is in {}.",
+                paths::tilde(copy)
+            );
+            self.notice(Level::Warning, text);
+        }
     }
 
     /// Takes in what hooks have to say that ran beside the agent.

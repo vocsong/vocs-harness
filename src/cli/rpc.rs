@@ -327,10 +327,7 @@ async fn handle(
         }
         "steer" => return send(agent, body, When::Steer).await,
         "follow_up" => return send(agent, body, When::Later).await,
-        "abort" => {
-            agent.abort();
-            agent.wait().await;
-        }
+        "abort" => agent.stop().await,
         "compact" => agent.compact(body["instructions"].as_str()).await?,
         "bash" => {
             let private = body["private"].as_bool().unwrap_or(false);

@@ -183,8 +183,15 @@ async fn a_command_can_have_a_model_of_its_own() {
     assert!(calls[1].body.to_string().contains(r#""effort":"low""#), "{}", calls[1].body);
     assert!(calls[3].body.to_string().contains(r#""effort":"max""#), "{}", calls[3].body);
 
-    // Whoever goes on later finds the model that the user chose.
+    // Whoever goes on later finds the model that the user chose, also after a crash in between.
     let path = agent.session().path().unwrap().to_owned();
+    let copy = path.with_file_name("killed.jsonl");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let end = text.find("reply 2").unwrap();
+    std::fs::write(&copy, &text[..end + text[end..].find('\n').unwrap() + 1]).unwrap();
+    let killed = Session::open(&copy).unwrap();
+    assert_eq!(killed.context().last_model.unwrap().1, sonnet);
+    assert_eq!(killed.context().model.unwrap().1, opus);
     agent.close().await;
     drop(agent);
     let agent = Agent::start(world.options(Session::open(&path).unwrap())).await.unwrap();

@@ -353,7 +353,7 @@ impl App {
                         lines.extend(names.map(|line| line.cut(width)));
                         lines
                     }))
-                    .hint("What commands and you changed stays as it is.");
+                    .hint("What commands did to other files stays as it is.");
                 self.open(menu, Picker::Extent(entry));
             }
             Picker::Extent(entry) => self.go_to(&agent, &entry, at != 2, at != 1),
