@@ -50,13 +50,10 @@ const GREP: Takes = Pattern(&["e", "f", "--regexp", "--file"]);
 /// Systems differ. If an option takes a value on some of them only, it is listed without one, so
 /// that the value counts as a file.
 const PROGRAMS: &[(&str, Takes, &str)] = &[
-    (
-        ": true false echo exit basename dirname seq sleep tr whoami id uname nproc uptime free",
-        Texts,
-        "*",
-    ),
+    (": true false echo exit basename dirname seq sleep tr whoami id uname nproc free", Texts, "*"),
     ("pwd", Texts, "-LP"),
-    ("hostname", Texts, "-fs"),
+    ("hostname", Texts, "-s"),
+    ("uptime", Texts, "-ps --pretty --since"),
     ("printenv", Texts, "-0 --null"),
     ("cd", Files, "-LPe"),
     ("command", Files, "-vV"),
@@ -282,7 +279,7 @@ const PROGRAMS: &[(&str, Takes, &str)] = &[
     (
         "fd fdfind",
         Pattern(&[]),
-        "-01aFgHhiIpqsuV -cdeEjoSt= -L! --absolute-path --and= --base-directory@ --case-sensitive \
+        "-01aFgHhiIpqsuV -cdeEjoSt= -L! --absolute-path --and= --case-sensitive \
          --change-newer-than= --change-older-than= --changed-after= --changed-before= \
          --changed-within= --color= --exact-depth= --exclude= --extension= --fixed-strings \
          --follow! --format= --full-path --glob \
@@ -500,7 +497,7 @@ const GIT: &[(&str, Takes, &[&str])] = &[
         "config",
         Files,
         &["-lz -f@ --all --blob= --bool --bool-or-int --default= --expiry-date --file@ --get \
-           --get-all --get-regexp --get-urlmatch --global --includes --int --list --local \
+           --get-all --get-regexp --get-urlmatch --global --int --list --local \
            --name-only --no-includes --no-type --null --path --regexp --show-names --show-origin \
            --show-scope --system --type= --url= --value= --worktree"],
     ),
@@ -546,16 +543,16 @@ pub fn check(command: &Command) -> Option<Reads> {
 /// A variable that a command can show and whose name sounds like a secret. In an error, a command
 /// also shows what it only wanted to use.
 fn secret(program: &str, args: &[Word], command: &Command) -> Option<String> {
-    let mut names: Vec<&String> = match program {
-        // These only say whether there is one.
-        "test" | "[" => args
-            .iter()
-            .enumerate()
-            .filter(|(at, _)| *at == 0 || !matches!(&*args[at - 1], "-n" | "-z"))
-            .flat_map(|(_, word)| &word.variables)
-            .collect(),
-        _ => command.variables.iter().collect(),
+    // This only says whether there is one. With more arguments, an error can show it.
+    let is_empty = |args: &[Word]| matches!(args, [test, _] if matches!(&**test, "-n" | "-z"));
+    let conditions = match args {
+        [args @ .., last] if program == "[" && *last == "]" => args,
+        args => args,
     };
+    if matches!(program, "test" | "[") && is_empty(conditions) {
+        return None;
+    }
+    let mut names: Vec<&String> = command.variables.iter().collect();
     if program == "printenv" {
         names.extend(args.iter().map(|word| &word.text));
     }
@@ -807,7 +804,8 @@ fn listed(program: &str, args: &[Word]) -> Option<Reads> {
     let args = Args::sort(args, *takes, &[options, "--help --version"], style)?;
     let is_fine = match program {
         "command" => args.has(&["v", "V"]),
-        "hostname" => args.operands.is_empty(),
+        // One of them would be another name for the computer, or a file to look into.
+        "hostname" | "uptime" => args.operands.is_empty(),
         "printenv" => !args.operands.is_empty() && args.operands.iter().all(|word| word.is_fixed()),
         // Without a `+`, it sets the clock.
         "date" => {
@@ -901,15 +899,17 @@ fn printf(args: &[Word]) -> Option<Reads> {
     is_fine.then(Reads::only_prints)
 }
 
-/// `-v` is not among these: it evaluates the index of an array, which can hold a command.
+/// `-v` is not among these: it evaluates the index of an array, which can hold a command. So a
+/// variable may only stand where it cannot be an operator.
 fn test(program: &str, args: &[Word]) -> Option<Reads> {
     const FILES: &[&str] = &[
         "-b", "-c", "-d", "-e", "-f", "-g", "-G", "-h", "-k", "-L", "-N", "-O", "-p", "-r", "-s",
         "-S", "-u", "-w", "-x",
     ];
     const TWO_FILES: &[&str] = &["-ef", "-nt", "-ot"];
-    const OTHERS: &[&str] =
-        &["-a", "-eq", "-ge", "-gt", "-le", "-lt", "-n", "-ne", "-o", "-t", "-z"];
+    const TEXTS: &[&str] = &["-n", "-t", "-z"];
+    const TWO_TEXTS: &[&str] =
+        &["=", "==", "!=", "<", ">", "-eq", "-ge", "-gt", "-le", "-lt", "-ne"];
     let args = match args.split_last() {
         Some((last, args)) if program == "[" => (*last == "]").then_some(args)?,
         _ => args,
@@ -919,15 +919,21 @@ fn test(program: &str, args: &[Word]) -> Option<Reads> {
         let is_number = word.len() > 1 && word[1..].chars().all(|c| c.is_ascii_digit());
         let is_known = !word.starts_with('-')
             || is_number
-            || &**word == "-"
-            || [FILES, TWO_FILES, OTHERS].iter().any(|known| known.contains(&&**word));
+            || matches!(&**word, "-" | "-a" | "-o")
+            || [FILES, TWO_FILES, TEXTS, TWO_TEXTS].iter().any(|known| known.contains(&&**word));
         if !is_known {
             return None;
         }
         let before = at.checked_sub(1).map_or("", |before| &*args[before]);
         let after = args.get(at + 1).map_or("", |after| &**after);
+        let is_operand = args.len() == 1
+            || [FILES, TWO_FILES, TEXTS, TWO_TEXTS].iter().any(|known| known.contains(&before))
+            || [TWO_FILES, TWO_TEXTS].iter().any(|known| known.contains(&after));
+        if word.splits || (word.open && !is_operand) {
+            return None;
+        }
         // At the start of a condition, `-a` looks for a file.
-        let is_start = at < 2 || matches!(&*args[at - 2], "!" | "(");
+        let is_start = at < 2 || matches!(&*args[at - 2], "!" | "(" | "-a" | "-o");
         if FILES.contains(&before)
             || (before == "-a" && is_start)
             || TWO_FILES.contains(&before)
@@ -1012,7 +1018,9 @@ fn git(args: &[Word]) -> Option<Reads> {
         |(names, ..): &&(&str, Takes, &[&str])| names.split(' ').any(|name| name == &**subcommand);
     let (_, takes, tables) = GIT.iter().find(is_it)?;
     let args = Args::sort(rest, *takes, tables, Style::Letters)?;
-    if !git_fits(subcommand, rest, &args) {
+    // To say whether a signature is good, git starts gpg.
+    let asks_gpg = |text: &str| text.contains("%G") || text.contains("(signature");
+    if !git_fits(subcommand, rest, &args) || args.texts.iter().any(|value| asks_gpg(value.text)) {
         return None;
     }
     let mut reads = args.reads(*takes)?;
@@ -1135,9 +1143,11 @@ mod tests {
             "node --version; node -v; npm --version; python3 -V; java -version; cargo --version",
             "which node; type ls; command -v git",
             "printenv PATH",
+            "hostname; uptime -p; whoami",
             "echo $HOME ${USER} \"$X\" *",
             "printf '%s\\n' \"$HOME\" 100%% | cat",
             "[ -n \"$CI\" ] && echo yes",
+            "[ \"$CI\" ] || [ \"$A\" = \"$B\" -o \"$#\" -gt 1 ]",
             "test -f a -a ! -d b || echo no",
             "[ 1 -gt -1 ]",
             "true; false; exit 1",
@@ -1161,6 +1171,7 @@ mod tests {
             ("ls -la; grep -c x a || echo $npm_config__authToken", "npm_config__authToken"),
             ("git log --author=\"$DEPLOY_KEY\"", "DEPLOY_KEY"),
             ("timeout 5 echo $SENTRY_DSN", "SENTRY_DSN"),
+            ("[ -n \"$MY_KEY\" = x ]", "MY_KEY"),
         ] {
             assert_eq!(secret(text).as_deref(), Some(name), "{text}");
         }
@@ -1190,6 +1201,7 @@ mod tests {
             "git diff --cached --name-only -U0 -M",
             "git show HEAD:src/a.rs",
             "git show --stat stash@{0}",
+            "git for-each-ref --format='%(refname) %(contents:signature)'",
             "git stash show stash@{0} 2>/dev/null; git stash list",
             "git diff --text",
             "git blame -L 1,20 a.rs",
@@ -1290,6 +1302,9 @@ mod tests {
             "date -f x",
             "hostname evil",
             "hostname -F x",
+            "hostname -f",
+            "uptime /var/log/wtmp",
+            "fd x --base-directory a",
             "ps auxe",
             "ps aux -e",
             "ps aux -E",
@@ -1356,6 +1371,9 @@ mod tests {
             "git diff --ext-diff",
             "git diff -O order",
             "git log --show-signature",
+            "git log --format='%h %G?'",
+            "git show --pretty=format:%GK HEAD",
+            "git for-each-ref --format='%(signature:grade)'",
             "git log --remerge-diff",
             "git show --textconv HEAD:a",
             "git grep -Osh x",
@@ -1391,6 +1409,7 @@ mod tests {
             "git config --bool a.b true",
             "git config --all a.b c",
             "git config --unset a.b",
+            "git config --file a --includes --list",
             "git config --edit",
             "git config edit",
             "git config -e",
@@ -1443,6 +1462,13 @@ mod tests {
             // The index of an array can be a command.
             "test -v 'a[$(rm x)]'",
             "[ -v 'a[$(rm x)]' ]",
+            "[ $X ]",
+            "cd 'x -a -v a[$(rm${IFS}x)]' && [ $PWD ]",
+            "[ -n $X ]",
+            "[ x -a $PWD ]",
+            "[ \"$X\" \"$Y\" ]",
+            "[ ! \"$X\" 'a[$(rm x)]' ]",
+            "[ -n \"$X\" y ] && [ -n x -a \"$X\" y ]",
             "test -R x",
             "[ a = b",
         ] {
@@ -1473,7 +1499,8 @@ mod tests {
             ("cat <~root/x", &["? ~root/x"]),
             ("echo \"$X\" $Y; [ -n \"$X\" ]", &[]),
             ("[ -e \"$X\" ]", &["? $X"]),
-            ("[ a -nt ../b -o -a ../c ]", &["a", "../b"]),
+            ("[ a -nt ../b -o -a ../c ]", &["a", "../b", "../c"]),
+            ("[ x -a -a ../c ]", &["../c"]),
             ("[ ! -a ../c ]", &["../c"]),
             ("grep -e '$x' a", &["a"]),
             ("grep /api/ src/a", &["src/a"]),

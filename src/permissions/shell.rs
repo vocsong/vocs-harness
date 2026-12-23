@@ -470,14 +470,18 @@ impl<'a> Parser<'a> {
     }
 
     /// Notices words with variables that the line itself sets. `$_` is the last word of the command
-    /// before.
+    /// before, `cd` sets `$PWD`, and in some variables bash has the line itself.
     fn mark_rigged(&mut self) {
         let commands = &mut self.script.commands;
+        let moves = commands.iter().any(|command| {
+            command.words.iter().any(|word| matches!(&**word, "cd" | "pushd" | "popd"))
+        });
         let assigned = commands.iter().flat_map(|command| &command.env);
         let names: BTreeSet<String> = assigned
             .filter_map(|word| word.split_once('='))
             .map(|(name, _)| name.trim_end_matches('+').to_owned())
-            .chain(["_".to_owned()])
+            .chain(["_", "BASH_COMMAND", "BASH_EXECUTION_STRING"].map(str::to_owned))
+            .chain(["PWD", "OLDPWD"].into_iter().filter(|_| moves).map(str::to_owned))
             .collect();
         for command in commands {
             let mut words = [&command.env, &command.words, &command.writes, &command.reads]
@@ -859,6 +863,7 @@ mod tests {
             assert!(Script::parse(text).commands.iter().any(|command| command.rigged), "{text}");
         }
         assert!(!rigged("X=1; ls $Y") && !rigged("X=1; ls '$X'"));
+        assert!(rigged("cd a && echo $PWD") && !rigged("ls a && echo $PWD"));
     }
 
     #[test]

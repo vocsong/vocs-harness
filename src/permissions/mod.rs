@@ -263,6 +263,7 @@ const PROTECTED: &[&str] = &[
     ".devcontainer.json",
     "pyrightconfig.json",
     ".ripgreprc",
+    ".jq",
     // Build tools and package managers.
     ".cargo",
     ".npmrc",
