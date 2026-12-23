@@ -23,7 +23,7 @@ use crate::{
         Agent, AgentEvent, Approval, ApprovalRequest, Expanded, Frontend, Interceptor, Level,
         Outcome, PlanReview, Question, Scope, UserInput, WeakAgent, When,
     },
-    jsonrpc::{Answered, Peer, RpcError},
+    jsonrpc::{Answered, Call, Peer, RpcError},
     permissions::Mode,
     types::Block,
     util::{lock, random_id},
@@ -48,7 +48,9 @@ struct Ask {
     params: Value,
     /// The tool call that it is about.
     call: Option<String>,
-    answer: oneshot::Sender<Result<Value, RpcError>>,
+    /// Gets the request once it is on its way. Whoever waits for the answer owns it, so that it is
+    /// taken back before anything else goes on.
+    asked: oneshot::Sender<Call>,
 }
 
 /// A prompt of the client on its way into the conversation.
@@ -86,9 +88,12 @@ impl Front {
         call: Option<String>,
     ) -> Result<Value, RpcError> {
         params["sessionId"] = self.session.as_str().into();
-        let (answer, waiting) = oneshot::channel();
-        self.send(Item::Ask(Ask { method, params, call, answer }));
-        waiting.await.unwrap_or_else(|_| Err(RpcError::internal("the session was closed")))
+        let (asked, answer) = oneshot::channel();
+        self.send(Item::Ask(Ask { method, params, call, asked }));
+        match answer.await {
+            Ok(answer) => answer.await,
+            Err(_) => Err(RpcError::internal("the session was closed")),
+        }
     }
 
     /// Asks the user to choose. Returns the id of the option, or `None` if the client did not ask
@@ -462,20 +467,13 @@ async fn deliver(
                 send(view.prompt(false));
                 let _ = sent.send(());
             }
-            Item::Ask(Ask { method, params, call, mut answer }) => {
+            // Nobody waits for the answer any more.
+            Item::Ask(Ask { asked, .. }) if asked.is_closed() => {}
+            Item::Ask(Ask { method, params, call, asked }) => {
                 if let Some(call) = call {
                     view.asked(&call);
                 }
-                let mut call = peer.call(method, params);
-                tokio::spawn(async move {
-                    tokio::select! {
-                        result = &mut call => {
-                            let _ = answer.send(result);
-                        }
-                        // Dropping the call takes the question back.
-                        () = answer.closed() => {}
-                    }
-                });
+                let _ = asked.send(peer.call(method, params));
             }
         }
     }
