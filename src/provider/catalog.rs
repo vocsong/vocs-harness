@@ -414,6 +414,12 @@ impl Catalog {
         if let Some(model) = self.newest_claude("anthropic", name) {
             return Ok((model, effort));
         }
+        // People write the versions of Claude with a dot, as in its name.
+        let dashed = name.to_lowercase().replace('.', "-");
+        let is_it = |model: &&Arc<Model>| model.provider == "anthropic" && model.id == dashed;
+        if let Some(model) = self.models.iter().find(is_it) {
+            return Ok((model.clone(), effort));
+        }
         if name.starts_with("claude-") {
             return Ok((self.get("anthropic", name), effort));
         }

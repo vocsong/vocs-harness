@@ -295,8 +295,13 @@ pub fn config(action: Option<ConfigAction>) -> anyhow::Result<u8> {
         }
         Some(ConfigAction::Set { key, value }) => {
             let parts: Vec<&str> = key.split('.').collect();
-            let plain = Value::String(value.clone());
-            let candidates = [serde_json::from_str(&value).unwrap_or(plain.clone()), plain];
+            let candidates = match &value[..] {
+                [value] => {
+                    let plain = Value::String(value.clone());
+                    [serde_json::from_str(value).unwrap_or(plain.clone()), plain]
+                }
+                several => [json!(several), json!(several)],
+            };
             let own = Settings::parse(read()?).settings;
             let checked =
                 candidates.map(|value| check_setting(&own, &parts, &value).map(|()| value));
@@ -308,6 +313,10 @@ pub fn config(action: Option<ConfigAction>) -> anyhow::Result<u8> {
             say(format!("Saved to {}", path.display()));
         }
         Some(ConfigAction::Unset { key }) => {
+            let settings = read()?;
+            if key.split('.').try_fold(&settings, |value, part| value.get(part)).is_none() {
+                bail!("{key} is not set");
+            }
             config::update(&path, &key.split('.').collect::<Vec<_>>(), None)?;
             say(format!("Saved to {}", path.display()));
         }
@@ -417,6 +426,11 @@ pub fn doctor() -> anyhow::Result<u8> {
             ready.join(", ")
         },
     );
+    for name in settings.providers.keys().filter(|name| *name != "anthropic") {
+        if let Some(missing) = registry.missing(name) {
+            line(false, "providers", missing);
+        }
+    }
     let query = settings.model.as_deref().unwrap_or(DEFAULT_MODEL);
     match registry.resolve(query) {
         Ok((model, _)) => match registry.missing(&model.provider) {

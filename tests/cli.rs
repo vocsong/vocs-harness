@@ -88,14 +88,21 @@ async fn an_answer_in_several_parts_is_printed_whole() {
         Reply::new([found, text("And a source.")]),
         Reply::new([text("I will look."), bash("echo 1")]),
         Reply::new([]),
+        Reply::new([]),
     ])
     .await;
     let output = world.run(&["-p", "tell me"]).await;
     assert_eq!(stdout(&output), "The first half and the second.\n\nAnd a source.\n");
     // An empty reply is no answer, and what came before it is none either.
     let output = world.run(&["-p", "go"]).await;
-    assert_eq!((output.status.code(), stdout(&output).as_str()), (Some(0), ""));
+    assert_eq!((output.status.code(), stdout(&output).as_str()), (Some(1), ""));
     assert!(stderr(&output).contains("The model sent an empty reply."), "{}", stderr(&output));
+    let output = world.run(&["-p", "--output-format", "json", "again"]).await;
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        (&result["subtype"], &result["is_error"]),
+        (&json!("error_empty_reply"), &json!(true))
+    );
     world.check_history();
 }
 
@@ -439,6 +446,14 @@ async fn settings_and_models_can_be_looked_at() {
     assert!(shown.contains("(hidden)") && !shown.contains("test-key"), "{shown}");
     assert_eq!(run(&["config", "unset", "maxRetries"]).await.0, 0);
     assert_eq!(run(&["config", "get", "maxRetries"]).await.0, 1);
+    let (code, error) = run(&["config", "unset", "maxRetries"]).await;
+    assert!(code == 1 && error.contains("maxRetries is not set"), "{error}");
+    // Several values make a list, so that no shell has to keep quotes inside of quotes.
+    let rules = ["Bash(npm test:*)", "Read(~/notes/**)"];
+    let set = ["config", "set", "permissions.allow", rules[0], rules[1]];
+    assert_eq!(run(&set).await.0, 0);
+    let (_, list) = run(&["config", "get", "permissions.allow"]).await;
+    assert_eq!(serde_json::from_str::<Value>(&list).unwrap(), json!(rules));
 
     let (_, models) = run(&["models"]).await;
     assert!(models.contains("anthropic/claude-opus-5-6"), "{models}");
@@ -447,6 +462,13 @@ async fn settings_and_models_can_be_looked_at() {
     let (_, report) = run(&["doctor"]).await;
     assert!(report.contains("anthropic (settings)"), "{report}");
     assert!(report.contains("anthropic/claude-sonnet-5-6"), "{report}");
+    let provider = r#"{"baseUrl": "http://127.0.0.1:9/v1", "apiKey": "$VH_NO_SUCH_KEY"}"#;
+    assert_eq!(run(&["config", "set", "providers.work", provider]).await.0, 0);
+    let (_, report) = run(&["doctor"]).await;
+    let missing =
+        "There are no credentials for work. The setting `providers.work.apiKey` is missing";
+    assert!(report.contains(missing), "{report}");
+    assert!(report.contains("The models of anthropic would work"), "{report}");
 }
 
 /// Becomes the MCP server that the next test uses.

@@ -476,6 +476,8 @@ const flags = new Map();
 
 /** Runs a program and collects what it prints. */
 function exec(command, args = [], { cwd = info.cwd, signal, timeout } = {}) {
+  // Windows does not start a shell script by itself.
+  if (info.bash && command.endsWith(".sh")) [command, args] = [info.bash, [command, ...args]];
   return new Promise((resolve) => {
     const stdio = ["ignore", "pipe", "pipe"];
     const child = spawn(command, args, { cwd, signal, timeout, stdio, windowsHide: true });

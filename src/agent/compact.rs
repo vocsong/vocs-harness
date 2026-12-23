@@ -74,6 +74,11 @@ impl Inner {
 
     /// Where automatic compaction starts with a model.
     pub(super) fn compaction_limit(&self, model: &Model) -> u64 {
+        let own = self.kind.as_ref().and_then(|kind| kind.compact_at).unwrap_or(u64::MAX);
+        own.min(self.usual_limit(model))
+    }
+
+    fn usual_limit(&self, model: &Model) -> u64 {
         self.shared.settings.compaction.at_tokens.unwrap_or(match model.context {
             // Long contexts cost more and dull the attention well before they are full.
             800_000.. => 400_000,

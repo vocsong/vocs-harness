@@ -109,6 +109,10 @@ pub struct AgentKind {
     pub skills: Vec<String>,
     /// The agent never waits for it.
     pub background: bool,
+    /// It does not begin with the instructions of the user and the project.
+    pub no_instructions: bool,
+    /// So many tokens in its conversation are enough for a summary.
+    pub compact_at: Option<u64>,
     /// Its own permission mode, while that of the session is the default one.
     pub mode: Option<Mode>,
     /// Its commands may not change anything.
@@ -378,6 +382,10 @@ impl Resources {
         for path in reader.files_in(dir) {
             let Some(text) = reader.read(&path) else { continue };
             let (fields, body) = frontmatter(&text);
+            // A README beside them, for example.
+            if fields.0.is_empty() {
+                continue;
+            }
             let (Some(name), Some(description)) = (fields.text("name"), fields.text("description"))
             else {
                 self.warnings.push(format!(
@@ -536,12 +544,9 @@ impl Resources {
         let skill = self.skills.iter().find(|skill| skill.name == name && !skill.manual)?;
         let text = self.open(&skill.path, skill.origin).ok()?;
         let dir = skill.path.parent().unwrap_or(&skill.path);
-        Some(format!(
-            "<skill name=\"{}\" folder=\"{}\">\n{}\n</skill>",
-            skill.name,
-            dir.display(),
-            frontmatter(&text).1.trim()
-        ))
+        let folder = dir.display().to_string();
+        let text = frontmatter(&text).1.trim().replace("${CLAUDE_SKILL_DIR}", &folder);
+        Some(format!("<skill name=\"{}\" folder=\"{folder}\">\n{text}\n</skill>", skill.name))
     }
 }
 
@@ -571,6 +576,17 @@ impl AgentKind {
         }
         self.skills = names(fields.text("skills").unwrap_or_default());
         self.background = fields.flag("background") == Some(true);
+        self.no_instructions = fields.flag("omitClaudeMd") == Some(true);
+        if let Some(tokens) = fields.word("autoCompactWindow") {
+            match tokens.parse() {
+                Ok(tokens @ 1..) => self.compact_at = Some(tokens),
+                _ => problems
+                    .push(format!("`autoCompactWindow` has no effect: \"{tokens}\" is no number")),
+            }
+        }
+        if fields.0.contains_key("experimental") {
+            self.lacks.push("what is in `experimental` has no effect");
+        }
         match fields.word("permissionMode") {
             Some("plan") => self.read_only = true,
             Some("dontAsk") => self.mode = Some(Mode::DontAsk),
@@ -1089,7 +1105,7 @@ mod tests {
         write(
             dir.path(),
             "agents/a.md",
-            "---\nname: a\ndescription: A\ntools: Read, Bash(git log:*), Edit\ndisallowedTools: Bash(rm:*)\npermissionMode: acceptEdits\nmaxTurns: 5\neffort: low\nskills:\n  - one\n  - two\nbackground: true\nisolation: worktree\nmemory: project\nmcpServers:\n  - db:\n      command: x\nhooks:\n  Stop: []\n---\nWork.",
+            "---\nname: a\ndescription: A\ntools: Read, Bash(git log:*), Edit\ndisallowedTools: Bash(rm:*)\npermissionMode: acceptEdits\nmaxTurns: 5\nomitClaudeMd: true\nautoCompactWindow: 150000\neffort: low\nskills:\n  - one\n  - two\nbackground: true\nisolation: worktree\nmemory: project\nmcpServers:\n  - db:\n      command: x\nhooks:\n  Stop: []\n---\nWork.",
         );
         write(
             dir.path(),
@@ -1113,6 +1129,8 @@ mod tests {
             max_turns: Some(5),
             skills: vec!["one".into(), "two".into()],
             background: true,
+            no_instructions: true,
+            compact_at: Some(150_000),
             mode: Some(Mode::AcceptEdits),
             lacks: a.lacks.clone(),
             ..AgentKind::default()

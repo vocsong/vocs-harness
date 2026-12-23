@@ -4,13 +4,14 @@ Settings are JSON files. `vh config` shows yours, and `vh config set` changes on
 
 ```sh
 vh config set model sonnet:high
-vh config set permissions.allow '["Bash(npm test:*)"]'
+vh config set permissions.allow "Bash(npm test:*)" "Bash(cargo test:*)"
 vh config get permissions.allow
 vh config unset model
 vh config path
 ```
 
-It checks the name and the value before it saves them. In files that you edit yourself, unknown names
+Several values make a list. For anything else than text, write JSON: `true`, `5` or `{…}`. It checks
+the name and the value before it saves them. In files that you edit yourself, unknown names
 and values that cannot work are reported when `vh` starts. Such a value is left out, and the rest of
 the file still counts.
 

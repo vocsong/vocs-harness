@@ -354,6 +354,7 @@ impl Inner {
             extra_dirs: &self.extra_dirs,
             shell: &self.shared.shell,
             resources: &resources,
+            instructions: self.kind.as_ref().is_none_or(|kind| !kind.no_instructions),
             agents: has("agent"),
             skills: can_look,
             manual: (self.kind.is_none() && can_look).then(|| docs::folder(&self.shared.home)),

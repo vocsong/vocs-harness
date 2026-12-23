@@ -124,7 +124,7 @@ All hooks for an event run at the same time. The same hook in two files runs onc
 | `shell` | `bash` or `powershell` |
 | `async` | `true`: runs beside the agent. What it has to say reaches the agent with its next request |
 | `asyncRewake` | `true`: like `async`, but exit code 2 wakes the agent, which then gets what the hook printed |
-| `onFailure` | `block`: if the hook itself fails or takes too long, what it was asked about does not happen. Use this for guards |
+| `onFailure` | `block`: if the hook itself fails or takes too long, what it was asked about does not happen. Use this for guards. Without it, or with `continue`, everything goes on |
 
 Commands run in the working folder. `CLAUDE_PROJECT_DIR` is the root of the project, also as
 `${CLAUDE_PROJECT_DIR}` in `command` and `args`.

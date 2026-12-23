@@ -185,7 +185,7 @@ program.
 }
 ```
 
-`subtype` is `success`, `error_max_turns` or `error_during_execution`. The exit code is 0 if the
+`subtype` is `success`, `error_max_turns`, `error_empty_reply` or `error_during_execution`. The exit code is 0 if the
 agent finished, 1 if it did not, and 130 if it was stopped.
 
 For a program that wants to talk back, there is [RPC](rpc.md), and for editors [ACP](acp.md).

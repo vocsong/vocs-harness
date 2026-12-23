@@ -81,6 +81,7 @@ pub async fn run(args: &RunArgs) -> anyhow::Result<u8> {
         () = signals.next() => peer.close(),
     }
     server.expect("the peer has started").close().await;
+    let _ = tokio::time::timeout(Duration::from_secs(1), peer.written()).await;
     Ok(0)
 }
 

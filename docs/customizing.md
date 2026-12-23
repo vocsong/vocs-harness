@@ -203,11 +203,13 @@ The text is its system prompt. `/agents` shows all types. The files can also be 
 | `maxTurns` | after so many replies it has to stop |
 | `skills` | names of skills that it knows from the start |
 | `background` | `true`: the agent never waits for it |
+| `omitClaudeMd` | `true`: it does not begin with your [instructions](#instructions), only with those of folders that it goes into |
+| `autoCompactWindow` | summarizes its conversation at so many tokens, if that is earlier than usual |
 
 In the lists of tools, an entry like `Bash(git log:*)` stands for all of `Bash`; what it may do there is
 a matter of your [rules](permissions.md#rules). `acceptEdits`, `model` and `effort` have no effect in a
-project that you do not [trust](permissions.md#trust). `hooks`, `isolation`, `memory` and definitions of
-servers in `mcpServers` have no effect here; `vh` says so when the agent uses such a type.
+project that you do not [trust](permissions.md#trust). `hooks`, `isolation`, `memory`, `experimental` and
+definitions of servers in `mcpServers` have no effect here; `vh` says so when the agent uses such a type.
 
 Six subagents can work at once, and a session can start a hundred. The
 [setting](settings.md#all-settings) `subagents` changes that.

@@ -23,6 +23,8 @@ pub struct Facts<'a> {
     pub extra_dirs: &'a [std::path::PathBuf],
     pub shell: &'a Shell,
     pub resources: &'a Resources,
+    /// Whether to begin with the instructions of the user and the project.
+    pub instructions: bool,
     /// Whether to list the agent types and skills.
     pub agents: bool,
     pub skills: bool,
@@ -37,7 +39,9 @@ pub struct Facts<'a> {
 /// The first message of a context.
 pub async fn context_message(facts: &Facts<'_>) -> String {
     let mut parts = vec![environment(facts).await];
-    parts.extend(facts.resources.instructions.iter().map(instructions));
+    if facts.instructions {
+        parts.extend(facts.resources.instructions.iter().map(instructions));
+    }
     if facts.skills {
         parts.extend(skills(&facts.resources.skills));
     }
@@ -153,7 +157,7 @@ fn skills(skills: &[Skill]) -> Option<String> {
         .collect();
     (!lines.is_empty()).then(|| {
         format!(
-            "<skills>\nEach skill is a file with instructions for one kind of task. When a task fits one, read its file first and follow it. Paths in it are relative to its folder. Something like !`date` in it stands for what that command prints, so run it if you need that.\n{}\n</skills>",
+            "<skills>\nEach skill is a file with instructions for one kind of task. When a task fits one, read its file first and follow it. Paths in it are relative to its folder, which is also what `${{CLAUDE_SKILL_DIR}}` stands for. Something like !`date` in it stands for what that command prints, so run it if you need that.\n{}\n</skills>",
             lines.join("\n")
         )
     })
@@ -187,6 +191,7 @@ mod tests {
             extra_dirs: &[],
             shell: &Shell::find(None),
             resources: &resources,
+            instructions: true,
             agents: false,
             skills: true,
             manual: Some("manual".into()),

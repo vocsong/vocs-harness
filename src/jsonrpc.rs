@@ -143,6 +143,8 @@ pub struct Peer {
     /// The notification that takes a request back.
     cancel_method: &'static str,
     closing: CancellationToken,
+    /// Everything that was queued has been written, or cannot be.
+    written: CancellationToken,
 }
 
 impl Peer {
@@ -155,6 +157,7 @@ impl Peer {
     ) -> Arc<Self> {
         let (out, mut lines) = mpsc::unbounded_channel::<String>();
         let closing = CancellationToken::new();
+        let written = CancellationToken::new();
         let peer = Arc::new(Self {
             out,
             next: AtomicU64::new(1),
@@ -165,6 +168,7 @@ impl Peer {
             }),
             cancel_method,
             closing: closing.clone(),
+            written: written.clone(),
         });
         let handler = handler(&peer);
 
@@ -184,6 +188,7 @@ impl Peer {
                 }
             }
             let _ = writer.shutdown().await;
+            written.cancel();
         });
 
         let reading = peer.clone();
@@ -261,6 +266,11 @@ impl Peer {
 
     pub fn is_closed(&self) -> bool {
         self.closing.is_cancelled()
+    }
+
+    /// Waits until everything is written that was queued before the end of the connection.
+    pub async fn written(&self) {
+        self.written.cancelled().await;
     }
 
     fn send(&self, message: &Value) {

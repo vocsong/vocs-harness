@@ -180,6 +180,32 @@ async fn an_extension_adds_a_tool_a_command_and_text() {
     agent.close().await;
 }
 
+/// Windows does not start a script by itself, and the example in the manual has one.
+#[tokio::test]
+async fn an_extension_can_run_a_script() {
+    let source = r#"export default (vh) => vh.registerTool({
+        name: "deploy",
+        description: "Deploys",
+        parameters: { type: "object", properties: { version: { type: "string" } } },
+        async execute(id, params, signal) {
+            const { code, stdout } = await vh.exec("./deploy.sh", [params.version], { signal });
+            return `${code}: ${stdout.trim()}`;
+        },
+    });"#;
+    let deploy = Reply::call("deploy", json!({"version": "1.2 beta"}));
+    let world = world([deploy, Reply::text("done")], "deploy.js", source).await;
+    world.write("deploy.sh", "#!/bin/sh\necho \"version $1\"\nexit 3\n");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(world.path("deploy.sh"), mode).unwrap();
+    }
+    let (agent, _) = start(&world).await;
+    assert_eq!(agent.prompt("go").await, Outcome::Done);
+    assert_eq!(texts(&agent), ["3: version 1.2 beta"]);
+}
+
 #[tokio::test]
 async fn an_extension_can_stop_and_change_calls() {
     let guard = r#"

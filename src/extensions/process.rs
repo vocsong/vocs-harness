@@ -380,6 +380,8 @@ impl Connection {
         let process = Process::spawn(command, CANCEL, log, move |_| handler)
             .map_err(|error| format!("cannot start {}: {error}", source.program))?;
         let connection = Self { process, requests };
+        let shell = cfg!(windows).then(|| proc::Shell::find(None));
+        let bash = shell.filter(proc::Shell::is_posix).map(|shell| shell.program);
         let hello = json!({
             "protocol": PROTOCOL,
             "version": env!("CARGO_PKG_VERSION"),
@@ -389,6 +391,8 @@ impl Connection {
             "projectRoot": place.root,
             "trusted": place.trusted,
             "interactive": place.frontend.can_ask(),
+            // Windows cannot start a shell script by itself.
+            "bash": bash,
         });
         let answer = timeout(START, connection.request("initialize", hello)).await;
         let answer = answer

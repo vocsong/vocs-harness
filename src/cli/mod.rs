@@ -237,8 +237,9 @@ enum ConfigAction {
     /// Change one setting, for example: vh config set model sonnet:high
     Set {
         key: String,
-        /// JSON, or plain text
-        value: String,
+        /// JSON, or plain text. Several values make a list
+        #[arg(required = true)]
+        value: Vec<String>,
     },
     /// Remove one setting
     Unset { key: String },

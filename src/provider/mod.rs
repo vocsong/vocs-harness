@@ -422,10 +422,20 @@ impl Registry {
         let help = match self.endpoints.get(name).map(|endpoint| endpoint.key_env) {
             _ if name == "anthropic" => anthropic::LOGIN_HELP.to_owned(),
             Some(Some(variable)) => format!("Set {variable}."),
-            Some(None) => format!("The setting `providers.{name}.apiKey` is empty."),
+            Some(None) => format!(
+                "The setting `providers.{name}.apiKey` is missing, or the variable in it is not set."
+            ),
             None => "The settings do not describe it.".to_owned(),
         };
-        Some(format!("There are no credentials for {name}. {help}"))
+        let others = self.endpoints.values().filter(|endpoint| {
+            !endpoint.keyless && endpoint.name != name && self.is_ready(&endpoint.name)
+        });
+        let others = others.map(|endpoint| endpoint.name.as_str()).collect::<Vec<_>>().join(", ");
+        let others = match others.as_str() {
+            "" => String::new(),
+            names => format!(" The models of {names} would work; `vh models` lists them."),
+        };
+        Some(format!("There are no credentials for {name}. {help}{others}"))
     }
 
     pub fn resolve(&self, query: &str) -> Result<(Arc<Model>, Option<Effort>), String> {

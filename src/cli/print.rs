@@ -124,15 +124,17 @@ pub async fn run(args: &StartArgs) -> anyhow::Result<u8> {
         }
         None => (Outcome::Done, message.unwrap_or_default()),
     };
+    // Whoever asked for an answer did not get one.
+    let is_silent = outcome == Outcome::Done && answer.is_empty() && sends;
     if args.output_format == Format::Text {
         if !answer.is_empty() {
             say(&answer);
         }
     } else {
-        say(result(&agent, &outcome, &answer, turns, started));
+        say(result(&agent, &outcome, &answer, turns, started, is_silent));
     }
     let problem = match &outcome {
-        Outcome::Done => return Ok(0),
+        Outcome::Done => return Ok(is_silent.into()),
         Outcome::Aborted => return Ok(INTERRUPTED),
         Outcome::Declined => "A call was declined.".to_owned(),
         Outcome::Refused { reason } => format!("The model declined to answer: {reason}"),
@@ -192,10 +194,18 @@ fn report(event: &AgentEvent, verbose: bool, indent: &str) {
 }
 
 /// The names are Claude Code's, so that scripts for its JSON output work here as well.
-fn result(agent: &Agent, outcome: &Outcome, answer: &str, turns: u32, started: Instant) -> Value {
+fn result(
+    agent: &Agent,
+    outcome: &Outcome,
+    answer: &str,
+    turns: u32,
+    started: Instant,
+    is_silent: bool,
+) -> Value {
     let session = agent.session();
     let usage = session.total_usage();
     let subtype = match outcome {
+        Outcome::Done if is_silent => "error_empty_reply",
         Outcome::Done => "success",
         Outcome::Limit { .. } => "error_max_turns",
         _ => "error_during_execution",
@@ -203,7 +213,7 @@ fn result(agent: &Agent, outcome: &Outcome, answer: &str, turns: u32, started: I
     json!({
         "type": "result",
         "subtype": subtype,
-        "is_error": *outcome != Outcome::Done,
+        "is_error": *outcome != Outcome::Done || is_silent,
         "result": answer,
         "outcome": outcome,
         "num_turns": turns,

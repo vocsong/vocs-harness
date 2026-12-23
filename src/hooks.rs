@@ -301,6 +301,12 @@ pub fn problems(config: &BTreeMap<String, Vec<HookConfig>>, own: bool) -> Vec<St
                 } else if hook.command.trim().is_empty() {
                     problems.push(format!("a {event} hook has no command, so it does nothing"));
                 }
+                let is_known = |word: &&str| matches!(*word, "block" | "continue");
+                if let Some(other) = hook.on_failure.as_deref().filter(|word| !is_known(word)) {
+                    problems.push(format!(
+                        "a {event} hook lets everything go on when it fails, because `onFailure` is \"{other}\" and not \"block\""
+                    ));
+                }
                 let base = Base { cwd: PathBuf::new(), root: PathBuf::new() };
                 let rule = hook.condition.as_deref().map(|rule| Rule::parse(rule, &base));
                 if let Some(Err(problem)) = rule {
@@ -901,15 +907,17 @@ mod tests {
             "PreToolUse": [
                 {"matcher": "(?=x)", "hooks": [{"type": "http", "url": "http://x"}]},
                 {"matcher": "Bash", "hooks": [{"type": "command", "command": "x", "if": "Bash(ls"}]},
+                {"hooks": [{"type": "command", "command": "x", "onFailure": "deny"}]},
             ],
             "PreToolUsed": [],
         });
         let config: BTreeMap<String, Vec<HookConfig>> = serde_json::from_value(config).unwrap();
         let found = problems(&config, true);
-        assert_eq!(found.len(), 4, "{found:?}");
+        assert_eq!(found.len(), 5, "{found:?}");
         assert!(found[0].contains("(?=x)") && found[1].contains("\"http\""));
-        assert!(found[2].contains("runs for every call") && found[3].contains("PreToolUsed"));
-        assert_eq!(problems(&config, false).len(), 3);
+        assert!(found[2].contains("runs for every call") && found[3].contains("\"deny\""));
+        assert!(found[4].contains("PreToolUsed"));
+        assert_eq!(problems(&config, false).len(), 4);
     }
 
     #[test]
