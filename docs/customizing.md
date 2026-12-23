@@ -28,9 +28,24 @@ lets the agent write a first version.
 | `~/.vocs-harness/AGENTS.md` | for all your projects. If there is none, `~/.claude/CLAUDE.md` |
 | `AGENTS.md`, or else `CLAUDE.md` or `.claude/CLAUDE.md` | for the folder that it is in, and everything below |
 | `AGENTS.local.md`, or else `CLAUDE.local.md` | the same, but only for you. Leave it out of git |
+| `rules/*.md` in one of the [folders above](#where-the-files-are) | more of them, one file for each topic |
 
 The files from the root of the project down to the working folder are read at the start. Those of
 folders further down come in when the agent goes there.
+
+A file in `rules/` can be about some files only. It names them with `paths` and comes in when the
+agent reads or edits one of them:
+
+```markdown
+---
+paths: src/api/**/*.ts, tests/api/**
+---
+
+Every endpoint checks its input and has a test.
+```
+
+The patterns start from the folder that `.claude` or `.vocs-harness` is in. One without a slash, such
+as `*.md`, fits files in every folder.
 
 A line `@docs/style.md` includes another file. In a project that you do not trust, that only works for
 files of the project. `--no-instructions` leaves all of this out for one run.

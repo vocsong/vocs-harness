@@ -94,7 +94,7 @@ This example shows every setting. None of them is needed.
 | `shell` | the bash to use, if `vh` does not find it. PowerShell, zsh and others that know `-c` work as well, but with them [every command asks](permissions.md#commands) | bash; on Windows Git Bash, else PowerShell |
 | `tools` | the [tools](customizing.md#tools) to offer: names, `default` or `minimal` | all |
 | `env` | environment variables for commands | |
-| `compat.claude` | read skills, commands, agent types and CLAUDE.md from `.claude` folders | on |
+| `compat.claude` | read skills, commands, agent types, rules and CLAUDE.md from `.claude` folders | on |
 | `compat.claudeSettings` | also use the permission rules and hooks in Claude Code's own settings files | off |
 | `keys` | other [keys](usage.md#keys) | |
 | `bell` | ring the bell when the agent needs you and the terminal is not in front | on |
@@ -118,4 +118,4 @@ Commands that the agent runs get `VH=1`, so that your scripts can tell.
 `~/.vocs-harness` also has `sessions/`, `checkpoints/` (files as they were before the agent changed
 them, for 60 days), `logs/` (long output, up to 64 MB of each command, for 14 days), `docs/` (these
 pages, for the agent), `trust.json`, `history.jsonl` (your prompts) and, if you make them,
-`AGENTS.md`, `skills/`, `commands/`, `agents/` and `extensions/`.
+`AGENTS.md`, `rules/`, `skills/`, `commands/`, `agents/` and `extensions/`.

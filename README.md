@@ -4,7 +4,7 @@
 [pi](https://github.com/earendil-works/pi) and adds what makes
 [Claude Code](https://code.claude.com/docs) safe and capable: permissions, hooks, subagents, MCP
 servers and rewind. It is a single program, it works with Claude and a dozen other providers, and it
-reads the `CLAUDE.md` files, skills, commands and agents that you already have.
+reads the `CLAUDE.md` files, rules, skills, commands and agents that you already have.
 
 ## Quick start
 

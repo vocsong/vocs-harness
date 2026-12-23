@@ -274,7 +274,7 @@ fn wildcard(pattern: &str, text: &str) -> bool {
     rest.ends_with(last)
 }
 
-fn slashes(path: &Path) -> String {
+pub fn slashes(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
@@ -282,7 +282,7 @@ fn slashes(path: &Path) -> String {
 /// `//x` is absolute, `~/x` is in the home folder, `/x` starts at the settings' project, and
 /// anything else starts at the working folder. A name without a slash matches at any depth.
 /// `is_deep` is whether what is inside a folder counts as well.
-fn path_globs(spec: &str, base: &Base, is_deep: bool) -> Result<GlobSet, String> {
+pub fn path_globs(spec: &str, base: &Base, is_deep: bool) -> Result<GlobSet, String> {
     let spec = spec.replace('\\', "/");
     let (root, pattern) = if let Some(rest) = spec.strip_prefix("//") {
         let absolute = paths::resolve(Path::new("/"), &format!("/{}", literal_prefix(rest)));

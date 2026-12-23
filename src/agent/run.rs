@@ -10,6 +10,7 @@ use tokio_util::sync::CancellationToken;
 use super::{
     AgentEvent, Inner, Level, Outcome, RunHandle, State, Terms, UserInput,
     prompt::{self, Facts},
+    resources::Instructions,
 };
 use crate::{
     docs,
@@ -781,7 +782,8 @@ impl Inner {
         self.answer_all(calls, reason)
     }
 
-    /// Adds the instruction files of folders that the agent went into for the first time.
+    /// Adds the instruction files of folders that the agent went into for the first time, and those
+    /// about files like the ones that it works on.
     fn attach_instructions(&self, visited: &[std::path::PathBuf]) {
         if !self.shared.sources.instructions {
             return;
@@ -792,39 +794,43 @@ impl Inner {
             // The working directory and its parents were part of the first message.
             let mut dirs: Vec<_> = start
                 .ancestors()
-                .take_while(|dir| *dir != self.cwd)
+                .take_while(|dir| start.starts_with(&self.cwd) && *dir != self.cwd)
                 .map(ToOwned::to_owned)
                 .collect();
-            if !start.starts_with(&self.cwd) {
-                continue;
-            }
             dirs.reverse();
             for dir in dirs {
                 if !lock(&self.state).visited.insert(dir.clone()) {
                     continue;
                 }
-                let (files, warnings) = resources.instructions_in(&dir);
-                for warning in warnings {
+                let found = resources.instructions_in(&dir);
+                for warning in found.warnings {
                     self.notice(Level::Warning, warning);
                 }
-                for file in files {
-                    let text = prompt::instructions(&file);
-                    let head = text.lines().next().unwrap_or_default().to_owned();
-                    let known = lock(&self.session).context().messages.iter().any(|message| {
-                        matches!(message, Message::User { origin: Origin::Context, .. })
-                            && message.text().contains(&head)
-                    });
-                    if !known {
-                        self.record_message(Message::user_from(
-                            Origin::Context,
-                            format!(
-                                "These instructions apply to the files in {}.\n\n{text}",
-                                dir.display()
-                            ),
-                        ));
-                    }
+                for file in &found.files {
+                    self.attach(file, &format!("the files in {}", dir.display()));
+                }
+                lock(&self.state).scoped.extend(found.scoped);
+            }
+            let inner = lock(&self.state).scoped.clone();
+            for rule in resources.scoped.iter().chain(&inner).filter(|rule| rule.covers(path)) {
+                if lock(&self.state).visited.insert(rule.file.path.clone()) {
+                    self.attach(&rule.file, &format!("files that match {}", rule.paths));
                 }
             }
+        }
+    }
+
+    /// Adds instructions to the conversation, unless they are part of it already.
+    fn attach(&self, file: &Instructions, about: &str) {
+        let text = prompt::instructions(file);
+        let head = text.lines().next().unwrap_or_default();
+        let known = lock(&self.session).context().messages.iter().any(|message| {
+            matches!(message, Message::User { origin: Origin::Context, .. })
+                && message.text().contains(head)
+        });
+        if !known {
+            let text = format!("These instructions apply to {about}.\n\n{text}");
+            self.record_message(Message::user_from(Origin::Context, text));
         }
     }
 }

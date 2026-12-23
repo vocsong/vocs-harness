@@ -7,13 +7,18 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use globset::GlobSet;
+
 use super::{
     events::Terms,
     templates::{self, Part, Values},
 };
 use crate::{
     paths::{self, Home, PROJECT_DIR},
-    permissions::{Mode, rules::split_rules},
+    permissions::{
+        Mode,
+        rules::{Base, path_globs, slashes, split_rules},
+    },
     read,
     types::Effort,
     util::ellipsize,
@@ -24,6 +29,30 @@ use crate::{
 pub struct Instructions {
     pub path: PathBuf,
     pub text: String,
+}
+
+/// Instructions for some files only.
+#[derive(Debug, Clone)]
+pub struct Scoped {
+    pub file: Instructions,
+    /// The patterns for these files as somebody wrote them.
+    pub paths: String,
+    globs: Vec<GlobSet>,
+}
+
+impl Scoped {
+    pub fn covers(&self, path: &Path) -> bool {
+        let path = slashes(path);
+        self.globs.iter().any(|globs| globs.is_match(&path))
+    }
+}
+
+/// The instructions in one folder.
+#[derive(Debug, Default)]
+pub struct Found {
+    pub files: Vec<Instructions>,
+    pub scoped: Vec<Scoped>,
+    pub warnings: Vec<String>,
 }
 
 /// Where a file is from.
@@ -124,6 +153,8 @@ pub struct Facts {
 #[derive(Debug, Clone, Default)]
 pub struct Resources {
     pub instructions: Vec<Instructions>,
+    /// Those that wait until the agent works on a file that they are about.
+    pub scoped: Vec<Scoped>,
     pub skills: Vec<Skill>,
     pub commands: Vec<Command>,
     pub agents: Vec<AgentKind>,
@@ -209,18 +240,27 @@ impl Resources {
             let own = own.or_else(|| {
                 claude.then(|| reader.instructions(&user.join(".claude/CLAUDE.md"))).flatten()
             });
-            resources.instructions.extend(own);
+            reader.found.files.extend(own);
+            if claude {
+                reader.rules(&user.join(".claude/rules"), cwd);
+            }
+            reader.rules(&home.join("rules"), cwd);
+            resources.add(reader.found);
             for dir in &dirs {
-                let (found, warnings) = resources.instructions_in(dir);
-                resources.instructions.extend(found);
-                resources.warnings.extend(warnings);
+                resources.add(resources.instructions_in(dir));
             }
         }
         resources
     }
 
+    fn add(&mut self, found: Found) {
+        self.instructions.extend(found.files);
+        self.scoped.extend(found.scoped);
+        self.warnings.extend(found.warnings);
+    }
+
     /// The instruction files in one folder of the project, and what was left out of them.
-    pub fn instructions_in(&self, dir: &Path) -> (Vec<Instructions>, Vec<String>) {
+    pub fn instructions_in(&self, dir: &Path) -> Found {
         let (shared, local): (&[&str], &[&str]) = if self.sources.claude {
             (
                 &["AGENTS.md", "CLAUDE.md", ".claude/CLAUDE.md"],
@@ -229,12 +269,17 @@ impl Resources {
         } else {
             (&["AGENTS.md"], &["AGENTS.local.md"])
         };
-        let mut reader = Reader { fence: self.fence.as_deref(), warnings: Vec::new() };
+        let mut reader = Reader { fence: self.fence.as_deref(), ..Reader::default() };
         // They usually say the same, so one of each is enough.
-        let found = [shared, local]
-            .into_iter()
-            .filter_map(|names| names.iter().find_map(|name| reader.instructions(&dir.join(name))));
-        (found.collect(), reader.warnings)
+        for names in [shared, local] {
+            let file = names.iter().find_map(|name| reader.instructions(&dir.join(name)));
+            reader.found.files.extend(file);
+        }
+        if self.sources.claude {
+            reader.rules(&dir.join(".claude/rules"), dir);
+        }
+        reader.rules(&dir.join(PROJECT_DIR).join("rules"), dir);
+        reader.found
     }
 
     fn load_skills(&mut self, dir: &Path, origin: Origin) {
@@ -510,7 +555,9 @@ struct Reader<'a> {
     /// No file outside of this folder is read, also not through a link. Otherwise a project could
     /// put the user's private files in front of the model.
     fence: Option<&'a Path>,
-    warnings: Vec<String>,
+    /// Folders with rules, so that links cannot lead around in circles.
+    seen: Vec<PathBuf>,
+    found: Found,
 }
 
 impl Reader<'_> {
@@ -521,20 +568,67 @@ impl Reader<'_> {
         (!text.is_empty()).then(|| Instructions { path: path.to_owned(), text })
     }
 
+    /// Reads the files in a folder `rules`, also those in folders inside it. The patterns in them
+    /// start from `base`.
+    fn rules(&mut self, dir: &Path, base: &Path) {
+        let real = paths::real_path(dir);
+        if !dir.is_dir() || self.seen.contains(&real) || !self.may_read(dir) {
+            return;
+        }
+        self.seen.push(real);
+        for path in list(dir) {
+            if path.is_dir() {
+                self.rules(&path, base);
+                continue;
+            }
+            if path.extension().is_none_or(|extension| extension != "md") {
+                continue;
+            }
+            let Some(text) = self.read(&path) else { continue };
+            let (fields, body) = frontmatter(&text);
+            let text = self.include(body, dir, 0).trim().to_owned();
+            if text.is_empty() {
+                continue;
+            }
+            let Some(patterns) = fields.text("paths") else {
+                self.found.files.push(Instructions { path, text });
+                continue;
+            };
+            let start = Base { cwd: base.to_owned(), root: base.to_owned() };
+            let mut globs = Vec::new();
+            for pattern in items(patterns) {
+                match path_globs(pattern, &start, true) {
+                    Ok(glob) => globs.push(glob),
+                    Err(error) => {
+                        let file = paths::tilde(&path);
+                        self.found.warnings.push(format!("{file} fits fewer files: {error}."));
+                    }
+                }
+            }
+            let paths = patterns.to_owned();
+            self.found.scoped.push(Scoped { file: Instructions { path, text }, paths, globs });
+        }
+    }
+
     fn read(&mut self, path: &Path) -> Option<String> {
+        self.may_read(path).then(|| read::optional(path, &mut self.found.warnings)).flatten()
+    }
+
+    /// Whether a file or folder may be read. If it would have been there, the user hears about it.
+    fn may_read(&mut self, path: &Path) -> bool {
         let is_outside = |root: &Path| {
             paths::is_foreign(path, root) || !paths::is_inside(&paths::real_path(path), root)
         };
-        if self.fence.is_some_and(is_outside) {
-            if self.fence.is_some_and(|root| paths::is_foreign(path, root)) || path.exists() {
-                self.warnings.push(format!(
-                    "The project's instructions wanted to include {}. That is outside of the project, so it was left out. `vh trust` allows it.",
-                    paths::tilde(path)
-                ));
-            }
-            return None;
+        if !self.fence.is_some_and(is_outside) {
+            return true;
         }
-        read::optional(path, &mut self.warnings)
+        if self.fence.is_some_and(|root| paths::is_foreign(path, root)) || path.exists() {
+            self.found.warnings.push(format!(
+                "The project's instructions wanted to include {}. That is outside of the project, so it was left out. `vh trust` allows it.",
+                paths::tilde(path)
+            ));
+        }
+        false
     }
 
     /// Replaces lines that consist of `@path` with the content of that file.
@@ -564,6 +658,27 @@ fn list(dir: &Path) -> Vec<PathBuf> {
 fn heading(body: &str) -> String {
     let line = body.lines().map(|line| line.trim_start_matches('#').trim());
     ellipsize(line.into_iter().find(|line| !line.is_empty()).unwrap_or_default(), 80)
+}
+
+/// Splits a list at its commas, but not inside of quotes and brackets, as in `*.{ts,tsx}`.
+fn items(text: &str) -> Vec<&str> {
+    let (mut depth, mut quote, mut start) = (0_usize, None, 0);
+    let mut found = Vec::new();
+    for (at, c) in text.char_indices() {
+        match c {
+            _ if quote.is_some() => quote = quote.filter(|quote| *quote != c),
+            '"' | '\'' => quote = Some(c),
+            '{' | '(' | '[' => depth += 1,
+            '}' | ')' | ']' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                found.push(&text[start..at]);
+                start = at + 1;
+            }
+            _ => {}
+        }
+    }
+    found.push(&text[start..]);
+    found.into_iter().map(str::trim).filter(|item| !item.is_empty()).collect()
 }
 
 /// Splits a list of names.
@@ -659,9 +774,7 @@ fn frontmatter(text: &str) -> (Fields, &str) {
         // A hint like `[file] [format]` only looks like a list.
         let list = value.strip_prefix('[').and_then(|list| list.strip_suffix(']'));
         let value = match list.filter(|_| name != "argument-hint") {
-            Some(list) => {
-                list.split(',').map(|item| plain(item.trim())).collect::<Vec<_>>().join(", ")
-            }
+            Some(list) => items(list).into_iter().map(plain).collect::<Vec<_>>().join(", "),
             None => value,
         };
         fields.insert(name.clone(), value);
@@ -913,6 +1026,49 @@ mod tests {
     }
 
     #[test]
+    fn rules_are_for_all_files_or_for_some() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home(dir.path().join("home"));
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(project.join(".git")).unwrap();
+        write(&home.0, "rules/mine.md", "Mine.");
+        write(&project, "AGENTS.md", "Top.");
+        write(&project, ".vocs-harness/rules/style.md", "Style.\n@../../more.md");
+        write(&project, "more.md", "More.");
+        write(&project, ".vocs-harness/rules/notes.txt", "No rule.");
+        let fits = |paths: &str, yes: &[&str], no: &[&str]| {
+            write(&project, ".vocs-harness/rules/api/x.md", &format!("---\n{paths}\n---\nScoped."));
+            let sources = Sources { instructions: true, ..Sources::default() };
+            let resources = Resources::load(&home, &project, sources);
+            assert_eq!(resources.warnings, Vec::<String>::new());
+            let texts: Vec<&str> = resources.instructions.iter().map(|i| i.text.as_str()).collect();
+            assert_eq!(texts, ["Mine.", "Top.", "Style.\nMore."]);
+            let [rule] = &resources.scoped[..] else { panic!("{:?}", resources.scoped) };
+            assert_eq!(rule.file.text, "Scoped.");
+            for path in yes {
+                assert!(rule.covers(&project.join(path)), "{paths}: {path}");
+            }
+            for path in no {
+                assert!(!rule.covers(&project.join(path)), "{paths}: {path}");
+            }
+        };
+        // The examples of Claude Code's documentation.
+        fits("paths:\n  - \"src/api/**/*.ts\"", &["src/api/a.ts", "src/api/b/c.ts"], &["src/a.ts"]);
+        fits("paths: '**/*.ts'", &["a.ts", "b/c/d.ts"], &["a.tsx"]);
+        fits("paths: src/**/*", &["src/a", "src/b/c.d"], &["a", "lib/src/b"]);
+        fits("paths: \"*.md\"", &["a.md", "docs/b.md"], &["a.txt"]);
+        fits("paths: /*.md", &["a.md"], &["docs/b.md"]);
+        fits("paths: src/components/*.tsx", &["src/components/a.tsx"], &["src/components/b/a.tsx"]);
+        let several =
+            "paths:\n  - \"src/**/*.{ts,tsx}\"\n  - \"lib/**/*.ts\"\n  - \"tests/**/*.test.ts\"";
+        let yes = ["src/a.ts", "src/b/c.tsx", "lib/x.ts", "tests/y.test.ts"];
+        fits(several, &yes, &["lib/x.tsx", "tests/y.ts"]);
+        fits("paths: [\"src/**/*.{ts,tsx}\", 'lib/**/*.ts']", &yes[..3], &["lib/x.tsx"]);
+        fits("paths: src/**/*.{ts,tsx}, lib/**/*.ts", &yes[..3], &["lib/x.tsx"]);
+        fits("paths: src/api", &["src/api/a.ts"], &["src/apis/a.ts"]);
+    }
+
+    #[test]
     fn a_project_cannot_include_files_from_elsewhere_without_trust() {
         let dir = tempfile::tempdir().unwrap();
         let home = Home(dir.path().join("home"));
@@ -956,8 +1112,22 @@ mod tests {
         std::fs::create_dir_all(project.join(".git")).unwrap();
         write(dir.path(), "private", "secret");
         std::os::unix::fs::symlink(dir.path().join("private"), project.join("AGENTS.md")).unwrap();
-        let sources = Sources { instructions: true, ..Sources::default() };
-        let resources = Resources::load(&Home(dir.path().join("home")), &project, sources);
+        let mut sources = Sources { instructions: true, ..Sources::default() };
+        let home = Home(dir.path().join("home"));
+        let resources = Resources::load(&home, &project, sources);
         assert!(resources.instructions.is_empty() && resources.warnings.len() == 1);
+
+        // The same goes for a whole folder of rules, and one can also lead back to itself.
+        std::fs::remove_file(project.join("AGENTS.md")).unwrap();
+        write(dir.path(), "shared/a.md", "shared");
+        write(&project, ".vocs-harness/rules/own.md", "own");
+        let rules = project.join(".vocs-harness/rules");
+        std::os::unix::fs::symlink(dir.path().join("shared"), rules.join("shared")).unwrap();
+        std::os::unix::fs::symlink(&rules, rules.join("again")).unwrap();
+        let resources = Resources::load(&home, &project, sources);
+        assert_eq!((resources.instructions.len(), resources.warnings.len()), (1, 1));
+        sources.trusted = true;
+        let resources = Resources::load(&home, &project, sources);
+        assert_eq!((resources.instructions.len(), resources.warnings.len()), (2, 0));
     }
 }

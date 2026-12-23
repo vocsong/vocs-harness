@@ -35,7 +35,7 @@ pub use self::events::{
 };
 pub use self::history::past;
 use self::{
-    resources::{AgentKind, Draft, Resources, Sources},
+    resources::{AgentKind, Draft, Resources, Scoped, Sources},
     templates::Part,
 };
 use crate::{
@@ -177,8 +177,10 @@ struct State {
     is_urgent: bool,
     ended_jobs: Vec<Arc<Job>>,
     run: Option<RunHandle>,
-    /// Folders whose instruction files were looked for already.
+    /// Folders whose instruction files were looked for already, and files that came in from there.
     visited: HashSet<PathBuf>,
+    /// Instructions from these folders that are only about some files.
+    scoped: Vec<Scoped>,
     failed_compactions: u32,
     /// Whether the last request gave a reply that is part of the conversation.
     has_reply: bool,
@@ -1368,7 +1370,9 @@ impl Inner {
 
     /// Forgets what only made sense in the previous context.
     fn new_context_state(&self) {
-        lock(&self.state).visited.clear();
+        let mut state = lock(&self.state);
+        state.visited.clear();
+        state.scoped.clear();
     }
 
     /// Prepares a session that was just created or opened.

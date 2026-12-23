@@ -870,6 +870,34 @@ async fn instructions_are_found_where_the_work_is() {
 }
 
 #[tokio::test]
+async fn rules_for_some_files_come_in_when_the_work_is_about_them() {
+    let read = |path: &str| Reply::new([call("read", json!({"path": path}))]);
+    let world = World::new([
+        read("a.txt"),
+        read("src/b.rs"),
+        read("src/c.rs"),
+        read("lib/d.rs"),
+        Reply::text("ok"),
+    ])
+    .await;
+    world.write(".vocs-harness/rules/all.md", "For all of them.");
+    world.write(".vocs-harness/rules/rust.md", "---\npaths: src/**/*.rs\n---\nOnly for src.");
+    world.write("lib/.vocs-harness/rules/x.md", "---\npaths: \"*.rs\"\n---\nOnly for lib.");
+    for file in ["a.txt", "src/b.rs", "src/c.rs", "lib/d.rs"] {
+        world.write(file, "x");
+    }
+    let agent = world.agent().await;
+    agent.prompt("go").await;
+    let calls = world.api.calls();
+    let seen = |at: usize, text: &str| calls[at].transcript().matches(text).count();
+    assert_eq!((seen(0, "For all of them."), seen(1, "Only for src.")), (1, 0));
+    assert_eq!((seen(2, "Only for src."), seen(3, "Only for src.")), (1, 1));
+    assert_eq!((seen(3, "Only for lib."), seen(4, "Only for lib.")), (0, 1));
+    assert!(calls[2].transcript().contains("apply to files that match src/**/*.rs."));
+    world.check_history();
+}
+
+#[tokio::test]
 async fn a_failing_api_ends_the_run_with_its_message() {
     let world = World::new([
         Reply::error(401, "authentication_error", "invalid x-api-key"),
