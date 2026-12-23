@@ -52,7 +52,10 @@ The session ends when you close standard input or send `shutdown`.
 
 ## Commands
 
-A command is an object with a `type`, and an `id` if you want to recognize the response.
+A command is an object with a `type`, and an `id` if you want to recognize the response. You can send
+the next one before that comes: they take effect in the order in which you send them. `answer` and
+`abort` count at once, and `bash`, `compact`, `reload` and a `/name` that runs something do not hold up
+what comes after them.
 
 ### Messages to the agent
 
