@@ -7,7 +7,7 @@ use std::{path::Path, time::Duration};
 
 use super::resources::{Instructions, Resources, Skill};
 use crate::{
-    docs,
+    docs, git,
     proc::{self, Rest, Shell},
     util::{ellipsize, plural},
 };
@@ -64,13 +64,10 @@ async fn environment(facts: &Facts<'_>) -> String {
         "linux" => "Linux",
         other => other,
     };
-    let shell = match (facts.shell.is_posix(), cfg!(windows)) {
-        (true, true) => {
-            "bash (Git for Windows). Write Unix commands and paths; C:/dir and /c/dir both work"
-        }
-        (true, false) => "bash",
-        (false, _) => "PowerShell",
-    };
+    let mut shell = facts.shell.name();
+    if facts.shell.is_posix() && cfg!(windows) {
+        shell += " (Git for Windows). Write Unix commands and paths; C:/dir and /c/dir both work";
+    }
     let mut lines = vec![format!("Working directory: {}", facts.cwd.display())];
     for dir in facts.extra_dirs {
         lines.push(format!("Also open: {}", dir.display()));
@@ -101,10 +98,19 @@ async fn git_state(cwd: &Path) -> String {
     // Do not take a lock that could disturb a git command that the user runs.
     command.env("GIT_OPTIONAL_LOCKS", "0");
     let result = proc::capture(command, None, Duration::from_secs(3), Rest::Stop).await;
-    let Some(status) = result.ok().filter(|result| result.code == Some(0)) else {
-        return "not a repository".into();
+    let status = match result {
+        Ok(result) if result.code == Some(0) => result.stdout,
+        // Git can be missing, or slow in a large repository. The files still tell the branch.
+        failed => {
+            let Some(head) = git::branch(cwd) else { return "not a repository".into() };
+            let why = failed.map_or_else(
+                |error| error.to_string(),
+                |result| result.stderr.lines().next().unwrap_or("it gives no reason").to_owned(),
+            );
+            return format!("{head} is checked out, but `git status` failed ({why})");
+        }
     };
-    let mut lines = status.stdout.lines();
+    let mut lines = status.lines();
     let head = lines.next().unwrap_or("").trim_start_matches("## ");
     let head = head.trim_start_matches("No commits yet on ");
     let branch = head.split("...").next().unwrap_or(head);
@@ -191,6 +197,18 @@ mod tests {
         assert!(text.contains("- one: about one") && !text.contains("two"));
         assert!(text.contains("runs you: manual (acp.md, customizing.md, "), "{text}");
         assert!(!text.contains("<agent_types>") && text.ends_with("<extra/>"));
+    }
+
+    #[tokio::test]
+    async fn a_failing_git_does_not_hide_the_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut init = std::process::Command::new("git");
+        init.args(["init", "-q", "-b", "main"]).current_dir(dir.path());
+        assert!(init.output().unwrap().status.success());
+        std::fs::write(dir.path().join(".git/index"), "no index").unwrap();
+        let state = git_state(dir.path()).await;
+        let expected = "main is checked out, but `git status` failed (";
+        assert!(state.starts_with(expected), "{state}");
     }
 
     #[test]

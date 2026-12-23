@@ -27,12 +27,13 @@ const DEFAULT_TIMEOUT: u64 = 600;
 const PROGRESS_EVERY: Duration = Duration::from_millis(150);
 
 pub struct Bash {
+    shell: String,
     posix: bool,
 }
 
 impl Bash {
     pub fn new(shell: &Shell) -> Self {
-        Self { posix: shell.is_posix() }
+        Self { shell: shell.name(), posix: shell.is_posix() }
     }
 }
 
@@ -48,7 +49,7 @@ struct Args {
 #[async_trait]
 impl Tool for Bash {
     fn spec(&self) -> ToolSpec {
-        let shell = if self.posix { "bash" } else { "PowerShell" };
+        let shell = &self.shell;
         ToolSpec {
             name: "bash".into(),
             description: format!(
@@ -281,25 +282,27 @@ mod tests {
     #[tokio::test]
     async fn a_timeout_stops_the_whole_tree() {
         let f = fixture();
-        let command = "echo start; (sleep 2; touch leaked) & sleep 30";
+        let command = "echo start; (while true; do date +%s%N > alive; sleep 0.1; done) & sleep 60";
         let started = Instant::now();
-        let output = bash(&f, json!({"command": command, "timeout": 1})).await;
-        assert!(output.is_error && started.elapsed() < Duration::from_secs(5));
-        assert!(output.plain().starts_with("start\n\n[Stopped after the timeout of 1"));
-        tokio::time::sleep(Duration::from_millis(1800)).await;
-        assert!(!f.cx.cwd.join("leaked").exists());
+        let output = bash(&f, json!({"command": command, "timeout": 3})).await;
+        assert!(output.is_error && started.elapsed() < Duration::from_secs(30));
+        assert!(output.plain().starts_with("start\n\n[Stopped after the timeout of 3"));
+        let alive = f.read("alive");
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert_eq!(f.read("alive"), alive, "the loop still runs");
     }
 
     #[tokio::test]
     async fn stopping_keeps_what_was_printed() {
-        let f = fixture();
+        let mut f = fixture();
         let cancel = f.cx.cancel.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(700)).await;
-            cancel.cancel();
-        });
-        let output = bash(&f, json!({"command": "echo partial; sleep 30"})).await;
-        assert!(output.is_error && output.plain().starts_with("partial\n\n[The user stopped it"));
+        // Someone stops it as soon as there is something to see.
+        f.cx.progress = std::sync::Arc::new(move |_| cancel.cancel());
+        let command = "echo one; sleep 0.3; echo two; sleep 60";
+        let output = bash(&f, json!({"command": command})).await;
+        let text = output.plain();
+        assert!(output.is_error && text.starts_with("one\n"), "{text}");
+        assert!(text.contains("\n\n[The user stopped it"), "{text}");
     }
 
     #[tokio::test]

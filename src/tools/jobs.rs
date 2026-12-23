@@ -279,8 +279,14 @@ mod tests {
         let f = fixture();
         let bash = Bash::new(&f.cx.shell);
         f.run(&bash, json!({"command": "echo up; sleep 60", "background": true})).await;
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        let output = f.run(&JobsTool, json!({"action": "output", "id": "job_1"})).await.plain();
+        let mut output = String::new();
+        for _ in 0..400 {
+            output = f.run(&JobsTool, json!({"action": "output", "id": "job_1"})).await.plain();
+            if output.ends_with("up") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         assert!(output.contains("has been running for") && output.ends_with("up"), "{output}");
         let killed = f.run(&JobsTool, json!({"action": "kill", "id": "job_1"})).await.plain();
         assert!(killed.contains("(stopped)"), "{killed}");

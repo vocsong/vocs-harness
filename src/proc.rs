@@ -13,6 +13,9 @@ use tokio::{process::Command, sync::mpsc};
 
 use crate::util::random_id;
 
+/// Holds a script on its way to bash.
+const SCRIPT: &str = "VH_SCRIPT";
+
 /// How long to wait for the rest of the output after a process has ended.
 const DRAIN: Duration = Duration::from_secs(2);
 
@@ -24,22 +27,28 @@ pub struct Shell {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShellKind {
-    /// bash, or another shell with its syntax.
+    /// bash, or a plain `sh`.
     Posix,
     PowerShell,
+    /// Another one that takes a script with `-c`, such as zsh or fish.
+    Other,
 }
 
 impl Shell {
     /// Uses the configured shell, or looks for one.
     pub fn find(configured: Option<&str>) -> Self {
         if let Some(program) = configured {
-            let name = program.to_ascii_lowercase();
-            let kind = if name.contains("powershell") || name.contains("pwsh") {
-                ShellKind::PowerShell
-            } else {
-                ShellKind::Posix
+            let shell = Self { program: program.into(), kind: ShellKind::Other };
+            let name = shell.file_stem();
+            let kind = match &*name {
+                "sh" | "dash" | "ash" => ShellKind::Posix,
+                name if name.starts_with("bash") => ShellKind::Posix,
+                name if name.contains("powershell") || name.contains("pwsh") => {
+                    ShellKind::PowerShell
+                }
+                _ => ShellKind::Other,
             };
-            return Self { program: program.into(), kind };
+            return Self { kind, ..shell };
         }
         let posix = |program: PathBuf| Self { program, kind: ShellKind::Posix };
         if !cfg!(windows) {
@@ -78,21 +87,41 @@ impl Shell {
         self.kind == ShellKind::Posix
     }
 
+    fn file_stem(&self) -> String {
+        let stem = self.program.file_stem().unwrap_or(self.program.as_os_str());
+        stem.to_string_lossy().to_ascii_lowercase()
+    }
+
+    /// What people call it.
+    pub fn name(&self) -> String {
+        match self.kind {
+            ShellKind::Posix => "bash".into(),
+            ShellKind::PowerShell => "PowerShell".into(),
+            ShellKind::Other => self.file_stem(),
+        }
+    }
+
     /// A command that runs `script` in this shell.
     pub fn command(&self, script: &str) -> std::io::Result<Command> {
         let mut command = Command::new(&self.program);
         match self.kind {
-            ShellKind::Posix => {
-                // Windows limits a command line to 32 KiB.
-                if cfg!(windows) && script.len() > 16_000 {
+            // On Windows, bash takes its command line apart by its own rules: of two backslashes it
+            // makes one, and without quotes around it, a script ends with its first line.
+            ShellKind::Posix if cfg!(windows) => {
+                // One variable has room for 32 KiB.
+                if script.len() > 16_000 {
                     let path = std::env::temp_dir().join(format!("vh-{}.sh", random_id(12)));
                     // The script removes itself: bash has read it in full by the time it runs `rm`.
                     let name = path.to_string_lossy().replace('\\', "/");
                     std::fs::write(&path, format!("{{ rm -f '{name}'\n{script}\n}}\n"))?;
                     command.arg(path);
                 } else {
-                    command.arg("-c").arg(script);
+                    command.env(SCRIPT, script);
+                    command.arg("-c").arg(format!("eval \"unset {SCRIPT}; ${SCRIPT}\""));
                 }
+            }
+            ShellKind::Posix | ShellKind::Other => {
+                command.arg("-c").arg(script);
             }
             ShellKind::PowerShell => {
                 command.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"]);
@@ -366,6 +395,55 @@ mod tests {
         assert_eq!((code, out.as_str()), (Some(4), "40000\n"));
     }
 
+    /// What is checked has to be what runs.
+    #[tokio::test]
+    async fn scripts_arrive_as_they_are() {
+        for (script, expected) in [
+            ("echo${IFS}a\necho${IFS}b", "a\nb\n"),
+            ("echo${IFS}'*' '~' '{a,b}' '@x'", "* ~ {a,b} @x\n"),
+            (r"echo \\\; echo b", "\\; echo b\n"),
+            (r#"echo '\\' '\"' '\\\\server'"#, "\\\\ \\\" \\\\\\\\server\n"),
+            ("echo ä漢 '\"\"' \"a\nb\"", "ä漢 \"\" a\nb\n"),
+            ("# only a comment\necho \"[$VH_SCRIPT]\"; env | grep -c VH_SCRIPT", "[]\n0\n"),
+            ("cat <<'X'\n$a \\\\ `b`\nX", "$a \\\\ `b`\n"),
+        ] {
+            assert_eq!(run(script).await.1, expected, "{script}");
+        }
+        // A few hundred lines from the characters that somebody gives a meaning to, in one go.
+        let mut seed = 7_u32;
+        let mut random = |limit: usize| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (seed >> 16) as usize % limit
+        };
+        let signs: Vec<char> =
+            r#"\\\""'*?[]{}~@$`^%!&|<>()# ab"#.chars().chain(['\t', 'ß']).collect();
+        let lines: Vec<String> = (0..300)
+            .map(|_| (0..1 + random(14)).map(|_| signs[random(signs.len())]).collect())
+            .collect();
+        for part in lines.chunks(60) {
+            let quoted = part.iter().map(|line| format!("'{}'", line.replace('\'', r"'\''")));
+            let script = format!("printf '%s\\n' {}", quoted.collect::<Vec<_>>().join(" "));
+            assert_eq!(run(&script).await.1, part.join("\n") + "\n");
+        }
+    }
+
+    #[test]
+    fn knows_shells_by_their_names() {
+        for (program, kind, name) in [
+            ("/usr/local/bin/bash", ShellKind::Posix, "bash"),
+            ("bash-5.2", ShellKind::Posix, "bash"),
+            ("C:/msys64/usr/bin/Bash.EXE", ShellKind::Posix, "bash"),
+            ("/bin/sh", ShellKind::Posix, "bash"),
+            ("pwsh", ShellKind::PowerShell, "PowerShell"),
+            ("powershell.exe", ShellKind::PowerShell, "PowerShell"),
+            ("/bin/zsh", ShellKind::Other, "zsh"),
+            ("/home/bash/bin/fish", ShellKind::Other, "fish"),
+        ] {
+            let shell = Shell::find(Some(program));
+            assert_eq!((shell.kind, &*shell.name()), (kind, name), "{program}");
+        }
+    }
+
     #[tokio::test]
     async fn does_not_wait_for_processes_left_behind() {
         let start = Instant::now();
@@ -390,17 +468,23 @@ mod tests {
 
     #[tokio::test]
     async fn the_rest_can_go_on() {
-        let dir = tempfile::tempdir().unwrap();
         for (rest, goes_on) in [(Rest::Keep, true), (Rest::Stop, false)] {
-            let script = "(sleep 1; echo x > late) > /dev/null 2>&1 & echo now";
-            let mut command = Shell::find(None).command(script).unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let late = dir.path().join("late");
+            let wait = "for i in $(seq 200); do [ -e go ] && break; sleep 0.1; done";
+            let script = format!("({wait}; echo x > late) > /dev/null 2>&1 & echo now");
+            let mut command = Shell::find(None).command(&script).unwrap();
             command.current_dir(dir.path());
-            let started = Instant::now();
-            let got = capture(command, None, Duration::from_secs(20), rest).await.unwrap();
+            let got = capture(command, None, Duration::from_secs(60), rest).await.unwrap();
             assert_eq!(got.stdout.trim(), "now");
-            assert!(started.elapsed() < Duration::from_millis(900));
-            tokio::time::sleep(Duration::from_millis(1500)).await;
-            assert_eq!(std::fs::remove_file(dir.path().join("late")).is_ok(), goes_on);
+            assert!(!late.exists(), "it waited for the rest");
+            std::fs::write(dir.path().join("go"), "").unwrap();
+            let started = Instant::now();
+            let patience = Duration::from_secs(if goes_on { 20 } else { 1 });
+            while !late.exists() && started.elapsed() < patience {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert_eq!(late.exists(), goes_on);
         }
     }
 

@@ -10,7 +10,7 @@ use crate::{
     agent::resources::{Resources, Sources},
     config::{self, Settings, Trust},
     paths::{self, Home},
-    proc::{Shell, which},
+    proc::{Shell, ShellKind, which},
     provider::{
         Registry, anthropic,
         catalog::{DEFAULT_MODEL, Model},
@@ -306,9 +306,13 @@ pub fn doctor() -> anyhow::Result<u8> {
     line(
         found,
         "shell",
-        match (found, shell.is_posix()) {
-            (true, true) => shell.program.display().to_string(),
-            (true, false) => {
+        match (found, shell.kind) {
+            (true, ShellKind::Posix) => shell.program.display().to_string(),
+            (true, _) if settings.shell.is_some() => format!(
+                "{} (every command asks first, because vh only understands those for bash)",
+                shell.program.display()
+            ),
+            (true, _) => {
                 format!("{} (no bash found; Git for Windows has one)", shell.program.display())
             }
             (false, _) => format!("{} was not found", shell.program.display()),
