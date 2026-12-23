@@ -789,16 +789,13 @@ async fn a_client_is_heard_at_any_time() {
 
     for (command, file) in [("compact", "compact.txt"), ("new_session", "start.txt")] {
         client.send(json!({"type": command, "id": command})).await;
-        let began = std::time::Instant::now();
-        while !world.path(file).exists() {
-            assert!(began.elapsed() < PATIENCE, "the hook for {command} did not start");
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
+        appears(&world.path(file)).await;
         client.call(json!({"type": "abort"})).await.unwrap();
         client.until(|line| line["type"] == "response" && line["id"] == command).await;
     }
     std::fs::remove_file(world.path("start.txt")).unwrap();
     client.send(json!({"type": "new_session"})).await;
+    appears(&world.path("start.txt")).await;
     client.send(json!({"type": "shutdown", "id": "end"})).await;
     client.until(|line| line["type"] == "response" && line["id"] == "end").await;
     let ended = tokio::time::timeout(PATIENCE, client.child.wait()).await;

@@ -187,6 +187,8 @@ async fn what_the_user_wrote_between_two_days_is_not_replaced() {
     assert_eq!(agent.prompt("go on").await, Outcome::Done);
     let refused = world.input(3);
     assert_eq!(refused.matches("changed on disk since you last saw it").count(), 2, "{refused}");
+    let found = world.input(4);
+    assert!(found.contains("one\nof the user") && found.contains("agent\nand the user"), "{found}");
     // After another look, it knows what it does.
     assert_eq!(world.read("read.txt").as_deref(), Some("agent\n"));
     assert_eq!(world.read("own.txt").as_deref(), Some("agent 2\n"));
