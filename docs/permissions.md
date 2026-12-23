@@ -146,15 +146,15 @@ project:
 
 - hooks, MCP servers and extensions
 - `allow` rules, more folders, another mode, model, shell, provider or environment
-- `allowed-tools` in [commands and skills](customizing.md#fields), and `acceptEdits` in types of
-  subagents
+- `allowed-tools`, `model` and `effort` in [commands and skills](customizing.md#fields), and `model`,
+  `effort` and `acceptEdits` in types of subagents
 - git settings of the repository that name programs or lead to other computers
 
 `vh` asks when a project has something like that, and shows what it is. You can also decide with:
 
 ```sh
 vh trust              # shows it, asks, and trusts this folder and everything in it
-vh trust --yes        # does not ask
+vh trust --yes        # does not ask, for scripts
 vh trust --revoke
 vh trust --list
 vh --trust            # just this once

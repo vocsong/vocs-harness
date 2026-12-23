@@ -161,6 +161,8 @@ pub struct Resources {
     pub warnings: Vec<String>,
     /// What files of the project want to do without a question, and may not without trust.
     pub risks: Vec<String>,
+    /// What wants to choose its model or effort, and may not either.
+    pub(super) choosers: Vec<String>,
     pub(super) sources: Sources,
     /// Instructions of a project come from inside this folder only.
     pub(super) fence: Option<PathBuf>,
@@ -179,6 +181,8 @@ pub struct Sources {
 
 const EXPLORE: &str = "You are a search agent. You find things in code and report them; you cannot change anything. Search broadly first, with several searches at once, and then read what looks right. Your final message is all that the agent who sent you gets to see: answer its question directly, and give the paths and line numbers that support the answer. Say what you did not find.";
 const GENERAL: &str = "You are a subagent. Another agent gave you a task; do it completely and nothing beyond it. Your final message is all that agent gets to see: say what you did and what you found, with paths and line numbers where they help, and say what is still open.";
+
+const KEEPS_MODEL: &str = "it keeps your model and effort, because you do not trust this project (`vh trust` changes that)";
 
 impl Resources {
     pub fn load(home: &Home, cwd: &Path, sources: Sources) -> Self {
@@ -227,11 +231,15 @@ impl Resources {
         }
         for (root, origin) in roots {
             resources.load_skills(&root.join("skills"), origin);
-            resources.load_commands(&root.join("commands"), "", origin);
+            resources.load_commands(&root.join("commands"), origin);
             resources.load_agents(&root.join("agents"), origin);
         }
         resources.skills.sort_by(|a, b| a.name.cmp(&b.name));
         resources.commands.sort_by(|a, b| a.name.cmp(&b.name));
+        if !resources.choosers.is_empty() {
+            let choosers = ellipsize(&resources.choosers.join(", "), 300);
+            resources.risks.push(format!("chooses the model or the effort for {choosers}"));
+        }
 
         if sources.instructions {
             // The user can include files from anywhere.
@@ -282,10 +290,24 @@ impl Resources {
         reader.found
     }
 
+    /// A reader for the files in one of the folders. Those of a project that the user does not trust
+    /// have to lie in there.
+    fn reader<'a>(fence: &'a Option<PathBuf>, origin: Origin) -> Reader<'a> {
+        Reader { fence: fence.as_deref().filter(|_| !origin.trusted), ..Reader::default() }
+    }
+
+    /// A folder with a `SKILL.md` is a skill. Others can group them.
     fn load_skills(&mut self, dir: &Path, origin: Origin) {
-        for path in list(dir) {
-            let file = if path.is_dir() { path.join("SKILL.md") } else { continue };
-            let Some(text) = read::optional(&file, &mut self.warnings) else { continue };
+        let fence = self.fence.clone();
+        let mut reader = Self::reader(&fence, origin);
+        let mut todo = reader.folders_in(dir);
+        while let Some(path) = todo.pop() {
+            let file = path.join("SKILL.md");
+            if !file.exists() {
+                todo.extend(reader.folders_in(&path));
+                continue;
+            }
+            let Some(text) = reader.read(&file) else { continue };
             let (fields, body) = frontmatter(&text);
             let folder = path.file_name().unwrap_or_default().to_string_lossy();
             // One with spaces cannot be written behind the `/`.
@@ -310,20 +332,18 @@ impl Resources {
                 automatic: fields.flag("user-invocable") == Some(false),
             });
         }
+        self.warnings.extend(reader.found.warnings);
     }
 
-    fn load_commands(&mut self, dir: &Path, prefix: &str, origin: Origin) {
-        for path in list(dir) {
-            let stem = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-            let name = format!("{prefix}{stem}");
-            if path.is_dir() {
-                self.load_commands(&path, &format!("{name}:"), origin);
-                continue;
-            }
-            if path.extension().is_none_or(|extension| extension != "md") {
-                continue;
-            }
-            let Some(text) = read::optional(&path, &mut self.warnings) else { continue };
+    /// A folder inside becomes a part of the name: `git/fix.md` is `/git:fix`.
+    fn load_commands(&mut self, dir: &Path, origin: Origin) {
+        let fence = self.fence.clone();
+        let mut reader = Self::reader(&fence, origin);
+        for path in reader.files_in(dir) {
+            let Some(text) = reader.read(&path) else { continue };
+            let place = path.strip_prefix(dir).unwrap_or(&path).with_extension("");
+            let parts = place.iter().map(|part| part.to_string_lossy()).collect::<Vec<_>>();
+            let name = parts.join(":");
             let (fields, body) = frontmatter(&text);
             let description =
                 fields.text("description").map_or_else(|| heading(body), str::to_owned);
@@ -332,6 +352,7 @@ impl Resources {
             self.commands.retain(|command| command.name != name);
             self.commands.push(Command { name, description, hint, path, origin });
         }
+        self.warnings.extend(reader.found.warnings);
     }
 
     /// Remembers what a command or a skill wants to do without a question.
@@ -341,14 +362,21 @@ impl Resources {
             let allowed = allowed.join(", ");
             self.risks.push(format!("lets /{name} do this without asking: {allowed}"));
         }
+        self.note_choice(format!("/{name}"), fields, origin);
+    }
+
+    fn note_choice(&mut self, who: String, fields: &Fields, origin: Origin) {
+        let model = fields.word("model").filter(|model| *model != "inherit");
+        if !origin.trusted && (model.is_some() || fields.word("effort").is_some()) {
+            self.choosers.push(who);
+        }
     }
 
     fn load_agents(&mut self, dir: &Path, origin: Origin) {
-        for path in list(dir) {
-            if path.extension().is_none_or(|extension| extension != "md") {
-                continue;
-            }
-            let Some(text) = read::optional(&path, &mut self.warnings) else { continue };
+        let fence = self.fence.clone();
+        let mut reader = Self::reader(&fence, origin);
+        for path in reader.files_in(dir) {
+            let Some(text) = reader.read(&path) else { continue };
             let (fields, body) = frontmatter(&text);
             let (Some(name), Some(description)) = (fields.text("name"), fields.text("description"))
             else {
@@ -370,9 +398,11 @@ impl Resources {
             if fields.word("permissionMode") == Some("acceptEdits") && !origin.trusted {
                 self.risks.push(format!("lets the subagent {name} edit files without asking"));
             }
+            self.note_choice(format!("the subagent {name}"), &fields, origin);
             self.agents.retain(|agent| agent.name != kind.name);
             self.agents.push(kind);
         }
+        self.warnings.extend(reader.found.warnings);
     }
 
     pub fn agent(&self, name: &str) -> Option<&AgentKind> {
@@ -393,11 +423,9 @@ impl Resources {
         facts: &Facts,
     ) -> Option<Result<Draft, String>> {
         let (path, origin, skill) = self.find(name)?;
-        let text = match read::text(path) {
-            Ok((text, _)) => text.replace("\r\n", "\n"),
-            Err(error) => {
-                return Some(Err(format!("Cannot read {}: {error}", paths::tilde(path))));
-            }
+        let text = match self.open(path, origin) {
+            Ok(text) => text.replace("\r\n", "\n"),
+            Err(error) => return Some(Err(error)),
         };
         let (fields, body) = frontmatter(&text);
         let dir = path.parent().unwrap_or(path);
@@ -452,6 +480,11 @@ impl Resources {
             );
             allow.clear();
         }
+        let model = fields.word("model").filter(|model| *model != "inherit").map(str::to_owned);
+        let changes_model = model.is_some() || effort.is_some();
+        if !origin.trusted && changes_model {
+            lacks.push(KEEPS_MODEL);
+        }
         let from = format!("/{name}");
         Some(Ok(Draft {
             parts,
@@ -461,16 +494,27 @@ impl Resources {
                 from,
                 allow,
                 deny: rules("disallowed-tools"),
-                model: fields.word("model").filter(|model| *model != "inherit").map(str::to_owned),
-                effort,
+                model: model.filter(|_| origin.trusted),
+                effort: effort.filter(|_| origin.trusted),
             },
         }))
     }
 
     /// Whether `/name` runs commands before it is sent.
     pub fn runs_commands(&self, name: &str) -> bool {
-        let text = self.find(name).and_then(|(path, ..)| read::text(path).ok());
-        text.is_some_and(|(text, _)| templates::has_commands(frontmatter(&text).1))
+        let text = self.find(name).and_then(|(path, origin, _)| self.open(path, origin).ok());
+        text.is_some_and(|text| templates::has_commands(frontmatter(&text).1))
+    }
+
+    /// Reads a file that was found before. In the meantime, it can have become a link.
+    fn open(&self, path: &Path, origin: Origin) -> Result<String, String> {
+        let leads_out = |root: &Path| !origin.trusted && is_outside(path, root);
+        if self.fence.as_deref().is_some_and(leads_out) {
+            let path = paths::tilde(path);
+            return Err(format!("{path} leads out of the project, which you do not trust"));
+        }
+        let text = read::text(path).map(|(text, _)| text);
+        text.map_err(|error| format!("Cannot read {}: {error}", paths::tilde(path)))
     }
 
     fn find(&self, name: &str) -> Option<(&Path, Origin, Option<&Skill>)> {
@@ -486,7 +530,7 @@ impl Resources {
     /// such skill, or if only the user may start it.
     pub fn preload(&self, name: &str) -> Option<String> {
         let skill = self.skills.iter().find(|skill| skill.name == name && !skill.manual)?;
-        let (text, _) = read::text(&skill.path).ok()?;
+        let text = self.open(&skill.path, skill.origin).ok()?;
         let dir = skill.path.parent().unwrap_or(&skill.path);
         Some(format!(
             "<skill name=\"{}\" folder=\"{}\">\n{}\n</skill>",
@@ -516,6 +560,10 @@ impl AgentKind {
                 Ok(turns @ 1..) => self.max_turns = Some(turns),
                 _ => problems.push(format!("`maxTurns` has no effect: \"{turns}\" is no number")),
             }
+        }
+        if !origin.trusted && (self.model.is_some() || self.effort.is_some()) {
+            (self.model, self.effort) = (None, None);
+            self.lacks.push(KEEPS_MODEL);
         }
         self.skills = names(fields.text("skills").unwrap_or_default());
         self.background = fields.flag("background") == Some(true);
@@ -555,7 +603,7 @@ struct Reader<'a> {
     /// No file outside of this folder is read, also not through a link. Otherwise a project could
     /// put the user's private files in front of the model.
     fence: Option<&'a Path>,
-    /// Folders with rules, so that links cannot lead around in circles.
+    /// Folders that were listed, so that links cannot lead around in circles.
     seen: Vec<PathBuf>,
     found: Found,
 }
@@ -568,25 +616,46 @@ impl Reader<'_> {
         (!text.is_empty()).then(|| Instructions { path: path.to_owned(), text })
     }
 
-    /// Reads the files in a folder `rules`, also those in folders inside it. The patterns in them
-    /// start from `base`.
-    fn rules(&mut self, dir: &Path, base: &Path) {
+    /// What is in a folder: folders, the last one first, and files. Each folder counts once.
+    fn list(&mut self, dir: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
         let real = paths::real_path(dir);
         if !dir.is_dir() || self.seen.contains(&real) || !self.may_read(dir) {
-            return;
+            return Default::default();
         }
         self.seen.push(real);
-        for path in list(dir) {
-            if path.is_dir() {
-                self.rules(&path, base);
-                continue;
-            }
-            if path.extension().is_none_or(|extension| extension != "md") {
-                continue;
-            }
+        let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+        let mut entries: Vec<PathBuf> = entries.map(|entry| entry.path()).collect();
+        entries.sort();
+        let (mut folders, files): (Vec<_>, Vec<_>) =
+            entries.into_iter().partition(|path| path.is_dir());
+        folders.reverse();
+        (folders, files)
+    }
+
+    fn folders_in(&mut self, dir: &Path) -> Vec<PathBuf> {
+        self.list(dir).0
+    }
+
+    /// The Markdown files in a folder and in all folders inside it.
+    fn files_in(&mut self, dir: &Path) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        let mut todo = vec![dir.to_owned()];
+        while let Some(dir) = todo.pop() {
+            let (folders, files) = self.list(&dir);
+            todo.extend(folders);
+            let is_text = |path: &PathBuf| path.extension().is_some_and(|ending| ending == "md");
+            found.extend(files.into_iter().filter(is_text));
+        }
+        found
+    }
+
+    /// Reads the files in a folder `rules`. The patterns in them start from `base`.
+    fn rules(&mut self, dir: &Path, base: &Path) {
+        for path in self.files_in(dir) {
             let Some(text) = self.read(&path) else { continue };
             let (fields, body) = frontmatter(&text);
-            let text = self.include(body, dir, 0).trim().to_owned();
+            let folder = path.parent().unwrap_or(dir);
+            let text = self.include(body, folder, 0).trim().to_owned();
             if text.is_empty() {
                 continue;
             }
@@ -616,13 +685,8 @@ impl Reader<'_> {
 
     /// Whether a file or folder may be read. If it would have been there, the user hears about it.
     fn may_read(&mut self, path: &Path) -> bool {
-        let is_outside = |root: &Path| {
-            paths::is_foreign(path, root) || !paths::is_inside(&paths::real_path(path), root)
-        };
-        if !self.fence.is_some_and(is_outside) {
-            return true;
-        }
-        if self.fence.is_some_and(|root| paths::is_foreign(path, root)) || path.exists() {
+        let Some(root) = self.fence.filter(|root| is_outside(path, root)) else { return true };
+        if paths::is_foreign(path, root) || path.exists() {
             self.found.warnings.push(format!(
                 "The project's instructions wanted to include {}. That is outside of the project, so it was left out. `vh trust` allows it.",
                 paths::tilde(path)
@@ -647,11 +711,9 @@ impl Reader<'_> {
     }
 }
 
-fn list(dir: &Path) -> Vec<PathBuf> {
-    let mut entries: Vec<PathBuf> =
-        std::fs::read_dir(dir).into_iter().flatten().flatten().map(|entry| entry.path()).collect();
-    entries.sort();
-    entries
+/// Whether a path leads out of a folder, also through a link.
+fn is_outside(path: &Path, root: &Path) -> bool {
+    paths::is_foreign(path, root) || !paths::is_inside(&paths::real_path(path), root)
 }
 
 /// Describes a file that does not do it itself.
@@ -889,7 +951,7 @@ mod tests {
         let origin = Origin { claude: true, trusted };
         let mut resources = Resources::default();
         resources.load_skills(&dir.join("skills"), origin);
-        resources.load_commands(&dir.join("commands"), "", origin);
+        resources.load_commands(&dir.join("commands"), origin);
         resources.load_agents(&dir.join("agents"), origin);
         resources
     }
@@ -931,9 +993,38 @@ mod tests {
         let risk = "lets /commit do this without asking: Bash(git add:*), Bash(\"${CLAUDE_PROJECT_DIR}/x.sh\" *)";
         assert_eq!(untrusted.risks, [risk]);
         let draft = untrusted.draft("commit", "x", &facts).unwrap().unwrap();
-        assert_eq!(draft.terms, Terms { allow: Vec::new(), ..terms });
+        assert_eq!(draft.terms, Terms { allow: Vec::new(), model: None, effort: None, ..terms });
         let caveat = draft.caveat.unwrap();
         assert!(caveat.contains("hooks") && caveat.contains("vh trust"), "{caveat}");
+        assert!(caveat.contains("it keeps your model"), "{caveat}");
+    }
+
+    #[test]
+    fn folders_can_group_skills_commands_and_agents() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home(dir.path().join("home"));
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(project.join(".git")).unwrap();
+        let own = project.join(".vocs-harness");
+        write(
+            &own,
+            "agents/review/security.md",
+            "---\nname: s\ndescription: S\nmodel: opus\n---\nx",
+        );
+        write(&own, "skills/web/forms/SKILL.md", "---\ndescription: Forms\n---\nx");
+        write(&own, "skills/web/forms/more/SKILL.md", "---\ndescription: Part of it\n---\nx");
+        write(&own, "commands/a/b/c.md", "---\neffort: low\n---\nx");
+        let load =
+            |trusted| Resources::load(&home, &project, Sources { trusted, ..Sources::default() });
+        let untrusted = load(false);
+        assert_eq!(untrusted.skills.iter().map(|s| &*s.name).collect::<Vec<_>>(), ["forms"]);
+        assert_eq!(untrusted.commands[0].name, "a:b:c");
+        assert_eq!(untrusted.agent("s").unwrap().model, None);
+        let risk = "chooses the model or the effort for /a:b:c, the subagent s";
+        assert_eq!(untrusted.risks, [risk]);
+        let trusted = load(true);
+        assert_eq!(trusted.agent("s").unwrap().model.as_deref(), Some("opus"));
+        assert!(trusted.risks.is_empty());
     }
 
     #[test]
@@ -1129,5 +1220,38 @@ mod tests {
         sources.trusted = true;
         let resources = Resources::load(&home, &project, sources);
         assert_eq!((resources.instructions.len(), resources.warnings.len()), (2, 0));
+
+        // And for the files of skills, commands and agent types.
+        let text = "---\nname: x\ndescription: private\n---\nprivate";
+        for name in ["SKILL.md", "agents/x.md", "commands/x.md"] {
+            write(dir.path(), &format!("elsewhere/{name}"), text);
+        }
+        let own = project.join(".vocs-harness");
+        let link = |from: &str, to: &str| {
+            std::fs::create_dir_all(own.join(to).parent().unwrap()).unwrap();
+            let from = dir.path().join("elsewhere").join(from);
+            std::os::unix::fs::symlink(from, own.join(to)).unwrap();
+        };
+        link("SKILL.md", "skills/one/SKILL.md");
+        link("", "skills/two");
+        link("agents/x.md", "agents/x.md");
+        link("commands", "commands/more");
+        sources = Sources::default();
+        let resources = Resources::load(&home, &project, sources);
+        assert!(resources.skills.is_empty() && resources.commands.is_empty());
+        assert!(resources.agent("x").is_none());
+        assert_eq!(resources.warnings.len(), 4, "{:?}", resources.warnings);
+        sources.trusted = true;
+        let resources = Resources::load(&home, &project, sources);
+        assert!(resources.agent("x").is_some() && resources.commands[0].name == "more:x");
+
+        // A file that was fine when it was found can have become a link.
+        std::fs::remove_file(own.join("commands/more")).unwrap();
+        write(&own, "commands/x.md", "fine");
+        let resources = Resources::load(&home, &project, Sources::default());
+        std::fs::remove_file(own.join("commands/x.md")).unwrap();
+        link("commands/x.md", "commands/x.md");
+        let draft = resources.draft("x", "", &Facts::default()).unwrap();
+        assert!(draft.unwrap_err().contains("leads out of the project"));
     }
 }

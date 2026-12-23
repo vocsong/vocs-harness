@@ -1,6 +1,7 @@
 //! `grep` and `glob`, built on ripgrep's libraries. Both respect ignore files.
 
 use std::{
+    fs::Metadata,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -54,13 +55,16 @@ fn split_glob(cwd: &Path, path: Option<&str>, pattern: &str) -> (PathBuf, String
     (paths::resolve(&base, &pattern[..cut]), pattern[cut..].to_owned())
 }
 
-/// Visits every file below `root` that is not ignored, on several threads.
+/// Visits every file below `root` that is not ignored, on several threads, and also links, pipes
+/// and the like. Returns how many the rules of the user keep out of it: about these, nothing is
+/// said but that they are there.
 fn walk(
     root: &Path,
     pattern: Option<&str>,
     cancel: &CancellationToken,
-    visit: impl Fn(&Path) -> bool + Send + Sync,
-) -> Result<(), String> {
+    hidden: &Hidden,
+    visit: impl Fn(&Path, &Metadata) -> bool + Send + Sync,
+) -> Result<usize, String> {
     let mut builder = WalkBuilder::new(root);
     builder
         .hidden(false)
@@ -73,20 +77,33 @@ fn walk(
         overrides.add(pattern).map_err(|error| error.to_string())?;
         builder.overrides(overrides.build().map_err(|error| error.to_string())?);
     }
+    // A rule for a folder counts as well if somebody comes there through a link.
+    let real = paths::real_path(root);
+    let is_hidden = |path: &Path| {
+        let target =
+            path.strip_prefix(root).map_or_else(|_| path.to_owned(), |rest| real.join(rest));
+        hidden(path, root) || (real != root && hidden(&target, &real))
+    };
+    let left_out = AtomicUsize::new(0);
     builder.build_parallel().run(|| {
         Box::new(|entry| {
             if cancel.is_cancelled() {
                 return WalkState::Quit;
             }
-            match entry {
-                Ok(entry) if entry.file_type().is_some_and(|kind| !kind.is_dir()) => {
-                    if visit(entry.path()) { WalkState::Continue } else { WalkState::Quit }
-                }
-                _ => WalkState::Continue,
+            let Ok(entry) = entry else { return WalkState::Continue };
+            let path = entry.path();
+            // Whoever names a link means what is behind it. Others are not followed.
+            let data =
+                if entry.depth() == 0 { path.metadata().ok() } else { entry.metadata().ok() };
+            let Some(data) = data.filter(|data| !data.is_dir()) else { return WalkState::Continue };
+            if is_hidden(path) {
+                left_out.fetch_add(1, Ordering::Relaxed);
+                return WalkState::Continue;
             }
+            if visit(path, &data) { WalkState::Continue } else { WalkState::Quit }
         })
     });
-    Ok(())
+    Ok(left_out.into_inner())
 }
 
 fn missing(path: &Path, cwd: &Path) -> Option<ToolOutput> {
@@ -165,7 +182,7 @@ impl Tool for Grep {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "grep".into(),
-            description: "Searches the contents of files with a regular expression (Rust syntax, as in ripgrep). Skips binary files and what .gitignore excludes. Each match is a line `path:number: text`. Use this instead of grep or rg in the shell.".into(),
+            description: "Searches the contents of files with a regular expression (Rust syntax, as in ripgrep). Skips links, binary files and what .gitignore excludes. Each match is a line `path:number: text`. Use this instead of grep or rg in the shell.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -253,8 +270,11 @@ fn grep(
     let hits: Mutex<Vec<FileHits>> = Mutex::default();
     let total = AtomicUsize::new(0);
     let unreadable = AtomicUsize::new(0);
-    let left_out = AtomicUsize::new(0);
-    walk(root, args.glob.as_deref(), cancel, |path| {
+    let left_out = walk(root, args.glob.as_deref(), cancel, hidden, |path, data| {
+        // A pipe would wait for somebody to write.
+        if !data.is_file() {
+            return true;
+        }
         let mut searcher = SearcherBuilder::new()
             .binary_detection(BinaryDetection::quit(b'\0'))
             .line_number(true)
@@ -277,16 +297,12 @@ fn grep(
         if found.matches == 0 {
             return true;
         }
-        if hidden(path, root) {
-            left_out.fetch_add(1, Ordering::Relaxed);
-            return true;
-        }
         let count = if args.files_only { 1 } else { found.matches };
         lock(&hits).push(FileHits { path: path.to_owned(), matches: count, chunks: found.chunks });
         total.fetch_add(count, Ordering::Relaxed) + count < ENOUGH
     })?;
     let mut hits = hits.into_inner().unwrap_or_default();
-    let note = left_out_note(left_out.into_inner());
+    let note = left_out_note(left_out);
     if hits.is_empty() {
         let mut text = match unreadable.into_inner() {
             0 => "No matches.".into(),
@@ -440,16 +456,14 @@ impl Tool for Glob {
         let (cwd, cancel, hidden) = (cx.cwd.clone(), cx.cancel.clone(), cx.hidden.clone());
         in_background(move || {
             let files: Mutex<Vec<(SystemTime, PathBuf)>> = Mutex::default();
-            walk(&root, Some(&pattern), &cancel, |path| {
-                let modified = path.metadata().and_then(|data| data.modified());
+            let left_out = walk(&root, Some(&pattern), &cancel, &hidden, |path, data| {
+                let modified = data.modified().unwrap_or(SystemTime::UNIX_EPOCH);
                 let mut files = lock(&files);
-                files.push((modified.unwrap_or(SystemTime::UNIX_EPOCH), path.to_owned()));
+                files.push((modified, path.to_owned()));
                 files.len() < ENOUGH
             })?;
             let mut files = files.into_inner().unwrap_or_default();
-            let all = files.len();
-            files.retain(|(_, path)| !hidden(path, &root));
-            let note = left_out_note(all - files.len());
+            let note = left_out_note(left_out);
             if files.is_empty() {
                 let text = format!("No files match.{note}");
                 return Ok(Hits { text, summary: "no files".into() });
@@ -544,11 +558,46 @@ mod tests {
         assert!(!output.contains("notes.md") && output.ends_with(note), "{output}");
         let output = f.run(&Glob, json!({"pattern": "*.md"})).await.plain();
         assert_eq!(output, format!("No files match.\n\n{note}"));
-        // Nothing is said about files that do not match.
+        // The same without a match in it, so that the note does not tell what is in there.
         let output = f.run(&Grep, json!({"pattern": "two"})).await.plain();
+        assert_eq!(output, format!("src/a.rs:2: fn two() {{}}\n\n{note}"));
+        let output = f.run(&Grep, json!({"pattern": "two", "glob": "*.rs"})).await.plain();
         assert_eq!(output, "src/a.rs:2: fn two() {}");
         let output = f.run(&Grep, json!({"pattern": "one", "path": "notes.md"})).await.plain();
         assert_eq!(output, "notes.md:1: one");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn links_and_pipes_are_not_searched() {
+        use std::os::unix::fs::symlink;
+
+        let mut f = fixture();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("x"), "secret\n").unwrap();
+        f.write("data/x", "secret\n");
+        f.write("a", "secret\n");
+        let cwd = f.cx.cwd.clone();
+        symlink(outside.path().join("x"), cwd.join("out")).unwrap();
+        symlink(outside.path(), cwd.join("outside")).unwrap();
+        symlink("data/x", cwd.join("in")).unwrap();
+        symlink("data", cwd.join("folder")).unwrap();
+        let pipe = std::ffi::CString::new(cwd.join("pipe").to_str().unwrap()).unwrap();
+        // SAFETY: the path is a string that ends with a zero.
+        assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+        let output = f.run(&Grep, json!({"pattern": "secret"})).await.plain();
+        assert_eq!(output, "a:1: secret\ndata/x:1: secret");
+        let output = f.run(&Grep, json!({"pattern": "secret", "path": "pipe"})).await.plain();
+        assert_eq!(output, "No matches.");
+        // Whoever names a link means what is behind it.
+        let output = f.run(&Grep, json!({"pattern": "secret", "path": "in"})).await.plain();
+        assert_eq!(output, "in:1: secret");
+
+        // A rule for the folder also counts there.
+        let covered = paths::real_path(&cwd).join("data/x");
+        f.cx.hidden = Arc::new(move |path, _| path == covered);
+        let output = f.run(&Grep, json!({"pattern": "secret", "path": "folder"})).await.plain();
+        assert!(output.starts_with("No matches.\n\n[1 more file left out"), "{output}");
     }
 
     #[tokio::test]

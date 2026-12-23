@@ -69,6 +69,7 @@ description: How to publish a new version. Use it when the user wants a release.
 ```
 
 The folder can hold scripts and other files for the skill, and the agent may read them without asking.
+Several skills can be together in one more folder, as in `skills/web/forms/SKILL.md`.
 
 You can start a skill yourself with `/release`, or with `/skill:release` if something else has that
 name. `/skills` shows all of them. The first lines can hold more [fields](#fields), and the text can
@@ -155,9 +156,10 @@ nobody can be asked, so allow what they need with `--allow`.
 | `shell` | `bash` or `powershell`: what the commands that run first are written for. If `vh` has the other one, it says so and sends nothing |
 
 Rules, model and effort apply from the moment you send it until the agent is done, and then
-everything is as before. In a project that you do not [trust](permissions.md#trust), `allowed-tools`
-has no effect. If the agent opens a skill by itself, it only reads the text. That allows nothing and
-changes no model, and if it needs what a command in the text prints, it has to run it like any other.
+everything is as before. In a project that you do not [trust](permissions.md#trust), `allowed-tools`,
+`model` and `effort` have no effect. If the agent opens a skill by itself, it only reads the text. That
+allows nothing and changes no model, and if it needs what a command in the text prints, it has to run
+it like any other.
 
 `context: fork` and `hooks` have no effect here; `vh` says so when you use such a file. `paths` is
 ignored, so the agent always knows about the skill.
@@ -186,7 +188,8 @@ model: sonnet
 You write tests for this project. Cover what can go wrong, not every line. Run them before you answer.
 ```
 
-The text is its system prompt. `/agents` shows all types.
+The text is its system prompt. `/agents` shows all types. The files can also be in folders, such as
+`agents/review/security.md`.
 
 | Field | |
 | --- | --- |
@@ -201,9 +204,9 @@ The text is its system prompt. `/agents` shows all types.
 | `background` | `true`: the agent never waits for it |
 
 In the lists of tools, an entry like `Bash(git log:*)` stands for all of `Bash`; what it may do there is
-a matter of your [rules](permissions.md#rules). `acceptEdits` has no effect in a project that you do
-not [trust](permissions.md#trust). `hooks`, `isolation`, `memory` and definitions of servers in
-`mcpServers` have no effect here; `vh` says so when the agent uses such a type.
+a matter of your [rules](permissions.md#rules). `acceptEdits`, `model` and `effort` have no effect in a
+project that you do not [trust](permissions.md#trust). `hooks`, `isolation`, `memory` and definitions of
+servers in `mcpServers` have no effect here; `vh` says so when the agent uses such a type.
 
 Six subagents can work at once, and a session can start a hundred. The
 [setting](settings.md#all-settings) `subagents` changes that.
