@@ -309,7 +309,7 @@ async fn an_untrusted_project_cannot_run_or_allow_anything() {
     assert!(world.path("hooked").exists() && world.path("allowed").exists());
 
     std::fs::remove_file(world.path("hooked")).unwrap();
-    assert!(stdout(&world.run(&["trust"]).await).contains("\nTrusted: "));
+    assert!(stdout(&world.run(&["trust", "--yes"]).await).contains("\nTrusted: "));
     world.run(&["-p", "-m", "opus", "go"]).await;
     assert!(world.path("hooked").exists());
     assert!(stdout(&world.run(&["trust", "--revoke"]).await).starts_with("No longer trusted"));
@@ -329,22 +329,33 @@ async fn trust_shows_what_it_is_about() {
         json!([{"hooks": [{"type": "command", "command": "echo \u{1b}[8mrm\nsecond\u{202e}"}]}]);
     let settings = json!({"hooks": {"SessionStart": hook}, "model": "opus"}).to_string();
     std::fs::write(world.path(".vocs-harness/settings.json"), settings).unwrap();
-    // Without a terminal nobody can be asked, and scripts have to work.
-    let said = stdout(&world.run(&["trust"]).await);
+    let server = json!({
+        "url": "https://x.org/${HOME}",
+        "headers": {"X": "Bearer ${MY_TOKEN:-none}", "Y": "plain"},
+    });
+    let servers = json!({"mcpServers": {"x": server}}).to_string();
+    std::fs::write(world.path(".mcp.json"), servers).unwrap();
+    // Nobody can be asked without a terminal, so that is no yes.
+    let output = world.run(&["trust"]).await;
+    let said = stdout(&output);
     for line in [
         "This project:",
         "- runs a command at SessionStart: echo rm",
         "  second<U+202E>",
+        "- starts the MCP server x: https://x.org/${HOME}, which gets the value of HOME, MY_TOKEN",
         "- lets /make do this without asking: Bash(touch:*)",
     ] {
         assert!(said.lines().any(|other| other == line), "{line}: {said}");
     }
-    assert!(said.contains("\nTrusted: "), "{said}");
+    assert!(!said.contains("\nTrusted: ") && output.status.code() == Some(1), "{said}");
+    assert!(stderr(&output).contains("vh trust --yes"), "{}", stderr(&output));
+    assert!(stdout(&world.run(&["trust", "--list"]).await).contains("not trusted"));
+    assert!(stdout(&world.run(&["trust", "-y"]).await).contains("\nTrusted: "));
 
     // A part of a project does not stand for all of it.
     world.run(&["trust", "--revoke"]).await;
     std::fs::create_dir_all(world.path(".git")).unwrap();
-    let said = stdout(&world.run(&["trust", ".vocs-harness"]).await);
+    let said = stdout(&world.run(&["trust", "-y", ".vocs-harness"]).await);
     assert!(said.contains("only a part of the project"), "{said}");
 }
 
@@ -451,7 +462,7 @@ async fn mcp_servers_can_be_added_checked_and_removed() {
         run(&["add", "theirs", "http://127.0.0.1:9/mcp", "--project", "-H", "X: y"]).await;
     assert!(text.contains("Everyone") && text.contains("vh trust"), "{text}");
     assert!(run(&["list"]).await.1.contains("you have not trusted this folder"));
-    world.run(&["trust"]).await;
+    world.run(&["trust", "--yes"]).await;
     let (code, text) = run(&["list", "--json"]).await;
     let servers: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(code, 1);

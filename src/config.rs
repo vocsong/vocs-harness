@@ -447,7 +447,13 @@ fn risks(project: &Settings) -> Vec<String> {
             }
             (None, url) => url.clone().unwrap_or_default(),
         };
-        risks.push(format!("starts the MCP server {name}: {how}"));
+        let sent = Vec::from_iter(server.sends()).join(", ");
+        let gets = if server.command.is_some() || sent.is_empty() {
+            String::new()
+        } else {
+            format!(", which gets the value of {sent}")
+        };
+        risks.push(format!("starts the MCP server {name}: {how}{gets}"));
     }
     for extension in &project.extensions {
         let what = match extension {

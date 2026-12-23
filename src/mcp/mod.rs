@@ -10,7 +10,7 @@ mod link;
 mod tool;
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::PathBuf,
     sync::{Arc, LazyLock},
     time::Duration,
@@ -72,6 +72,13 @@ impl ServerConfig {
         }
     }
 
+    /// The environment variables whose values go to the address of the server.
+    pub fn sends(&self) -> BTreeSet<&str> {
+        let texts = self.url.iter().chain(self.headers.values());
+        let found = texts.flat_map(|text| VARIABLE.captures_iter(text));
+        found.filter_map(|found| Some(found.get(1)?.as_str())).collect()
+    }
+
     /// Replaces `${NAME}` and `${NAME:-default}` with environment variables.
     fn expanded(&self) -> Result<Self, String> {
         if self.literal {
@@ -91,10 +98,10 @@ impl ServerConfig {
     }
 }
 
+static VARIABLE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}").expect("valid"));
+
 fn expand(text: &str) -> Result<String, String> {
-    static VARIABLE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}").expect("valid")
-    });
     let mut missing = None;
     let expanded = VARIABLE.replace_all(text, |found: &regex::Captures<'_>| {
         std::env::var(&found[1])

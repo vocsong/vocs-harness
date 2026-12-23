@@ -222,7 +222,12 @@ pub fn trust(yes: bool, dir: Option<PathBuf>) -> anyhow::Result<u8> {
         say(format!("- {}", reveal(&risk).replace('\n', "\n  ")));
     }
     let question = format!("Trust {shown}, with everything in it and what may change there later?");
-    if !yes && has_terminal() && !confirms(&question) {
+    if !yes && !has_terminal() {
+        bail!(
+            "nobody can be asked here, so {shown} is not trusted. Without a question: vh trust --yes"
+        );
+    }
+    if !yes && !confirms(&question) {
         say(format!("Not trusted: {shown}"));
         return Ok(1);
     }
