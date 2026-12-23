@@ -244,6 +244,32 @@ fn plain(c: char) -> impl Iterator<Item = char> {
 /// In longer pieces, an edit is only compared line by line.
 const MAX_INSIDE: usize = 4_000;
 
+/// Words with the signs at them, and the spaces between them.
+fn tokens(text: &str) -> Vec<&str> {
+    let mut tokens = Vec::new();
+    let mut start = 0;
+    let mut chars = text.char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
+        let end = at + c.len_utf8();
+        if chars.peek().is_none_or(|(_, next)| next.is_whitespace() != c.is_whitespace()) {
+            tokens.push(&text[start..end]);
+            start = end;
+        }
+    }
+    tokens
+}
+
+fn is_word(token: &str) -> bool {
+    token.contains(char::is_alphanumeric)
+}
+
+/// The signs in front of a word and behind it.
+fn signs(token: &str) -> (&str, &str) {
+    let front = token.trim_start_matches(|c: char| !c.is_alphanumeric());
+    let back = token.trim_end_matches(|c: char| !c.is_alphanumeric());
+    (&token[..token.len() - front.len()], &token[back.len()..])
+}
+
 /// The new text of an edit for a place in the file that differs from the old text in typography.
 /// What the edit leaves as it was stays as the file has it. `None` if there is no telling which part
 /// belongs to which.
@@ -282,23 +308,74 @@ fn in_style(found: &str, old: &str, new: &str, ends: impl Fn(&str) -> String) ->
             DiffTag::Equal if end == old.len() => text.push_str(&found[here.origin[at(from)]..]),
             DiffTag::Equal => text.push_str(own(from..end)),
             DiffTag::Replace if before.len().max(after.len()) <= MAX_INSIDE => {
-                let (was, is): (Vec<char>, Vec<char>) =
-                    (before.chars().collect(), after.chars().collect());
-                for op in capture_diff_slices(Algorithm::Myers, &was, &is) {
-                    let (tag, was_chars, is_chars) = op.as_tag_tuple();
-                    let end = from + was[was_chars].iter().map(|c| c.len_utf8()).sum::<usize>();
-                    match tag {
-                        DiffTag::Equal => text.push_str(own(from..end)),
-                        _ => text.push_str(&ends(&is[is_chars].iter().collect::<String>())),
-                    }
-                    from = end;
-                }
+                let own = |part: Range<usize>| own(from + part.start..from + part.end);
+                let words = changed_words(&before, &after, own, &ends);
+                text.push_str(&words.unwrap_or_else(|| ends(&after)));
             }
             _ => text.push_str(&ends(&after)),
         }
         from = end;
     }
     (View::loose(&text).text == View::loose(new).text).then_some(text)
+}
+
+/// A changed piece of text in which the words that are the same are as the file has them, which is
+/// what `own` returns for a part of `before`. What is new gets the line ends of the file with `ends`.
+/// `None` if it is about something else than before: a quote in new code has nothing to do with the
+/// apostrophe that was in a text there.
+fn changed_words<'a>(
+    before: &str,
+    after: &str,
+    own: impl Fn(Range<usize>) -> &'a str,
+    ends: impl Fn(&str) -> String,
+) -> Option<String> {
+    let (was, is) = (tokens(before), tokens(after));
+    let place = |token: usize| was[..token].iter().map(|token| token.len()).sum::<usize>();
+    let count = |tokens: &[&str]| tokens.iter().filter(|token| is_word(token)).count();
+    let ops = capture_diff_slices(Algorithm::Myers, &was, &is);
+    let same = ops.iter().filter(|op| op.tag() == DiffTag::Equal);
+    let same: usize = same.map(|op| count(&was[op.old_range()])).sum();
+    let is_one_word = count(&was) == 1 && count(&is) == 1;
+    if same * 2 < count(&was).max(count(&is)) && !is_one_word {
+        return None;
+    }
+    let mut text = String::new();
+    for op in ops {
+        let (tag, old, new) = op.as_tag_tuple();
+        match tag {
+            DiffTag::Equal => {
+                // A sign next to a change can have another meaning now, like a dash that is a minus.
+                let words: Vec<usize> = old.clone().filter(|at| is_word(was[*at])).collect();
+                let first = if old.start == 0 { Some(0) } else { words.first().copied() };
+                let last = match old.end == was.len() {
+                    true => Some(old.end - 1),
+                    false => words.last().copied(),
+                };
+                let (Some(first), Some(last)) = (first, last) else {
+                    text.push_str(&ends(&is[new].concat()));
+                    continue;
+                };
+                text.push_str(&ends(&was[old.start..first].concat()));
+                text.push_str(own(place(first)..place(last + 1)));
+                text.push_str(&ends(&was[last + 1..old.end].concat()));
+            }
+            DiffTag::Replace if old.len() == new.len() => {
+                for (at, token) in old.zip(&is[new]) {
+                    let ((front, back), start) = (signs(was[at]), place(at));
+                    if is_word(was[at]) && is_word(token) && signs(token) == (front, back) {
+                        let end = start + was[at].len();
+                        text.push_str(own(start..start + front.len()));
+                        text.push_str(&token[front.len()..token.len() - back.len()]);
+                        text.push_str(own(end - back.len()..end));
+                    } else {
+                        text.push_str(&ends(token));
+                    }
+                }
+            }
+            _ => text.push_str(&ends(&is[new].concat())),
+        }
+    }
+    Some(text)
 }
 
 /// Makes all edits, or none of them.
@@ -449,20 +526,21 @@ mod tests {
 
     #[test]
     fn what_a_loose_edit_leaves_alone_keeps_its_typography() {
-        // Whole lines stay, and so does the unchanged part of a changed line.
+        // Whole lines stay, and so do the unchanged words of a changed line and the quotes around
+        // changed ones. A dash next to a change could be a minus now.
         let original = "# \u{201c}One\u{201d}  \r\nIt\u{2019}s \u{201c}good\u{201d} \u{2014} ok\u{2026}\r\n\r\nlast \u{2018}line\u{2019}  \r\nend\r\n";
         let old = "# \"One\"\nIt's \"good\" - ok...\n\nlast 'line'";
         let new = "# \"One\"\nIt's \"great\" - ok...\n\"new\"\n\nlast 'line'";
         assert_eq!(
             edited(original, &[edit(old, new)]),
-            "# \u{201c}One\u{201d}  \r\nIt\u{2019}s \u{201c}great\u{201d} \u{2014} ok\u{2026}\r\n\"new\"\r\n\r\nlast \u{2018}line\u{2019}  \r\nend\r\n"
+            "# \u{201c}One\u{201d}  \r\nIt\u{2019}s \u{201c}great\u{201d} - ok\u{2026}\r\n\"new\"\r\n\r\nlast \u{2018}line\u{2019}  \r\nend\r\n"
         );
         // Also at the start and the end, and where the text gets shorter.
         let quoted = "a \u{201c}b\u{201d}  c";
         assert_eq!(edited(quoted, &[edit("\"b\"  c", "\"b\"")]), "a \u{201c}b\u{201d}");
         assert_eq!(edited(quoted, &[edit("a \"b", "a \"xb")]), "a \u{201c}xb\u{201d}  c");
-        let spaced = "x\u{a0}= 1  \ny";
-        assert_eq!(edited(spaced, &[edit("x = 1", "x = 12")]), "x\u{a0}= 12\ny");
+        let spaced = "x\u{a0}y = 1  \nz";
+        assert_eq!(edited(spaced, &[edit("x y = 1", "x y = 12")]), "x\u{a0}y = 12\nz");
         // A sign that stands for several others cannot be split, so the new text wins.
         assert_eq!(edited("wait\u{2026}", &[edit("wait...", "wait..")]), "wait..");
         let everywhere = Edit { all: true, ..edit("\"a\"", "\"b\"") };
@@ -471,6 +549,38 @@ mod tests {
             (result.text.as_str(), result.count),
             ("\u{201c}b\u{201d}, \u{201c}b\u{201d}", 2)
         );
+    }
+
+    /// The model writes a plain quote for the apostrophe in a text. A quote in new code is another
+    /// one.
+    #[test]
+    fn typography_does_not_get_into_code() {
+        for (file, new) in [
+            ("const a = 'It\u{2019}s on';", "let msg = 'On';"),
+            ("title: 'Don\u{2019}t save',", "title: t('dont_save'),"),
+            ("// Say \u{201c}hello\u{201d} first\n", "print(\"hi\");\n"),
+            ("error: 'Can\u{2019}t open the file',", "error: i18n('open', 'file'),"),
+            ("<p>You\u{2019}re offline</p>", "<p>{t('offline')}</p>"),
+            ("a('It\u{2019}s', 'x');", "a('x', 'It is');"),
+            ("// don\u{2019}t use 'x'\nlet y = 'x';", "let y = 'z'; // use 'z'"),
+            ("let r = a \u{2013} b; // range 1\u{2013}5", "let r = b - a - 1;"),
+            ("let s = \"10\u{a0}km\";", "let distance = \"10 miles\" + unit;"),
+            ("'''The user\u{2019}s name.'''\nreturn u['name']", "return u.get('name', 'nobody')"),
+            ("// pages 10\u{2013}20\n", "let pages = last - first;\n"),
+            ("// pages 10 \u{2013} 20\n", "let pages = last - first;\n"),
+            ("// count \u{2013} the number\n", "let n = count - 1;\n"),
+            ("let x = total; // total \u{2013} fee", "let x = total - fee; // total"),
+            ("<b>We\u{2019}re sorry \u{2013} try again</b>", "<b>{{ $t('sorry') }}</b>"),
+            ("-- the customer\u{2019}s name\n", "WHERE name = 'Bob'\n"),
+            ("echo 'It\u{2019}s ' . $n;", "echo __('it_is') . $n;"),
+        ] {
+            let old: String = file.chars().flat_map(plain).collect();
+            assert_eq!(edited(file, &[edit(&old, new)]), new, "{file}");
+        }
+        // In a text that only changes a little, they stay.
+        let file = "msg: 'You\u{2019}re in \u{2013} now',";
+        let (old, new) = ("msg: 'You're in - now',", "msg: 'You're out - now',");
+        assert_eq!(edited(file, &[edit(old, new)]), "msg: 'You\u{2019}re out - now',");
     }
 
     #[test]
