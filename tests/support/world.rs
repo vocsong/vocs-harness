@@ -105,7 +105,9 @@ impl World {
     }
 
     pub fn write(&self, name: &str, content: &str) {
-        std::fs::write(self.path(name), content).unwrap();
+        let path = self.path(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
     }
 
     pub fn read(&self, name: &str) -> Option<String> {
@@ -117,9 +119,14 @@ impl World {
     }
 
     pub fn options(&self, session: Session) -> Options {
+        self.options_if(true, session)
+    }
+
+    /// The same, but the user may not trust the project.
+    pub fn options_if(&self, trusted: bool, session: Session) -> Options {
         let file = self.home.path().join("settings.json");
         std::fs::write(file, self.settings.to_string()).unwrap();
-        let loaded = config::load(&self.home(), self.work.path(), Some(true));
+        let loaded = config::load(&self.home(), self.work.path(), Some(trusted));
         assert_eq!(loaded.warnings, Vec::<String>::new());
         let mut options = Options::new(self.home(), self.work.path().to_owned(), loaded, session);
         options.retry_policy = Some(RetryPolicy {

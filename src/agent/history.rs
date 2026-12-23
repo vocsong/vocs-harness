@@ -26,7 +26,7 @@ const SHELL: &str = "I ran this command myself:\n$ ";
 /// What the model hears about a command of the user.
 pub(super) fn shell_message(command: &str, output: &str) -> UserInput {
     let text = format!("{SHELL}{command}\n\n{output}");
-    UserInput { content: vec![Block::text(text)], origin: Origin::Shell }
+    UserInput { content: vec![Block::text(text)], origin: Origin::Shell, terms: None }
 }
 
 /// The events of such a command.

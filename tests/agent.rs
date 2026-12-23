@@ -525,7 +525,7 @@ fn picture(text: &str) -> UserInput {
     let data = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==";
     let source = decode_image(data).unwrap();
     let content = vec![Block::text(text), Block::Image { source }];
-    UserInput { content, origin: Origin::Prompt }
+    UserInput { content, ..UserInput::default() }
 }
 
 #[tokio::test]

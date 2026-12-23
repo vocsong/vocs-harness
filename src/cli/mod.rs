@@ -21,7 +21,9 @@ use std::{
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
-use crate::{paths::Home, permissions::Mode, types::Effort, util::create_private_dir};
+use crate::{
+    paths::Home, permissions::Mode, tools::output::clean, types::Effort, util::create_private_dir,
+};
 
 #[derive(Parser)]
 #[command(
@@ -188,6 +190,9 @@ enum Command {
     },
     /// Trust a folder: its hooks, MCP servers, extensions, allow rules and git programs
     Trust {
+        /// Do not ask first
+        #[arg(short, long, conflicts_with_all = ["revoke", "list"])]
+        yes: bool,
         /// Take the trust back
         #[arg(long)]
         revoke: bool,
@@ -249,12 +254,12 @@ pub fn main() -> ExitCode {
     let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
         Ok(runtime) => runtime,
         Err(error) => {
-            eprintln!("vh: {error}");
+            warn(format!("vh: {error}"));
             return ExitCode::FAILURE;
         }
     };
     let code = runtime.block_on(run(cli)).unwrap_or_else(|error| {
-        eprintln!("vh: {error:#}");
+        warn(format!("vh: {error:#}"));
         1
     });
     // A thread that waits for input would keep the program alive.
@@ -278,7 +283,9 @@ async fn run(cli: Cli) -> anyhow::Result<u8> {
             export::run(session.as_deref(), output.as_deref())
         }
         Some(Command::Models { search, json }) => admin::models(search.as_deref(), json),
-        Some(Command::Trust { revoke, list, dir }) => admin::trust(revoke, list, dir),
+        Some(Command::Trust { list: true, .. }) => admin::trusted(),
+        Some(Command::Trust { revoke: true, dir, .. }) => admin::distrust(dir),
+        Some(Command::Trust { yes, dir, .. }) => admin::trust(yes, dir),
         Some(Command::Mcp { action }) => mcp::run(action).await,
         Some(Command::Extensions { json }) => extensions::run(json).await,
         Some(Command::Config { action }) => admin::config(action),
@@ -287,20 +294,47 @@ async fn run(cli: Cli) -> anyhow::Result<u8> {
 }
 
 async fn start(args: StartArgs) -> anyhow::Result<u8> {
-    let has_terminal = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
-    if args.print || !has_terminal || args.output_format != Format::Text {
+    if args.print || !has_terminal() || args.output_format != Format::Text {
         return print::run(&args).await;
     }
     tui::run(&args).await
+}
+
+/// Whether somebody is there who can answer a question.
+fn has_terminal() -> bool {
+    std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
+}
+
+/// Asks for a decision. Everything but a clear yes means no.
+fn confirms(question: &str) -> bool {
+    let mut out = std::io::stdout().lock();
+    let _ = write!(out, "{question} [y/N] ").and_then(|()| out.flush());
+    let mut answer = String::new();
+    let _ = std::io::stdin().read_line(&mut answer);
+    matches!(answer.trim().to_lowercase().as_str(), "y" | "yes")
 }
 
 /// Writes a line to stdout. When nobody reads it any more, for example after `| head`, the program
 /// ends quietly.
 fn say(line: impl std::fmt::Display) {
     let mut out = std::io::stdout().lock();
+    let line = harmless(line.to_string(), out.is_terminal());
     if writeln!(out, "{line}").and_then(|()| out.flush()).is_err() {
         std::process::exit(0);
     }
+}
+
+/// Writes a line to stderr.
+fn warn(line: impl std::fmt::Display) {
+    let mut out = std::io::stderr().lock();
+    let line = harmless(line.to_string(), out.is_terminal());
+    let _ = writeln!(out, "{line}");
+}
+
+/// Much of what is written comes from a model, a web page or a project. Escape sequences in it must
+/// not control the user's terminal. Files and other programs get the text as it is.
+fn harmless(line: String, on_terminal: bool) -> String {
+    if on_terminal { clean(&line) } else { line }
 }
 
 #[cfg(test)]
@@ -308,6 +342,13 @@ mod tests {
     use clap::CommandFactory;
 
     use super::*;
+
+    #[test]
+    fn nothing_that_is_said_controls_the_terminal() {
+        let line = "a\tb \u{1b}[8mhidden\u{1b}[0m \u{1b}]0;title\u{7}end\nnext";
+        assert_eq!(harmless(line.into(), true), "a\tb hidden end\nnext");
+        assert_eq!(harmless(line.into(), false), line);
+    }
 
     #[test]
     fn the_arguments_are_consistent() {

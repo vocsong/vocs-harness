@@ -79,6 +79,29 @@ pub fn first_line(text: &str, max: usize) -> String {
     ellipsize(line.unwrap_or("").trim(), max)
 }
 
+/// Splits a text at its spaces. Quotes keep words together. They count at the start of a word and
+/// behind `=`, so that the one in "it's" is a part of its word.
+pub fn split_words(text: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word = None::<String>;
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        rest = &rest[c.len_utf8()..];
+        let can_open = word.as_ref().is_none_or(|word| word.ends_with('='));
+        let end = (can_open && matches!(c, '"' | '\'')).then(|| rest.find(c)).flatten();
+        match end {
+            Some(end) => {
+                word.get_or_insert_default().push_str(&rest[..end]);
+                rest = &rest[end + 1..];
+            }
+            None if c.is_whitespace() => words.extend(word.take()),
+            None => word.get_or_insert_default().push(c),
+        }
+    }
+    words.extend(word);
+    words
+}
+
 /// Creates a folder that only this user can look into, unless it exists already.
 pub fn create_private_dir(path: &Path) -> std::io::Result<()> {
     let mut builder = std::fs::DirBuilder::new();
@@ -166,6 +189,18 @@ mod tests {
         assert_eq!(format_size(1536), "1.5 KB");
         assert_eq!(format_size(5 << 20), "5.0 MB");
         assert_eq!(format_size(3 << 30), "3.0 GB");
+    }
+
+    #[test]
+    fn quotes_keep_words_together() {
+        assert_eq!(split_words("code --wait"), ["code", "--wait"]);
+        assert_eq!(
+            split_words(r#""C:\Program Files\x\e.exe" -n '' "#),
+            [r"C:\Program Files\x\e.exe", "-n", ""]
+        );
+        assert_eq!(split_words("it's broken, isn't it"), ["it's", "broken,", "isn't", "it"]);
+        assert_eq!(split_words("--name=\"a b\" 'open"), ["--name=a b", "'open"]);
+        assert_eq!(split_words("  "), Vec::<String>::new());
     }
 
     #[test]

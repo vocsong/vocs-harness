@@ -93,6 +93,7 @@ such files out, and tell it so.
 | Rule | Covers |
 | --- | --- |
 | `WebFetch(domain:docs.rs)`, `WebFetch(domain:*.example.com)` | pages of a host |
+| `WebSearch` | the web search of Claude. It runs at Anthropic and cannot wait for your answer, so `ask` switches it off, just like `deny` |
 | `mcp__github`, `mcp__github__get_*`, `mcp__github__create_issue` | the tools of an [MCP server](mcp.md) |
 | `Agent(explore)` | a type of [subagent](customizing.md#subagents) |
 | `Git(~/work/app)` | what the settings of this repository let [git](#what-needs-no-approval) run. Only for `allow` |
@@ -144,19 +145,25 @@ project:
 
 - hooks, MCP servers and extensions
 - `allow` rules, more folders, another mode, model, shell, provider or environment
+- `allowed-tools` in [commands and skills](customizing.md#fields), and `acceptEdits` in types of
+  subagents
 - git settings of the repository that name programs or lead to other computers
 
 `vh` asks when a project has something like that, and shows what it is. You can also decide with:
 
 ```sh
-vh trust              # this folder and everything in it
+vh trust              # shows it, asks, and trusts this folder and everything in it
+vh trust --yes        # does not ask
 vh trust --revoke
 vh trust --list
 vh --trust            # just this once
 ```
 
+Trust also covers what changes there later, for example with the next `git pull`.
+
 An untrusted project can make things stricter, with `deny` and `ask` rules, but never looser. Its
-instructions, skills, commands and agent types are text for the model and load anyway.
+instructions, skills, commands and agent types load anyway: they are text for the model. What they
+want to do has to be allowed by you, one by one or with your own rules.
 
 Trust in a repository does not extend to the git settings of another repository inside it.
 

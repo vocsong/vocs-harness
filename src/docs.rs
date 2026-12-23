@@ -205,6 +205,18 @@ mod tests {
         check("rpc.md", events.iter().map(String::as_str));
     }
 
+    #[test]
+    fn every_field_of_a_file_is_described() {
+        let source = include_str!("agent/resources.rs");
+        let source = &source[..source.find("#[cfg(test)]").unwrap()];
+        let field =
+            Regex::new(r#"\b(?:text|word|flag|rules|contains_key)\("([a-zA-Z_-]+)"\)"#).unwrap();
+        let fields: std::collections::BTreeSet<&str> =
+            field.captures_iter(source).map(|found| found.extract::<1>().1[0]).collect();
+        assert!(fields.len() > 20, "{fields:?}");
+        check("customizing.md", fields);
+    }
+
     /// The name of a heading in links to it, as GitHub makes it.
     fn anchor(heading: &str) -> String {
         let letters = heading.trim().to_lowercase();

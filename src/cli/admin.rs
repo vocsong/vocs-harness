@@ -5,9 +5,12 @@ use std::{path::PathBuf, time::SystemTime};
 use anyhow::{Context as _, bail};
 use serde_json::{Value, json};
 
-use super::{ConfigAction, say, tui::Keys};
+use super::{
+    ConfigAction, confirms, has_terminal, say,
+    tui::{Keys, text::reveal},
+};
 use crate::{
-    agent::resources::{Resources, Sources},
+    agent::resources::{AgentKind, Resources, Sources},
     config::{self, Settings, Trust},
     paths::{self, Home},
     permissions::rules::{Base, Rule},
@@ -171,33 +174,67 @@ pub fn models(search: Option<&str>, as_json: bool) -> anyhow::Result<u8> {
     Ok(0)
 }
 
-pub fn trust(revoke: bool, all: bool, dir: Option<PathBuf>) -> anyhow::Result<u8> {
+/// All answers so far.
+pub fn trusted() -> anyhow::Result<u8> {
+    let trust = Trust::load(&Home::from_env());
+    if trust.folders.is_empty() {
+        say("No folder has been trusted yet.");
+    }
+    for (folder, trusted) in trust.folders {
+        let answer = if trusted { "trusted" } else { "not trusted" };
+        say(format!("{answer:11}  {}", folder.display()));
+    }
+    Ok(0)
+}
+
+/// The folder that trust is about: this project, if nothing else is named.
+fn folder(dir: Option<PathBuf>) -> anyhow::Result<PathBuf> {
+    match dir {
+        Some(dir) if !dir.is_dir() => bail!("{} is not a folder", dir.display()),
+        Some(dir) => Ok(paths::real_path(&dir)),
+        None => Ok(paths::project_root(&current_dir()?)),
+    }
+}
+
+pub fn distrust(dir: Option<PathBuf>) -> anyhow::Result<u8> {
+    let dir = folder(dir)?;
+    Trust::set(&Home::from_env(), &dir, false)?;
+    say(format!("No longer trusted: {}", dir.display()));
+    Ok(0)
+}
+
+/// Shows what a project wants to do and trusts it, if the user agrees.
+pub fn trust(yes: bool, dir: Option<PathBuf>) -> anyhow::Result<u8> {
     let home = Home::from_env();
-    if all {
-        let trust = Trust::load(&home);
-        if trust.folders.is_empty() {
-            say("No folder has been trusted yet.");
-        }
-        for (folder, trusted) in trust.folders {
-            let answer = if trusted { "trusted" } else { "not trusted" };
-            say(format!("{answer:11}  {}", folder.display()));
-        }
+    let dir = folder(dir)?;
+    let shown = dir.display();
+    if Trust::load(&home).covers(&dir) {
+        say(format!("Trusted already: {shown}"));
         return Ok(0);
     }
-    let dir = match dir {
-        Some(dir) if !dir.is_dir() => bail!("{} is not a folder", dir.display()),
-        Some(dir) => paths::real_path(&dir),
-        None => paths::project_root(&current_dir()?),
-    };
-    Trust::set(&home, &dir, !revoke)?;
-    say(if revoke {
-        format!("No longer trusted: {}", dir.display())
+    let risks = config::load(&home, &dir, Some(false)).risks;
+    if risks.is_empty() {
+        say("There is nothing in this folder yet that needs trust.");
     } else {
-        format!(
-            "Trusted: {}\nIts hooks, MCP servers, extensions, allow rules and git programs now take effect.",
-            dir.display()
-        )
-    });
+        say("This project:");
+    }
+    for risk in risks {
+        say(format!("- {}", reveal(&risk).replace('\n', "\n  ")));
+    }
+    let question = format!("Trust {shown}, with everything in it and what may change there later?");
+    if !yes && has_terminal() && !confirms(&question) {
+        say(format!("Not trusted: {shown}"));
+        return Ok(1);
+    }
+    Trust::set(&home, &dir, true)?;
+    say(format!("Trusted: {shown}"));
+    let project = paths::project_root(&dir);
+    if !Trust::load(&home).covers(&project) {
+        say(format!(
+            "That is only a part of the project {}, which stays as it was.",
+            project.display()
+        ));
+    }
     Ok(0)
 }
 
@@ -395,6 +432,9 @@ pub fn doctor() -> anyhow::Result<u8> {
     let resources = Resources::load(&home, &cwd, sources);
     for warning in &resources.warnings {
         line(false, "resources", warning.clone());
+    }
+    for caveat in resources.agents.iter().filter_map(AgentKind::caveat) {
+        line(true, "agents", caveat);
     }
     line(
         true,

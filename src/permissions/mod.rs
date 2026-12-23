@@ -159,8 +159,12 @@ impl Access {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Decision {
     Allow,
-    /// Refused, with the reason for the model.
-    Deny(String),
+    /// Refused.
+    Deny {
+        reason: String,
+        /// What the model should do now.
+        advice: &'static str,
+    },
     Ask(Ask),
 }
 
@@ -188,6 +192,14 @@ pub struct RuleSet {
     pub deny: Vec<Rule>,
 }
 
+impl RuleSet {
+    fn add(&mut self, other: Self) {
+        self.allow.extend(other.allow);
+        self.ask.extend(other.ask);
+        self.deny.extend(other.deny);
+    }
+}
+
 #[derive(Debug)]
 pub struct Engine {
     base: Base,
@@ -196,7 +208,12 @@ pub struct Engine {
     /// Folders that can always be read, such as skills and tool logs.
     readable: Arc<Mutex<Vec<PathBuf>>>,
     rules: Arc<Mutex<RuleSet>>,
+    /// Rules that a command of the user brings along, until the agent is done with it. The
+    /// subagents that it starts in that time have a part in them.
+    lent: Mutex<Arc<Mutex<RuleSet>>>,
     mode: Arc<Mutex<Mode>>,
+    /// What a subagent has instead, as long as the session has the default mode.
+    own_mode: Option<Mode>,
     /// Whether git may do what the settings of the project say.
     trusted: bool,
     /// Nothing may be changed, whatever the mode and the rules say.
@@ -290,28 +307,39 @@ impl Engine {
             workspace,
             readable: Arc::default(),
             rules: Arc::new(Mutex::new(rules)),
+            lent: Mutex::default(),
             mode: Arc::new(Mutex::new(mode)),
+            own_mode: None,
             trusted,
             read_only: false,
         }
     }
 
     /// An engine for a subagent. It shares the rules and the mode, so what the user changes while
-    /// it runs applies to it as well.
-    pub fn child(&self, read_only: bool) -> Self {
+    /// it runs applies to it as well. `mode` is its own one, which only takes the place of the
+    /// default mode: any other was chosen for all that happens in the session.
+    pub fn child(&self, read_only: bool, mode: Option<Mode>) -> Self {
         Self {
             base: self.base.clone(),
             workspace: self.workspace.clone(),
             readable: self.readable.clone(),
             rules: self.rules.clone(),
+            lent: Mutex::new(lock(&self.lent).clone()),
             mode: self.mode.clone(),
+            own_mode: mode.or(self.own_mode),
             trusted: self.trusted,
             read_only: self.read_only || read_only,
         }
     }
 
     pub fn mode(&self) -> Mode {
-        *lock(&self.mode)
+        let mode = *lock(&self.mode);
+        self.own_mode.filter(|_| mode == Mode::Default).unwrap_or(mode)
+    }
+
+    /// Whether a question is out of the question.
+    fn never_asks(&self, mode: Mode) -> bool {
+        mode == Mode::DontAsk || (mode == Mode::Plan && self.own_mode == Some(Mode::DontAsk))
     }
 
     pub fn set_mode(&self, mode: Mode) {
@@ -329,9 +357,37 @@ impl Engine {
         Ok(())
     }
 
-    /// The rules as they are now.
+    /// The rules as they are now, without those that a command lends.
     pub fn rules(&self) -> RuleSet {
         lock(&self.rules).clone()
+    }
+
+    /// Reads rules that a command brings along. Also returns what is wrong with them.
+    pub fn read_rules(&self, allow: &[String], deny: &[String]) -> (RuleSet, Vec<String>) {
+        let mut problems = Vec::new();
+        let mut read = |rules: &[String]| -> Vec<Rule> {
+            let rules = rules.iter().map(|rule| Rule::parse(rule, &self.base));
+            rules.filter_map(|rule| rule.map_err(|error| problems.push(error)).ok()).collect()
+        };
+        let rules = RuleSet { allow: read(allow), ask: Vec::new(), deny: read(deny) };
+        (rules, problems)
+    }
+
+    /// Lets rules apply until [`end_loan`](Self::end_loan).
+    pub fn lend(&self, rules: RuleSet) {
+        lock(&lock(&self.lent)).add(rules);
+    }
+
+    /// Takes back all rules that were lent, also from subagents that still work.
+    pub fn end_loan(&self) {
+        let loan = std::mem::take(&mut *lock(&self.lent));
+        *lock(&loan) = RuleSet::default();
+    }
+
+    /// Whether the user forbids a tool that cannot ask for approval, or wants to be asked for it.
+    pub fn is_off(&self, tool: &str) -> bool {
+        let rules = lock(&self.rules);
+        rules.deny.iter().chain(&rules.ask).any(|rule| rule.covers(tool))
     }
 
     pub fn in_workspace(&self, path: &Path) -> bool {
@@ -365,16 +421,27 @@ impl Engine {
     /// Whether a search in `root` has to leave a file out: because it must not be read, or because
     /// the user wants to be asked first. Who agreed to the search agreed to what `root` is about.
     pub fn hides(&self, path: &Path, root: &Path) -> bool {
-        let rules = lock(&self.rules);
         let is_about = |rule: &Rule, path: &Path| rule.matches_path("read", path);
-        rules.deny.iter().any(|rule| is_about(rule, path))
-            || rules.ask.iter().any(|rule| is_about(rule, path) && !is_about(rule, root))
+        let hides = |rules: &RuleSet| {
+            rules.deny.iter().any(|rule| is_about(rule, path))
+                || rules.ask.iter().any(|rule| is_about(rule, path) && !is_about(rule, root))
+        };
+        let lent = lock(&self.lent).clone();
+        hides(&lock(&self.rules)) || hides(&lock(&lent))
     }
 
     /// Checks a call. `tool` is the canonical tool name, or `mcp__server__tool`.
     pub fn check(&self, tool: &str, access: &Access) -> Decision {
+        self.check_with(tool, access, &RuleSet::default())
+    }
+
+    /// Checks a call to which some more rules apply.
+    pub fn check_with(&self, tool: &str, access: &Access, more: &RuleSet) -> Decision {
         let mode = self.mode();
-        let rules = lock(&self.rules).clone();
+        let mut rules = lock(&self.rules).clone();
+        let lent = lock(&self.lent).clone();
+        rules.add(lock(&lent).clone());
+        rules.add(more.clone());
         let mut hints = Hints::default();
         if let Access::Shell { command, .. } = access {
             hints.suspects = disguise::suspects(command);
@@ -384,21 +451,22 @@ impl Engine {
         }
         let applies = |rule: &&Rule| self.applies(rule, tool, access, &hints);
         if let Some(rule) = rules.deny.iter().find(applies) {
-            return Decision::Deny(format!(
-                "Blocked by the user's permission rule {}. Do not try to get around it; find another way or tell the user what you need.",
-                rule.text
-            ));
+            return Decision::Deny {
+                reason: format!("Blocked by the user's permission rule {}.", rule.text),
+                advice: "Do not try to get around it; find another way or tell the user what you need.",
+            };
         }
         if self.read_only && !self.fits_plan(access) {
-            return Decision::Deny(
-                "This agent may only look and not change anything. Say in your answer what should be done instead.".into(),
-            );
+            return Decision::Deny {
+                reason: "This agent may only look and not change anything.".into(),
+                advice: "Say in your answer what should be done instead.",
+            };
         }
         if mode == Mode::Plan && !self.fits_plan(access) {
-            return Decision::Deny(
-                "Plan mode is on, so nothing may be changed yet. Finish the plan and present it."
-                    .into(),
-            );
+            return Decision::Deny {
+                reason: "Plan mode is on, so nothing may be changed yet.".into(),
+                advice: "Finish the plan and present it.",
+            };
         }
         let decision = if let Some(rule) = rules.ask.iter().find(applies) {
             let ask = Ask::new(format!("matches the ask rule {}", rule.text), None);
@@ -409,10 +477,13 @@ impl Engine {
             self.judge(tool, access, &hints, &rules.allow, mode)
         };
         match decision {
-            Decision::Ask(ask) if mode == Mode::DontAsk => Decision::Deny(format!(
-                "Not allowed: this {}, and this session does not ask for approval.",
-                ask.reason
-            )),
+            Decision::Ask(ask) if self.never_asks(mode) => Decision::Deny {
+                reason: format!(
+                    "Not allowed: this {}, and this session does not ask for approval.",
+                    ask.reason
+                ),
+                advice: "",
+            },
             decision => decision,
         }
     }
@@ -854,7 +925,7 @@ mod tests {
     }
 
     fn denies(decision: &Decision) -> bool {
-        matches!(decision, Decision::Deny(_))
+        matches!(decision, Decision::Deny { .. })
     }
 
     #[track_caller]
@@ -1276,6 +1347,87 @@ mod tests {
             assert_eq!(f.shell("make"), Decision::Allow, "{mode}");
         }
         assert!(!question(fixture(Mode::Default, &[], &[], &[]).shell("make")).by_rule);
+    }
+
+    #[test]
+    fn a_command_lends_its_rules_for_a_while() {
+        let f = fixture(Mode::Default, &[], &[], &["Bash(npm publish:*)"]);
+        let rules = |allow: &str, deny: &str| {
+            let (rules, problems) = f.engine.read_rules(&[allow.into()], &[deny.into()]);
+            assert_eq!(problems, Vec::<String>::new());
+            rules
+        };
+        let shell = |engine: &Engine, command: &str| {
+            engine.check("bash", &Access::Shell { command: command.into(), posix: true })
+        };
+        let before = f.engine.child(false, None);
+        f.engine.end_loan();
+        f.engine.lend(rules("Bash(npm *)", "Read(secret)"));
+        let during = f.engine.child(false, None);
+        for engine in [&f.engine, &during] {
+            assert_eq!(shell(engine, "npm test"), Decision::Allow);
+            // The user's own rules hold as well.
+            assert!(denies(&shell(engine, "npm publish")));
+            assert!(engine.hides(&f.cwd.join("secret"), &f.cwd));
+        }
+        assert!(denies(&f.read("secret")));
+        assert!(asks(&shell(&before, "npm test")), "this one began before that");
+        assert!(f.engine.rules().allow.is_empty());
+
+        // A second command adds to the first one.
+        f.engine.lend(rules("Bash(make:*)", "Bash(rm:*)"));
+        assert_eq!(shell(&during, "npm test && make"), Decision::Allow);
+
+        f.engine.end_loan();
+        for engine in [&f.engine, &during] {
+            assert!(asks(&shell(engine, "npm test")));
+            assert!(!engine.hides(&f.cwd.join("secret"), &f.cwd));
+        }
+
+        // Rules for a single call.
+        let more = rules("Bash(npm *)", "Bash(npm audit)");
+        let check = |command: &str| {
+            let access = Access::Shell { command: command.into(), posix: true };
+            f.engine.check_with("bash", &access, &more)
+        };
+        assert_eq!(check("npm test"), Decision::Allow);
+        assert!(denies(&check("npm audit")) && asks(&f.shell("npm test")));
+        let (rules, problems) = f.engine.read_rules(&["Bash(".into(), "Read".into()], &[]);
+        assert!(rules.allow.len() == 1 && problems.len() == 1, "{problems:?}");
+    }
+
+    #[test]
+    fn a_subagent_can_have_a_mode_of_its_own() {
+        let f = fixture(Mode::Default, &[], &["Edit(asked)"], &[]);
+        let edit = |engine: &Engine, name: &str| {
+            engine.check("edit", &Access::Edit(vec![f.cwd.join(name)]))
+        };
+        let editor = f.engine.child(false, Some(Mode::AcceptEdits));
+        let silent = f.engine.child(false, Some(Mode::DontAsk));
+        assert_eq!((editor.mode(), silent.mode()), (Mode::AcceptEdits, Mode::DontAsk));
+        assert_eq!(edit(&editor, "a"), Decision::Allow);
+        assert!(asks(&edit(&editor, "asked")) && denies(&edit(&silent, "a")));
+        // What it starts is no freer.
+        assert_eq!(silent.child(false, None).mode(), Mode::DontAsk);
+
+        // Another mode of the session was chosen for everything in it.
+        f.engine.set_mode(Mode::Plan);
+        assert!(denies(&edit(&editor, "a")) && denies(&edit(&silent, "a")));
+        let fetch = Access::Fetch { host: "x.org".into() };
+        assert!(asks(&editor.check("web_fetch", &fetch)));
+        assert!(denies(&silent.check("web_fetch", &fetch)), "it never asks");
+        f.engine.set_mode(Mode::BypassPermissions);
+        assert_eq!((edit(&editor, "a"), edit(&silent, "a")), (Decision::Allow, Decision::Allow));
+        assert!(denies(&edit(&f.engine.child(true, None), "a")));
+    }
+
+    #[test]
+    fn a_search_of_the_provider_is_off_if_a_rule_is_about_it() {
+        let is_off = |allow: &[&str], ask: &[&str], deny: &[&str]| {
+            fixture(Mode::Default, allow, ask, deny).engine.is_off("web_search")
+        };
+        assert!(is_off(&[], &[], &["WebSearch"]) && is_off(&[], &["web_search"], &[]));
+        assert!(!is_off(&["WebSearch"], &["WebFetch"], &["WebFetch", "Bash", "mcp__web"]));
     }
 
     #[test]

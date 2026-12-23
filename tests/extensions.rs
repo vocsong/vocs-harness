@@ -149,10 +149,13 @@ async fn an_extension_adds_a_tool_a_command_and_text() {
     let commands = agent.commands();
     let welcome = commands.iter().find(|command| command.name == "welcome").unwrap();
     assert_eq!((welcome.kind, welcome.hint.as_str()), (CommandKind::Extension, "NAME"));
-    assert!(agent.runs_extension("/welcome Mo"));
+    assert!(agent.runs_something("/welcome Mo"));
     let expanded = agent.expand("/welcome Mo").await.unwrap().unwrap();
-    let expected =
-        Expanded { message: Some("Here we go".into()), prompt: Some("Welcome Mo!".into()) };
+    let expected = Expanded {
+        message: Some("Here we go".into()),
+        prompt: Some("Welcome Mo!".into()),
+        terms: None,
+    };
     assert_eq!(expanded, expected);
 
     assert_eq!(agent.prompt(expanded.prompt.unwrap().as_str()).await, Outcome::Done);

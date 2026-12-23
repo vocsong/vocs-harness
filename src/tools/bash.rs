@@ -17,7 +17,7 @@ use super::{
 };
 use crate::{
     git,
-    permissions::Access,
+    permissions::{Access, shell::Script},
     proc::{Merged, Shell},
     types::ToolSpec,
     util::{first_line, format_duration, random_id},
@@ -113,7 +113,24 @@ impl Tool for Bash {
             return run_in_background(&args.command, process, cx);
         }
         let timeout = Duration::from_secs(args.timeout.unwrap_or(DEFAULT_TIMEOUT));
-        run_in_foreground(process, timeout, cx).await
+        let mut result = run_in_foreground(process, timeout, cx).await;
+        let code = result.details.as_ref().and_then(|details| details["exitCode"].as_i64());
+        if code == Some(1) && cx.shell.is_posix() && says_no(&args.command) {
+            result.is_error = false;
+        }
+        result
+    }
+}
+
+/// Whether exit code 1 is an answer of this command and not a failure, for example that a search
+/// found nothing. These are the ones that Claude Code knows.
+fn says_no(command: &str) -> bool {
+    let script = Script::parse(command);
+    let word = |at: usize| script.commands.last()?.words.get(at).map(|word| &**word);
+    match word(0) {
+        Some("grep" | "rg" | "egrep" | "fgrep" | "find" | "diff" | "test" | "[") => true,
+        Some("git") => matches!(word(1), Some("diff" | "grep")),
+        _ => false,
     }
 }
 
@@ -264,6 +281,18 @@ mod tests {
         let output = bash(&fixture(), json!({"command": "echo no; exit 3"})).await;
         assert_eq!((output.plain().as_str(), output.is_error), ("no\n\n[Exit code 3]", true));
         assert_eq!(output.details.unwrap()["exitCode"], 3);
+        for (command, is_error) in [
+            ("grep x /dev/null", false),
+            ("echo a | grep x", false),
+            ("test -e nothing", false),
+            ("grep x nothing", true),
+            ("false", true),
+            ("grep x /dev/null; false", true),
+        ] {
+            let output = bash(&fixture(), json!({"command": command})).await;
+            assert_eq!(output.is_error, is_error, "{command}");
+            assert!(output.plain().contains("[Exit code "), "{command}");
+        }
     }
 
     #[tokio::test]

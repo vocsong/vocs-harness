@@ -34,7 +34,7 @@ use crate::{
     permissions::Mode,
     session::{Session, list},
     tools::files::decode_image,
-    types::{Block, Effort, Origin},
+    types::{Block, Effort},
     util::lock,
 };
 
@@ -230,7 +230,7 @@ pub async fn run(args: &RunArgs) -> anyhow::Result<u8> {
         }
         // These can take long or ask the user something, so other commands have to get through.
         let is_long = matches!(command.as_str(), "compact" | "bash" | "reload")
-            || body["message"].as_str().is_some_and(|text| agent.runs_extension(text));
+            || body["message"].as_str().is_some_and(|text| agent.runs_something(text));
         let work = {
             let (agent, remote) = (agent.clone(), remote.clone());
             async move {
@@ -272,10 +272,10 @@ async fn send(agent: &Agent, body: &Value, when: When) -> Result<Value, String> 
             content.push(Block::Image { source: decode_image(&image.data)? });
         }
     }
-    let mut message = None;
+    let (mut message, mut terms) = (None, None);
     if let Some(expanded) = agent.expand(&text).await {
         let expanded = expanded?;
-        message = expanded.message;
+        (message, terms) = (expanded.message, expanded.terms);
         let Some(prompt) = expanded.prompt else {
             return Ok(json!({"running": agent.is_running(), "message": message}));
         };
@@ -287,7 +287,7 @@ async fn send(agent: &Agent, body: &Value, when: When) -> Result<Value, String> 
     if content.is_empty() {
         return Err("the message is empty".into());
     }
-    agent.send(UserInput { content, origin: Origin::Prompt }, when);
+    agent.send(UserInput { content, terms, ..UserInput::default() }, when);
     Ok(json!({"running": true, "message": message}))
 }
 

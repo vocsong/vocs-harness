@@ -284,6 +284,22 @@ async fn a_project_has_to_be_trusted_first() {
 }
 
 #[tokio::test]
+async fn trust_from_the_command_line_is_a_decision_as_well() {
+    let world = World::new([]).await;
+    let dir = world.path(".vocs-harness");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("settings.json"), r#"{"permissions": {"allow": ["Bash"]}}"#).unwrap();
+    for (keys, code, end) in [("enter", 1, "Not trusted: "), ("y enter", 0, "\nTrusted: ")] {
+        let mut vh = Terminal::start(&world, &["trust"]);
+        vh.wait_for("[y/N]").await;
+        assert!(vh.screen().contains("- allows"), "{}", vh.screen());
+        vh.press(keys).await;
+        assert_eq!(vh.exit_code().await, code);
+        assert!(vh.screen().contains(end), "{}", vh.screen());
+    }
+}
+
+#[tokio::test]
 async fn the_model_is_the_one_that_was_written() {
     let world = World::new([]).await;
     let vh = start(&world, &[]).await;
@@ -364,6 +380,50 @@ async fn a_refused_prompt_comes_back_to_be_changed() {
     vh.wait_for("Done.").await;
     let calls = world.api.calls();
     assert!(!calls[1].transcript().contains("something bad"), "{}", calls[1].transcript());
+    world.check_history();
+}
+
+/// Sent again, it would not be the same without its file.
+#[tokio::test]
+async fn a_command_that_is_not_sent_comes_back_as_it_was_written() {
+    let world = World::new([
+        Reply::new([call("bash", json!({"command": "sleep 60"}))]),
+        Reply::text("I see it."),
+    ])
+    .await;
+    let dir = world.path(".vocs-harness/commands");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("make.md"), "Made: !`mkdir made; echo it`").unwrap();
+    std::fs::write(dir.join("note.md"), "Take a note: $1").unwrap();
+    let vh = start(&world, &[]).await;
+    let field = |text: &'static str| {
+        let line = format!("\n> {text}\n");
+        vh.wait_until("the text in the field", move |screen| screen.contains(&line))
+    };
+    vh.send("wait").await;
+    vh.wait_for("sleep 60").await;
+    vh.send("/note milk").await;
+    vh.wait_for("Take a note: milk").await;
+    vh.press("escape").await;
+    field("/note milk").await;
+    vh.press("ctrl+c").await;
+
+    vh.send("/make").await;
+    vh.wait_for("Run this command?").await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    vh.press("escape").await;
+    vh.wait_for("because you declined its command").await;
+    field("/make").await;
+    assert!(!world.path("made").exists());
+    vh.press("enter").await;
+    vh.wait_for("Run this command?").await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    vh.press("enter").await;
+    vh.wait_for("I see it.").await;
+    assert!(world.path("made").is_dir());
+    let screen = vh.screen();
+    assert!(screen.contains("> /make\n") && !screen.contains("Made: it"), "{screen}");
+    assert!(world.api.calls()[1].last_input().ends_with("Made: it"));
     world.check_history();
 }
 

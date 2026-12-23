@@ -16,12 +16,12 @@ use crate::{
     checkpoints::Change,
     hooks::{self, Event, Permission},
     mcp, paths,
-    permissions::{Access, Ask, Decision, rules::claude_tool},
+    permissions::{Access, Ask, Decision, RuleSet, rules::claude_tool},
     provider::anthropic::INVALID_JSON,
     session::EntryKind,
     tools::{Tool, ToolBox, ToolContext, ToolOutput, in_brief, schema},
     types::{ResultContent, ToolCall, ToolResult, join_text},
-    util::first_line,
+    util::{ellipsize, first_line, random_id},
 };
 
 /// How long tools get to finish after the user stopped the run.
@@ -83,30 +83,53 @@ impl Ready {
 }
 
 /// Why a call does not run.
+#[derive(Default)]
 struct Refused {
-    /// The model gets this as the result.
-    answer: String,
+    reason: String,
+    /// What the model should do now.
+    advice: &'static str,
+    /// What hooks want the model to know.
+    context: Vec<String>,
+    /// The user said no.
+    is_declined: bool,
     /// Set if the run ends as well.
     outcome: Option<Outcome>,
 }
 
 impl Refused {
+    fn new(reason: impl Into<String>, advice: &'static str) -> Self {
+        Self { reason: reason.into(), advice, ..Self::default() }
+    }
+
     /// What a hook or an extension does not let through.
     fn by_hook(verdict: &hooks::Outcome) -> Option<Self> {
         if let Some(reason) = &verdict.stop {
+            let outcome = Some(Outcome::Stopped { reason: reason.clone() });
             return Some(Self {
-                answer: "Not run, because a hook ended the run.".into(),
-                outcome: Some(Outcome::Stopped { reason: reason.clone() }),
+                outcome,
+                ..Self::new("Not run, because a hook ended the run.", "")
             });
         }
         let reason = verdict.block.as_ref()?;
-        Some(format!("A hook blocked this call: {reason}").into())
+        Some(Self::new(format!("A hook blocked this call: {reason}"), ""))
+    }
+
+    /// The model gets this as the result.
+    fn answer(&self) -> String {
+        let mut answer = self.reason.clone();
+        if !self.advice.is_empty() {
+            answer = format!("{answer} {}", self.advice);
+        }
+        for text in &self.context {
+            answer.push_str(&format!("\n\n{}", added(text)));
+        }
+        answer
     }
 }
 
 impl From<String> for Refused {
-    fn from(answer: String) -> Self {
-        Self { answer, outcome: None }
+    fn from(reason: String) -> Self {
+        Self::new(reason, "")
     }
 }
 
@@ -205,7 +228,7 @@ impl Inner {
                 results[index] = Some(self.answer(call, ToolOutput::error(reason)));
                 continue;
             }
-            match self.check(call, cancel).await {
+            match self.check(call, &RuleSet::default(), cancel).await {
                 Ok(ready) => {
                     if let Access::Read(targets) | Access::Edit(targets) = &ready.access {
                         batch.visited.extend(targets.iter().cloned());
@@ -227,7 +250,7 @@ impl Inner {
                     });
                 }
                 Err(refused) => {
-                    let output = ToolOutput::error(refused.answer);
+                    let output = ToolOutput::error(refused.answer());
                     results[index] = Some(self.answer(call, output));
                     batch.outcome = refused.outcome;
                 }
@@ -292,10 +315,71 @@ impl Inner {
         });
     }
 
-    /// Finds out whether a call can and may run.
+    /// Runs the commands in a prompt of the user and returns what they printed. They are checked
+    /// like those of the agent, and `rules` count as well. The error says why the prompt cannot be
+    /// sent.
+    pub(super) async fn run_for_prompt(
+        self: &Arc<Self>,
+        commands: &[String],
+        rules: &RuleSet,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<String>, String> {
+        if self.tools().get("bash").is_none() {
+            return Err("it runs commands, and the tool bash is switched off".into());
+        }
+        // All questions come before the first command.
+        let mut ready = Vec::new();
+        for command in commands {
+            let id = format!("prompt_{}", random_id(6));
+            let call = ToolCall { id, name: "bash".into(), input: json!({"command": command}) };
+            match self.check(&call, rules, cancel).await {
+                Ok(checked) => ready.push(checked),
+                Err(_) if cancel.is_cancelled() => return Err("you stopped it".into()),
+                Err(refused) => {
+                    let shown = first_line(command, 200);
+                    if refused.is_declined {
+                        return Err(format!("you declined its command `{shown}`"));
+                    }
+                    let mut why = format!("of its command `{shown}`. {}", refused.reason);
+                    let posix = self.shared.shell.is_posix();
+                    let access = Access::Shell { command: command.clone(), posix };
+                    if let Decision::Ask(ask) = self.engine.check_with("bash", &access, rules)
+                        && !ask.suggestions.is_empty()
+                        && !self.frontend.can_ask()
+                    {
+                        let quote = |rule: &str| if rule.contains('"') { '\'' } else { '"' };
+                        let options = ask.suggestions.iter().map(|rule| {
+                            let quote = quote(rule);
+                            format!("--allow {quote}{rule}{quote}")
+                        });
+                        let options = options.collect::<Vec<_>>().join(" ");
+                        why.push_str(&format!(" You can give it in advance with {options}."));
+                    }
+                    return Err(why);
+                }
+            }
+        }
+        let mut printed = Vec::new();
+        for (ready, command) in ready.into_iter().zip(commands) {
+            let (result, _) = self.run_one(ready, Vec::new(), cancel).await;
+            if cancel.is_cancelled() {
+                return Err("you stopped it".into());
+            }
+            let text = result.text();
+            if result.is_error {
+                let shown = first_line(command, 200);
+                return Err(format!("its command `{shown}` failed:\n{}", ellipsize(&text, 2_000)));
+            }
+            printed.push(text);
+        }
+        Ok(printed)
+    }
+
+    /// Finds out whether a call can and may run. `rules` apply besides the usual ones.
     async fn check(
         self: &Arc<Self>,
         call: &ToolCall,
+        rules: &RuleSet,
         cancel: &CancellationToken,
     ) -> Result<Ready, Refused> {
         let tools = self.tools();
@@ -319,12 +403,9 @@ impl Inner {
             () = cancel.cancelled() => return Err(STOPPED.to_owned().into()),
         };
         let context = std::mem::take(&mut verdict.context);
-        match self.permit(ready, verdict, cancel).await {
+        match self.permit(ready, verdict, rules, cancel).await {
             Ok(ready) => Ok(Ready { context, ..ready }),
-            Err(Refused { answer, outcome }) => {
-                let parts = std::iter::once(answer).chain(context.iter().map(|text| added(text)));
-                Err(Refused { answer: parts.collect::<Vec<_>>().join("\n\n"), outcome })
-            }
+            Err(refused) => Err(Refused { context, ..refused }),
         }
     }
 
@@ -359,6 +440,7 @@ impl Inner {
         self: &Arc<Self>,
         mut ready: Ready,
         verdict: hooks::Outcome,
+        rules: &RuleSet,
         cancel: &CancellationToken,
     ) -> Result<Ready, Refused> {
         if let Some(refused) = Refused::by_hook(&verdict) {
@@ -367,17 +449,18 @@ impl Inner {
         if let Some(input) = verdict.updated_input {
             ready = ready.with_input(input, &self.cwd)?;
         }
-        match (self.engine.check(&ready.name, &ready.access), verdict.permission) {
-            (Decision::Deny(reason), _) => Err(reason.into()),
+        let decision = self.engine.check_with(&ready.name, &ready.access, rules);
+        match (decision, verdict.permission) {
+            (Decision::Deny { reason, advice }, _) => Err(Refused::new(reason, advice)),
             // A hook can answer for the user, unless a rule says that the user wants to be asked.
             (Decision::Ask(ask), Some(Permission::Allow)) if !ask.by_rule => Ok(ready),
-            (Decision::Ask(ask), _) => self.approve(ready, ask, cancel).await,
+            (Decision::Ask(ask), _) => self.approve(ready, ask, rules, cancel).await,
             (Decision::Allow, Some(Permission::Ask)) => {
                 let mut reason = "was held back by a hook".to_owned();
                 if let Some(why) = verdict.reason {
                     reason.push_str(&format!(" ({why})"));
                 }
-                self.approve(ready, Ask::new(reason, None), cancel).await
+                self.approve(ready, Ask::new(reason, None), rules, cancel).await
             }
             (Decision::Allow, _) => Ok(ready),
         }
@@ -407,6 +490,7 @@ impl Inner {
         self: &Arc<Self>,
         mut ready: Ready,
         mut ask: Ask,
+        rules: &RuleSet,
         cancel: &CancellationToken,
     ) -> Result<Ready, Refused> {
         let mut payload = self.tool_payload(&ready);
@@ -422,19 +506,19 @@ impl Inner {
             let Some(input) = verdict.updated_input else { return Ok(ready) };
             let input = hooks::own_input(&ready.call.name, &ready.call.input, input);
             ready = ready.with_input(input, &self.cwd)?;
-            match self.engine.check(&ready.name, &ready.access) {
-                Decision::Deny(reason) => return Err(reason.into()),
+            match self.engine.check_with(&ready.name, &ready.access, rules) {
+                Decision::Deny { reason, advice } => return Err(Refused::new(reason, advice)),
                 Decision::Ask(other) if other.by_rule => ask = other,
                 _ => return Ok(ready),
             }
         }
 
         if !self.frontend.can_ask() {
-            return Err(format!(
-                "Not allowed: this {}, which needs approval, and nobody is there to give it. Find another way, or say what you could not do.",
+            let reason = format!(
+                "Not allowed: this {}, which needs approval, and nobody is there to give it.",
                 ask.reason
-            )
-            .into());
+            );
+            return Err(Refused::new(reason, "Find another way, or say what you could not do."));
         }
         let Ready { call, title, .. } = &ready;
         self.notify(
@@ -476,7 +560,8 @@ impl Inner {
                     Some(feedback) => format!("The user declined this call and said: {feedback}"),
                     None => "The user declined this call.".into(),
                 };
-                Err(Refused { answer, outcome: stop.then_some(Outcome::Declined) })
+                let outcome = stop.then_some(Outcome::Declined);
+                Err(Refused { is_declined: true, outcome, ..Refused::new(answer, "") })
             }
         }
     }

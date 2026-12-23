@@ -33,15 +33,15 @@ use super::{
 };
 use crate::{
     agent::{
-        Agent, AgentEvent, Approval, ApprovalRequest, Expanded, Frontend, Interceptor, Level,
-        Outcome, PlanReview, Question, UserInput, When,
+        Agent, AgentEvent, Approval, ApprovalRequest, CommandKind, Expanded, Frontend, Interceptor,
+        Level, Outcome, PlanReview, Question, Terms, UserInput, When,
     },
     cli::{RunArgs, input::attach, setup::Setup},
     config::KeyList,
     git,
     paths::{self, Home},
     permissions::Mode,
-    types::{Block, ImageSource, Origin},
+    types::{Block, ImageSource},
     util::{first_line, plural},
 };
 
@@ -417,9 +417,16 @@ impl App {
         match &session.entry(entry)?.kind {
             crate::session::EntryKind::Message {
                 message: crate::types::Message::User { content, .. },
-            } => Some(draft(content)),
+            } => Some(self.written(content)),
             _ => None,
         }
+    }
+
+    /// The same for the content of a message. A command comes back as one, so that all that its
+    /// file says applies again.
+    fn written(&self, content: &[Block]) -> (String, Vec<ImageSource>) {
+        let (text, images) = draft(content);
+        (self.transcript.short(content).map_or(text, str::to_owned), images)
     }
 
     fn moved(&mut self, restored: &[PathBuf], skipped: &[(PathBuf, String)]) {
@@ -891,14 +898,14 @@ impl App {
             if let Some(command) = commands::find(name) {
                 return self.command(&agent, command, arguments);
             }
-            if agent.commands().iter().any(|command| command.name == name) {
-                return self.expand(&agent, written, when);
+            if let Some(command) = agent.commands().iter().find(|command| command.name == name) {
+                return self.expand(&agent, command.kind, written, when);
             }
             self.note(Level::Warning, format!("There is no command /{name}. /help shows them."));
             self.editor.put_back(&written.text, written.images);
             return;
         }
-        self.send(&agent, text, written.images, when);
+        self.send(&agent, text, written.images, None, when);
     }
 
     /// Runs a command of the user, which the model sees with the next message unless it is private.
@@ -912,23 +919,24 @@ impl App {
     }
 
     /// Runs a command that a file, a skill or an extension offers.
-    fn expand(&mut self, agent: &Agent, written: Written, when: When) {
+    fn expand(&mut self, agent: &Agent, kind: CommandKind, written: Written, when: When) {
         let text = written.text.trim().to_owned();
         let work = {
             let (agent, text) = (agent.clone(), text.clone());
             async move { agent.expand(&text).await }
         };
         let name = text.split_whitespace().next().unwrap_or_default().to_owned();
-        self.spawn(&format!("Running {name}"), true, work, move |app, result| {
+        let apart = kind == CommandKind::Extension;
+        self.spawn(&format!("Running {name}"), apart, work, move |app, result| {
             let Some(agent) = app.agent.clone() else { return };
             match result {
-                Some(Ok(Expanded { message, prompt })) => {
+                Some(Ok(Expanded { message, prompt, terms })) => {
                     if let Some(message) = message {
                         app.transcript.page(message);
                     }
                     if let Some(prompt) = prompt {
                         app.transcript.abbreviate(&prompt, &text);
-                        app.send(&agent, &prompt, written.images, when);
+                        app.send(&agent, &prompt, written.images, terms, when);
                     }
                 }
                 Some(Err(error)) => {
@@ -940,7 +948,14 @@ impl App {
         });
     }
 
-    pub fn send(&mut self, agent: &Agent, text: &str, images: Vec<ImageSource>, when: When) {
+    pub fn send(
+        &mut self,
+        agent: &Agent,
+        text: &str,
+        images: Vec<ImageSource>,
+        terms: Option<Arc<Terms>>,
+        when: When,
+    ) {
         let mut content: Vec<Block> =
             images.into_iter().map(|source| Block::Image { source }).collect();
         for path in complete::mentions(text) {
@@ -960,13 +975,13 @@ impl App {
         if !text.is_empty() {
             content.push(Block::text(text));
         }
-        agent.send(UserInput { content, origin: Origin::Prompt }, when);
+        agent.send(UserInput { content, terms, ..UserInput::default() }, when);
     }
 
     /// Puts messages that were not sent back into the field.
     fn put_back(&mut self, messages: &[UserInput]) {
         for message in messages.iter().rev() {
-            let (text, images) = draft(&message.content);
+            let (text, images) = self.written(&message.content);
             self.editor.put_back(&text, images);
         }
     }

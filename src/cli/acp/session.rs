@@ -141,7 +141,7 @@ impl Interceptor for Front {
                 }
             }
             AgentEvent::UserMessage { entry, origin, content } if origin.is_human() => {
-                let input = UserInput { content: content.clone(), origin: *origin };
+                let input = UserInput { content: content.clone(), ..UserInput::default() };
                 if std::mem::take(&mut *lock(&self.untitled)) {
                     self.send(Item::Title(first_title(&input)));
                 }
@@ -376,11 +376,12 @@ impl Open {
             let mut sends = true;
             match expanded {
                 None => {}
-                Some(Ok(Expanded { message, prompt })) => {
+                Some(Ok(Expanded { message, prompt, terms })) => {
                     if let Some(message) = message {
                         self.front.send(Item::Say(message));
                     }
                     sends = prompt.is_some();
+                    input.terms = terms;
                     if let Some(prompt) = prompt {
                         input.content.pop();
                         input.content.push(Block::text(prompt));

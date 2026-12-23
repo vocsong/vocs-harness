@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 use serde_path_to_error::Track;
 
 use crate::{
+    agent::resources::{Resources, Sources},
     git,
     hooks::{self, HookConfig},
     mcp::ServerConfig,
@@ -418,6 +419,9 @@ pub fn load(home: &Home, cwd: &Path, trust: Option<bool>) -> Loaded {
             loaded.risks.push(format!("loads the extension {}", entry.file_name().display()));
         }
         loaded.risks.extend(git::risks(&root, |_| false).into_iter().map(|risk| risk.what));
+        let claude = loaded.settings.compat.claude != Some(false);
+        let sources = Sources { claude, ..Sources::default() };
+        loaded.risks.extend(Resources::load(home, cwd, sources).risks);
         loaded.needs_trust = !loaded.risks.is_empty();
         // An untrusted project can only make things stricter.
         loaded.settings.permissions.ask.extend(project.permissions.ask);

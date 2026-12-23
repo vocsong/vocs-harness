@@ -7,9 +7,15 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use super::{
+    events::Terms,
+    templates::{self, Part, Values},
+};
 use crate::{
     paths::{self, Home, PROJECT_DIR},
+    permissions::{Mode, rules::split_rules},
     read,
+    types::Effort,
     util::ellipsize,
 };
 
@@ -20,36 +26,99 @@ pub struct Instructions {
     pub text: String,
 }
 
+/// Where a file is from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Origin {
+    /// From one of Claude Code's folders.
+    pub claude: bool,
+    /// It is the user's own, or the user trusts the project. Only then can it widen what runs
+    /// without a question.
+    pub trusted: bool,
+}
+
 /// Instructions for one kind of task. The model reads the file when it needs it.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Skill {
     pub name: String,
     pub description: String,
+    /// More about when to use it, for the model.
+    pub when: String,
+    /// What to write after the name.
+    pub hint: String,
     pub path: PathBuf,
+    pub origin: Origin,
     /// Only the user can start it.
     pub manual: bool,
+    /// Only the agent can start it.
+    pub automatic: bool,
 }
 
 /// A prompt that the user can send as `/name`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Command {
     pub name: String,
     pub description: String,
     pub hint: String,
     pub path: PathBuf,
+    pub origin: Origin,
 }
 
 /// A type of subagent.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct AgentKind {
     pub name: String,
     pub description: String,
     pub prompt: String,
     /// `None` gives it every tool that a subagent can have.
     pub tools: Option<Vec<String>>,
+    /// The tools that it does not get in any case.
+    pub without: Vec<String>,
     pub model: Option<String>,
+    pub effort: Option<Effort>,
+    pub max_turns: Option<u32>,
+    /// The skills that it knows from the start.
+    pub skills: Vec<String>,
+    /// The agent never waits for it.
+    pub background: bool,
+    /// Its own permission mode, while that of the session is the default one.
+    pub mode: Option<Mode>,
     /// Its commands may not change anything.
     pub read_only: bool,
+    /// What its file sets without effect.
+    pub lacks: Vec<&'static str>,
+}
+
+impl AgentKind {
+    /// What the user should know before relying on what the file says.
+    pub fn caveat(&self) -> Option<String> {
+        caveat(&format!("the agent type {}", self.name), &self.lacks)
+    }
+}
+
+/// Says that not all of a file has an effect.
+fn caveat(what: &str, lacks: &[&'static str]) -> Option<String> {
+    let lacks = lacks.join(", ");
+    (!lacks.is_empty()).then(|| format!("Not all that {what} sets has an effect: {lacks}."))
+}
+
+/// A command or a skill that the user started, with the arguments in place. What it wants to run
+/// has not run yet.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Draft {
+    pub parts: Vec<Part>,
+    pub terms: Terms,
+    /// The shell that its commands are for, if the file says so.
+    pub shell: Option<String>,
+    /// What the file sets without effect.
+    pub caveat: Option<String>,
+}
+
+/// What a file can ask for with variables such as `${CLAUDE_SESSION_ID}`.
+#[derive(Debug, Clone, Default)]
+pub struct Facts {
+    pub project: PathBuf,
+    pub session: String,
+    pub effort: Option<Effort>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -59,6 +128,8 @@ pub struct Resources {
     pub commands: Vec<Command>,
     pub agents: Vec<AgentKind>,
     pub warnings: Vec<String>,
+    /// What files of the project want to do without a question, and may not without trust.
+    pub risks: Vec<String>,
     pub(super) sources: Sources,
     /// Instructions of a project come from inside this folder only.
     pub(super) fence: Option<PathBuf>,
@@ -88,9 +159,7 @@ impl Resources {
                 name: "general".into(),
                 description: "For tasks with several steps, including changes to files".into(),
                 prompt: GENERAL.into(),
-                tools: None,
-                model: None,
-                read_only: false,
+                ..AgentKind::default()
             },
             AgentKind {
                 name: "explore".into(),
@@ -99,30 +168,36 @@ impl Resources {
                         .into(),
                 prompt: EXPLORE.into(),
                 tools: Some(["read", "grep", "glob", "bash", "web_fetch"].map(String::from).into()),
-                model: None,
                 read_only: true,
+                ..AgentKind::default()
             },
         ];
 
         // Later folders win, so the project comes after the user and our own after Claude Code's.
         let user = paths::user_home();
         let dirs = paths::dirs_from_root(cwd);
-        let mut roots = Vec::new();
+        let mut roots: Vec<(PathBuf, Origin)> = Vec::new();
+        let mut add = |root: PathBuf, claude: bool, trusted: bool| {
+            // The user's own folder can be that of the project as well, for example in `~`.
+            let root = paths::real_path(&root);
+            if roots.iter().all(|(other, _)| *other != root) {
+                roots.push((root, Origin { claude, trusted }));
+            }
+        };
         if claude {
-            roots.push(user.join(".claude"));
+            add(user.join(".claude"), true, true);
         }
-        roots.push(home.0.clone());
+        add(home.0.clone(), false, true);
         for dir in &dirs {
             if claude {
-                roots.push(dir.join(".claude"));
+                add(dir.join(".claude"), true, sources.trusted);
             }
-            roots.push(dir.join(PROJECT_DIR));
+            add(dir.join(PROJECT_DIR), false, sources.trusted);
         }
-        roots.dedup();
-        for root in &roots {
-            resources.load_skills(&root.join("skills"));
-            resources.load_commands(&root.join("commands"), "");
-            resources.load_agents(&root.join("agents"));
+        for (root, origin) in roots {
+            resources.load_skills(&root.join("skills"), origin);
+            resources.load_commands(&root.join("commands"), "", origin);
+            resources.load_agents(&root.join("agents"), origin);
         }
         resources.skills.sort_by(|a, b| a.name.cmp(&b.name));
         resources.commands.sort_by(|a, b| a.name.cmp(&b.name));
@@ -162,33 +237,42 @@ impl Resources {
         (found.collect(), reader.warnings)
     }
 
-    fn load_skills(&mut self, dir: &Path) {
+    fn load_skills(&mut self, dir: &Path, origin: Origin) {
         for path in list(dir) {
             let file = if path.is_dir() { path.join("SKILL.md") } else { continue };
             let Some(text) = read::optional(&file, &mut self.warnings) else { continue };
-            let (fields, _) = frontmatter(&text);
-            let folder = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-            let name =
-                fields.get("name").filter(|name| !name.is_empty()).cloned().unwrap_or(folder);
-            let Some(description) = fields.get("description").filter(|text| !text.is_empty())
-            else {
-                self.warnings
-                    .push(format!("The skill {} has no description.", paths::tilde(&file)));
+            let (fields, body) = frontmatter(&text);
+            let folder = path.file_name().unwrap_or_default().to_string_lossy();
+            // One with spaces cannot be written behind the `/`.
+            let name = fields.text("name").filter(|name| !name.contains(char::is_whitespace));
+            let name = name.unwrap_or(&folder).to_owned();
+            let description =
+                fields.text("description").map_or_else(|| heading(body), str::to_owned);
+            if description.is_empty() {
+                self.warnings.push(format!("The skill {} is empty.", paths::tilde(&file)));
                 continue;
-            };
-            let manual =
-                fields.get("disable-model-invocation").is_some_and(|value| value == "true");
+            }
+            self.note_risk(&name, &fields, origin);
             self.skills.retain(|skill| skill.name != name);
-            self.skills.push(Skill { name, description: description.clone(), path: file, manual });
+            self.skills.push(Skill {
+                name,
+                description,
+                when: fields.text("when_to_use").unwrap_or_default().to_owned(),
+                hint: fields.text("argument-hint").unwrap_or_default().to_owned(),
+                path: file,
+                origin,
+                manual: fields.flag("disable-model-invocation") == Some(true),
+                automatic: fields.flag("user-invocable") == Some(false),
+            });
         }
     }
 
-    fn load_commands(&mut self, dir: &Path, prefix: &str) {
+    fn load_commands(&mut self, dir: &Path, prefix: &str, origin: Origin) {
         for path in list(dir) {
             let stem = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
             let name = format!("{prefix}{stem}");
             if path.is_dir() {
-                self.load_commands(&path, &format!("{name}:"));
+                self.load_commands(&path, &format!("{name}:"), origin);
                 continue;
             }
             if path.extension().is_none_or(|extension| extension != "md") {
@@ -196,23 +280,32 @@ impl Resources {
             }
             let Some(text) = read::optional(&path, &mut self.warnings) else { continue };
             let (fields, body) = frontmatter(&text);
-            let first = || body.lines().find(|line| !line.trim().is_empty()).unwrap_or("").trim();
             let description =
-                fields.get("description").cloned().unwrap_or_else(|| ellipsize(first(), 80));
-            let hint = fields.get("argument-hint").cloned().unwrap_or_default();
+                fields.text("description").map_or_else(|| heading(body), str::to_owned);
+            let hint = fields.text("argument-hint").unwrap_or_default().to_owned();
+            self.note_risk(&name, &fields, origin);
             self.commands.retain(|command| command.name != name);
-            self.commands.push(Command { name, description, hint, path });
+            self.commands.push(Command { name, description, hint, path, origin });
         }
     }
 
-    fn load_agents(&mut self, dir: &Path) {
+    /// Remembers what a command or a skill wants to do without a question.
+    fn note_risk(&mut self, name: &str, fields: &Fields, origin: Origin) {
+        let allowed = fields.rules("allowed-tools");
+        if !origin.trusted && !allowed.is_empty() {
+            let allowed = allowed.join(", ");
+            self.risks.push(format!("lets /{name} do this without asking: {allowed}"));
+        }
+    }
+
+    fn load_agents(&mut self, dir: &Path, origin: Origin) {
         for path in list(dir) {
             if path.extension().is_none_or(|extension| extension != "md") {
                 continue;
             }
             let Some(text) = read::optional(&path, &mut self.warnings) else { continue };
             let (fields, body) = frontmatter(&text);
-            let (Some(name), Some(description)) = (fields.get("name"), fields.get("description"))
+            let (Some(name), Some(description)) = (fields.text("name"), fields.text("description"))
             else {
                 self.warnings.push(format!(
                     "The agent {} needs a name and a description.",
@@ -220,26 +313,20 @@ impl Resources {
                 ));
                 continue;
             };
-            let tools = fields.get("tools").map(|tools| {
-                tools
-                    .split(',')
-                    .map(|tool| tool.trim().to_owned())
-                    .filter(|tool| !tool.is_empty())
-                    .collect()
-            });
-            let model =
-                fields.get("model").filter(|model| !model.is_empty() && *model != "inherit");
-            self.agents.retain(|agent| agent.name != *name);
-            self.agents.push(AgentKind {
-                name: name.clone(),
-                description: description.clone(),
+            let mut kind = AgentKind {
+                name: name.to_owned(),
+                description: description.to_owned(),
                 prompt: body.trim().to_owned(),
-                tools: tools.filter(|tools: &Vec<String>| {
-                    !tools.is_empty() && !tools.contains(&"*".into())
-                }),
-                model: model.cloned(),
-                read_only: false,
-            });
+                ..AgentKind::default()
+            };
+            for problem in kind.read(&fields, origin) {
+                self.warnings.push(format!("In {}, {problem}.", paths::tilde(&path)));
+            }
+            if fields.word("permissionMode") == Some("acceptEdits") && !origin.trusted {
+                self.risks.push(format!("lets the subagent {name} edit files without asking"));
+            }
+            self.agents.retain(|agent| agent.name != kind.name);
+            self.agents.push(kind);
         }
     }
 
@@ -253,28 +340,167 @@ impl Resources {
         self.agents.iter().find(|agent| agent.name == name)
     }
 
-    /// Turns the name of a command or skill into the prompt that it stands for. `None` if there is
-    /// neither with that name.
-    pub fn expand(&self, name: &str, arguments: &str) -> Option<Result<String, String>> {
-        let load = |path: &Path| {
-            read::text(path)
-                .map(|(text, _)| text)
-                .map_err(|error| format!("Cannot read {}: {error}", paths::tilde(path)))
+    /// What the user starts with `/name arguments`. `None` if there is nothing with that name.
+    pub fn draft(
+        &self,
+        name: &str,
+        arguments: &str,
+        facts: &Facts,
+    ) -> Option<Result<Draft, String>> {
+        let (path, origin, skill) = self.find(name)?;
+        let text = match read::text(path) {
+            Ok((text, _)) => text.replace("\r\n", "\n"),
+            Err(error) => {
+                return Some(Err(format!("Cannot read {}: {error}", paths::tilde(path))));
+            }
         };
-        if let Some(command) = self.commands.iter().find(|command| command.name == name) {
-            return Some(load(&command.path).map(|text| fill(frontmatter(&text).1, arguments)));
-        }
-        let name = name.strip_prefix("skill:").unwrap_or(name);
-        let skill = self.skills.iter().find(|skill| skill.name == name)?;
-        Some(load(&skill.path).map(|text| {
-            let body = fill(frontmatter(&text).1, arguments);
-            let dir = skill.path.parent().unwrap_or(&skill.path);
-            format!(
-                "Use the skill \"{}\". Paths in it are relative to {}.\n\n{body}",
+        let (fields, body) = frontmatter(&text);
+        let dir = path.parent().unwrap_or(path);
+        // With slashes, so that bash understands them on Windows as well.
+        let slashes = |path: &Path| match cfg!(windows) {
+            true => path.to_string_lossy().replace('\\', "/"),
+            false => path.to_string_lossy().into_owned(),
+        };
+        let effort = fields.word("effort").and_then(|effort| effort.parse().ok());
+        let effort_now = effort.or(facts.effort).map_or(String::new(), |level| level.to_string());
+        let values = Values {
+            arguments,
+            names: names(fields.text("arguments").unwrap_or_default()),
+            variables: vec![
+                ("CLAUDE_SKILL_DIR", slashes(dir)),
+                ("CLAUDE_PROJECT_DIR", slashes(&facts.project)),
+                ("CLAUDE_SESSION_ID", facts.session.clone()),
+                ("CLAUDE_EFFORT", effort_now),
+            ],
+            claude: origin.claude,
+        };
+        let mut parts = templates::fill(body, &values);
+        if let Some(skill) = skill {
+            let intro = format!(
+                "Use the skill \"{}\". Paths in it are relative to {}.\n\n",
                 skill.name,
                 dir.display()
-            )
+            );
+            parts.insert(0, Part::Text(intro));
+        }
+
+        let mut lacks = Vec::new();
+        if fields.word("context") == Some("fork") {
+            lacks.push("it runs in this conversation, not in a subagent");
+        }
+        if fields.0.contains_key("hooks") {
+            lacks.push("its hooks do not run");
+        }
+        let rules = |name: &str| {
+            let rules = fields.rules(name).into_iter().map(|rule| {
+                let fill = |rule: String, (name, value): &(&str, String)| {
+                    rule.replace(&format!("${{{name}}}"), value)
+                };
+                values.variables.iter().fold(rule, fill)
+            });
+            rules.collect::<Vec<String>>()
+        };
+        let mut allow = rules("allowed-tools");
+        if !origin.trusted && !allow.is_empty() {
+            lacks.push(
+                "it has to ask for what is in `allowed-tools`, because you do not trust this project (`vh trust` changes that)",
+            );
+            allow.clear();
+        }
+        let from = format!("/{name}");
+        Some(Ok(Draft {
+            parts,
+            shell: fields.word("shell").map(str::to_lowercase),
+            caveat: caveat(&from, &lacks),
+            terms: Terms {
+                from,
+                allow,
+                deny: rules("disallowed-tools"),
+                model: fields.word("model").filter(|model| *model != "inherit").map(str::to_owned),
+                effort,
+            },
         }))
+    }
+
+    /// Whether `/name` runs commands before it is sent.
+    pub fn runs_commands(&self, name: &str) -> bool {
+        let text = self.find(name).and_then(|(path, ..)| read::text(path).ok());
+        text.is_some_and(|(text, _)| templates::has_commands(frontmatter(&text).1))
+    }
+
+    fn find(&self, name: &str) -> Option<(&Path, Origin, Option<&Skill>)> {
+        if let Some(command) = self.commands.iter().find(|command| command.name == name) {
+            return Some((&command.path, command.origin, None));
+        }
+        let name = name.strip_prefix("skill:").unwrap_or(name);
+        let skill = self.skills.iter().find(|skill| skill.name == name && !skill.automatic)?;
+        Some((&skill.path, skill.origin, Some(skill)))
+    }
+
+    /// The text of a skill for a subagent that has to know it from the start. `None` if there is no
+    /// such skill, or if only the user may start it.
+    pub fn preload(&self, name: &str) -> Option<String> {
+        let skill = self.skills.iter().find(|skill| skill.name == name && !skill.manual)?;
+        let (text, _) = read::text(&skill.path).ok()?;
+        let dir = skill.path.parent().unwrap_or(&skill.path);
+        Some(format!(
+            "<skill name=\"{}\" folder=\"{}\">\n{}\n</skill>",
+            skill.name,
+            dir.display(),
+            frontmatter(&text).1.trim()
+        ))
+    }
+}
+
+impl AgentKind {
+    /// Takes in what the fields of a file say. Returns what makes no sense in them.
+    fn read(&mut self, fields: &Fields, origin: Origin) -> Vec<String> {
+        let mut problems = Vec::new();
+        let tools = fields.rules("tools");
+        self.tools = Some(tools).filter(|tools| !tools.is_empty() && !tools.contains(&"*".into()));
+        self.without = fields.rules("disallowedTools");
+        self.model = fields.word("model").filter(|model| *model != "inherit").map(str::to_owned);
+        if let Some(effort) = fields.word("effort") {
+            match effort.parse() {
+                Ok(effort) => self.effort = Some(effort),
+                Err(error) => problems.push(format!("`effort` has no effect: {error}")),
+            }
+        }
+        if let Some(turns) = fields.word("maxTurns") {
+            match turns.parse() {
+                Ok(turns @ 1..) => self.max_turns = Some(turns),
+                _ => problems.push(format!("`maxTurns` has no effect: \"{turns}\" is no number")),
+            }
+        }
+        self.skills = names(fields.text("skills").unwrap_or_default());
+        self.background = fields.flag("background") == Some(true);
+        match fields.word("permissionMode") {
+            Some("plan") => self.read_only = true,
+            Some("dontAsk") => self.mode = Some(Mode::DontAsk),
+            Some("acceptEdits") if origin.trusted => self.mode = Some(Mode::AcceptEdits),
+            Some("acceptEdits") => self.lacks.push(
+                "it has to ask before it edits files, because you do not trust this project (`vh trust` changes that)",
+            ),
+            // These stand for the mode of the session, as in Claude Code.
+            None | Some("default" | "manual" | "auto" | "bypassPermissions") => {}
+            Some(mode) => {
+                problems.push(format!("`permissionMode` has no effect: there is no mode \"{mode}\""));
+            }
+        }
+        if fields.0.contains_key("hooks") {
+            self.lacks.push("its hooks do not run");
+        }
+        if fields.word("isolation").is_some() {
+            self.lacks.push("it works in this folder, not in a copy of the repository");
+        }
+        if fields.word("memory").is_some() {
+            self.lacks.push("it remembers nothing from one session to the next");
+        }
+        // Names of servers need nothing: it has all that the agent has.
+        if fields.text("mcpServers").is_some_and(|servers| servers.contains(':')) {
+            self.lacks.push("the MCP servers in its file do not start");
+        }
+        problems
     }
 }
 
@@ -334,42 +560,53 @@ fn list(dir: &Path) -> Vec<PathBuf> {
     entries
 }
 
-/// Puts the arguments into a command's text.
-fn fill(body: &str, arguments: &str) -> String {
-    let words: Vec<&str> = arguments.split_whitespace().collect();
-    let mut out = String::new();
-    let mut used = false;
-    let mut rest = body.trim();
-    while let Some(at) = rest.find('$') {
-        out.push_str(&rest[..at]);
-        rest = &rest[at + 1..];
-        let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
-        if let Some(after) = rest.strip_prefix("ARGUMENTS").or_else(|| rest.strip_prefix('@')) {
-            out.push_str(arguments);
-            rest = after;
-        } else if digits > 0 && !rest.starts_with('0') {
-            let index: usize = rest[..digits].parse().unwrap_or(usize::MAX);
-            out.push_str(words.get(index - 1).unwrap_or(&""));
-            rest = &rest[digits..];
-        } else {
-            out.push('$');
-            continue;
+/// Describes a file that does not do it itself.
+fn heading(body: &str) -> String {
+    let line = body.lines().map(|line| line.trim_start_matches('#').trim());
+    ellipsize(line.into_iter().find(|line| !line.is_empty()).unwrap_or_default(), 80)
+}
+
+/// Splits a list of names.
+fn names(text: &str) -> Vec<String> {
+    let names = text.split(|c: char| c == ',' || c.is_whitespace());
+    names.filter(|name| !name.is_empty()).map(str::to_owned).collect()
+}
+
+/// The fields at the start of a file.
+#[derive(Debug, Default)]
+struct Fields(BTreeMap<String, String>);
+
+impl Fields {
+    /// A value, if there is one.
+    fn text(&self, name: &str) -> Option<&str> {
+        self.0.get(name).map(String::as_str).filter(|value| !value.is_empty())
+    }
+
+    /// A value that is one word. What follows can only be a comment.
+    fn word(&self, name: &str) -> Option<&str> {
+        self.text(name)?.split_whitespace().next()
+    }
+
+    fn flag(&self, name: &str) -> Option<bool> {
+        match self.word(name)?.to_ascii_lowercase().as_str() {
+            "true" | "yes" | "on" | "1" => Some(true),
+            "false" | "no" | "off" | "0" => Some(false),
+            _ => None,
         }
-        used = true;
     }
-    out.push_str(rest);
-    if !used && !arguments.is_empty() {
-        out.push_str(&format!("\n\nArguments: {arguments}"));
+
+    /// Tools or permission rules.
+    fn rules(&self, name: &str) -> Vec<String> {
+        self.text(name).map(split_rules).unwrap_or_default()
     }
-    out
 }
 
 /// Splits a file into the fields at its start and the text after them. This reads the part of YAML
-/// that such files use: plain, quoted, folded and multi-line values, and lists of plain values,
-/// which come out joined with commas.
-fn frontmatter(text: &str) -> (BTreeMap<String, String>, &str) {
+/// that such files use: plain, quoted, folded and multi-line values, comments, and lists of plain
+/// values, which come out joined with commas.
+fn frontmatter(text: &str) -> (Fields, &str) {
     let text = text.trim_start_matches('\u{feff}');
-    let none = (BTreeMap::new(), text);
+    let none = (Fields::default(), text);
     let Some(rest) = text
         .strip_prefix("---")
         .and_then(|rest| rest.trim_start_matches([' ', '\r']).strip_prefix('\n'))
@@ -384,7 +621,7 @@ fn frontmatter(text: &str) -> (BTreeMap<String, String>, &str) {
         let line = line.trim_end();
         if line == "---" {
             let fields = fields.into_iter().map(|(name, value)| (name, value.trim().to_owned()));
-            return (fields.collect(), &rest[at..]);
+            return (Fields(fields.collect()), &rest[at..]);
         }
         let indented = line.starts_with([' ', '\t']) || line.starts_with("- ") || line.is_empty();
         if indented {
@@ -397,7 +634,7 @@ fn frontmatter(text: &str) -> (BTreeMap<String, String>, &str) {
                         if !value.is_empty() {
                             value.push_str(", ");
                         }
-                        value.push_str(unquote(item.trim()));
+                        value.push_str(&plain(item.trim()));
                     }
                     (_, '|') => value.push_str(&format!("{line}\n")),
                     _ if line.is_empty() => value.push('\n'),
@@ -418,25 +655,35 @@ fn frontmatter(text: &str) -> (BTreeMap<String, String>, &str) {
             ">" => ("", '>'),
             _ => (value, ' '),
         };
-        let value = match value.strip_prefix('[').and_then(|list| list.strip_suffix(']')) {
+        let (name, value) = (name.trim().to_owned(), plain(value));
+        // A hint like `[file] [format]` only looks like a list.
+        let list = value.strip_prefix('[').and_then(|list| list.strip_suffix(']'));
+        let value = match list.filter(|_| name != "argument-hint") {
             Some(list) => {
-                list.split(',').map(|item| unquote(item.trim())).collect::<Vec<_>>().join(", ")
+                list.split(',').map(|item| plain(item.trim())).collect::<Vec<_>>().join(", ")
             }
-            None => unquote(value).to_owned(),
+            None => value,
         };
-        fields.insert(name.trim().to_owned(), value);
-        current = Some((name.trim().to_owned(), style));
+        fields.insert(name.clone(), value);
+        current = Some((name, style));
     }
     none
 }
 
-fn unquote(value: &str) -> &str {
-    for quote in ['"', '\''] {
-        if let Some(inner) = value.strip_prefix(quote).and_then(|value| value.strip_suffix(quote)) {
-            return inner;
-        }
+/// A value without its quotes, and without the comment behind it.
+fn plain(value: &str) -> String {
+    let is_comment = |rest: &str| rest.is_empty() || rest.trim_start().starts_with('#');
+    let quoted = |quote: char| {
+        let (inner, rest) = value.strip_prefix(quote)?.rsplit_once(quote)?;
+        is_comment(rest).then_some(inner)
+    };
+    if let Some(inner) = quoted('"') {
+        return inner.replace("\\\"", "\"").replace("\\\\", "\\");
     }
-    value
+    if let Some(inner) = quoted('\'') {
+        return inner.replace("''", "'");
+    }
+    value.split(" #").next().unwrap_or_default().trim_end().to_owned()
 }
 
 #[cfg(test)]
@@ -451,12 +698,14 @@ mod tests {
 
     #[test]
     fn reads_the_fields_that_people_write() {
-        let text = "---\r\nname: a\ndescription: >-\n  one\n  two\ntools: [Read, \"Bash\"]\nlist:\n  - x\n  - 'y'\nquoted: \"a: b\"\nlong: start\n  goes on\n---\n\nBody\n---\nmore";
+        let text = "---\r\nname: a # not b\ndescription: >-\n  one\n  two # three\ntools: [Read, \"Bash\"]\nlist:\n  - x # not y\n  - 'y'\nquoted: \"a: b\"\nlong: start\n  goes on\nargument-hint: [file] [format]\nescaped: \"say \\\"C:\\\\x #1\\\"\" # so\nsingle: 'it''s'\nnumber: #1\n---\n\nBody\n---\nmore";
         let (fields, body) = frontmatter(text);
-        let field = |name: &str| fields[name].as_str();
-        assert_eq!((field("name"), field("description")), ("a", "one two"));
+        let field = |name: &str| fields.0[name].as_str();
+        assert_eq!((field("name"), field("description")), ("a", "one two # three"));
         assert_eq!((field("tools"), field("list")), ("Read, Bash", "x, y"));
         assert_eq!((field("quoted"), field("long")), ("a: b", "start goes on"));
+        assert_eq!((field("argument-hint"), field("number")), ("[file] [format]", "#1"));
+        assert_eq!((field("escaped"), field("single")), ("say \"C:\\x #1\"", "it's"));
         assert_eq!(body, "\nBody\n---\nmore");
         assert_eq!(frontmatter("no fields").1, "no fields");
         assert_eq!(frontmatter("---\nnever: closed").1, "---\nnever: closed");
@@ -504,16 +753,163 @@ mod tests {
         );
         assert!(resources.agent("general-purpose").is_some());
 
-        let expand =
-            |name: &str, arguments: &str| resources.expand(name, arguments).map(Result::unwrap);
-        assert_eq!(expand("git:fix", "the bug").as_deref(), Some("Fix the bug now"));
-        let skill = expand("a", "this that").unwrap();
+        let text = |name: &str, arguments: &str| {
+            let draft = resources.draft(name, arguments, &Facts::default())?.unwrap();
+            let parts = draft.parts.into_iter().map(|part| match part {
+                Part::Text(text) => text,
+                Part::Command(command) => panic!("{command}"),
+            });
+            Some(parts.collect::<String>())
+        };
+        assert_eq!(text("git:fix", "the bug").as_deref(), Some("Fix the bug now"));
+        let skill = text("a", "this that").unwrap();
         assert!(
             skill.starts_with("Use the skill \"a\".") && skill.ends_with("\n\nDo this."),
             "{skill}"
         );
-        assert_eq!(expand("unknown", ""), None);
+        assert_eq!(text("unknown", ""), None);
         assert!(Resources::load(&home, &cwd, Sources::default()).instructions.is_empty());
+    }
+
+    /// Loads what is in a folder like Claude Code's.
+    fn claude(dir: &Path, trusted: bool) -> Resources {
+        let origin = Origin { claude: true, trusted };
+        let mut resources = Resources::default();
+        resources.load_skills(&dir.join("skills"), origin);
+        resources.load_commands(&dir.join("commands"), "", origin);
+        resources.load_agents(&dir.join("agents"), origin);
+        resources
+    }
+
+    #[test]
+    fn a_command_can_bring_rules_a_model_and_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "commands/commit.md",
+            "---\nallowed-tools: Bash(git add:*), Bash(\"${CLAUDE_PROJECT_DIR}/x.sh\" *) # is all\ndisallowed-tools: WebFetch Edit(${CLAUDE_PROJECT_DIR}/a)\nmodel: sonnet\neffort: low\nargument-hint: [message]\nhooks:\n  Stop: []\n---\n# Commits the changes\n\nStatus: !`git status --short`\n\nCommit with \"$0\".",
+        );
+        let facts = Facts { project: "/p".into(), ..Facts::default() };
+        let trusted = claude(dir.path(), true);
+        let command = &trusted.commands[0];
+        let shown = (command.description.as_str(), command.hint.as_str());
+        assert_eq!(shown, ("Commits the changes", "[message]"));
+        assert!(trusted.risks.is_empty() && trusted.runs_commands("commit"));
+        let draft = trusted.draft("commit", "'fix it'", &facts).unwrap().unwrap();
+        let parts = [
+            Part::Text("# Commits the changes\n\nStatus: ".into()),
+            Part::Command("git status --short".into()),
+            Part::Text("\n\nCommit with \"fix it\".".into()),
+        ];
+        assert_eq!(draft.parts, parts);
+        let terms = Terms {
+            from: "/commit".into(),
+            allow: vec!["Bash(git add:*)".into(), "Bash(\"/p/x.sh\" *)".into()],
+            deny: vec!["WebFetch".into(), "Edit(/p/a)".into()],
+            model: Some("sonnet".into()),
+            effort: Some(Effort::Low),
+        };
+        assert_eq!(draft.terms, terms);
+        let caveat = draft.caveat.unwrap();
+        assert!(caveat.contains("hooks") && !caveat.contains("trust"), "{caveat}");
+
+        // Without trust it can only make things stricter.
+        let untrusted = claude(dir.path(), false);
+        let risk = "lets /commit do this without asking: Bash(git add:*), Bash(\"${CLAUDE_PROJECT_DIR}/x.sh\" *)";
+        assert_eq!(untrusted.risks, [risk]);
+        let draft = untrusted.draft("commit", "x", &facts).unwrap().unwrap();
+        assert_eq!(draft.terms, Terms { allow: Vec::new(), ..terms });
+        let caveat = draft.caveat.unwrap();
+        assert!(caveat.contains("hooks") && caveat.contains("vh trust"), "{caveat}");
+    }
+
+    #[test]
+    fn a_skill_says_who_may_start_it() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "skills/one/SKILL.md",
+            "---\nname: The first one\ndescription: First\nwhen_to_use: At noon.\nuser-invocable: no\n---\nOne",
+        );
+        write(
+            dir.path(),
+            "skills/two/SKILL.md",
+            "---\ndisable-model-invocation: on # only me\ncontext: fork\nshell: PowerShell\narguments: [what, how]\n---\nThe second one\n\nRun ${CLAUDE_SKILL_DIR}/x $how",
+        );
+        write(dir.path(), "skills/three/SKILL.md", "---\nname: 3\n---\n");
+        let resources = claude(dir.path(), true);
+        assert_eq!(resources.warnings.len(), 1, "{:?}", resources.warnings);
+        let facts = Facts::default();
+
+        // A name with spaces cannot be written behind the slash.
+        let one = resources.skills.iter().find(|skill| skill.name == "one").unwrap();
+        assert!(one.automatic && !one.manual && one.when == "At noon.");
+        assert!(resources.draft("one", "", &facts).is_none());
+        assert!(resources.preload("one").unwrap().ends_with("\nOne\n</skill>"));
+
+        let two = resources.skills.iter().find(|skill| skill.name == "two").unwrap();
+        assert!(two.manual && !two.automatic && two.description == "The second one");
+        assert_eq!(resources.preload("two"), None);
+        let draft = resources.draft("skill:two", "a b", &facts).unwrap().unwrap();
+        let folder = two.path.parent().unwrap().to_string_lossy().replace('\\', "/");
+        assert_eq!(draft.parts[1], Part::Text(format!("The second one\n\nRun {folder}/x b")));
+        assert_eq!(draft.shell.as_deref(), Some("powershell"));
+        assert!(draft.caveat.unwrap().contains("in this conversation"));
+        assert!(!resources.runs_commands("two"));
+    }
+
+    #[test]
+    fn an_agent_type_says_what_it_may_do() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "agents/a.md",
+            "---\nname: a\ndescription: A\ntools: Read, Bash(git log:*), Edit\ndisallowedTools: Bash(rm:*)\npermissionMode: acceptEdits\nmaxTurns: 5\neffort: low\nskills:\n  - one\n  - two\nbackground: true\nisolation: worktree\nmemory: project\nmcpServers:\n  - db:\n      command: x\nhooks:\n  Stop: []\n---\nWork.",
+        );
+        write(
+            dir.path(),
+            "agents/b.md",
+            "---\nname: b\ndescription: B\npermissionMode: plan\nmaxTurns: 0\neffort: huge\nmcpServers: [github]\n---\nLook.",
+        );
+        write(
+            dir.path(),
+            "agents/c.md",
+            "---\nname: c\ndescription: C\ntools: \"*\"\npermissionMode: wild\n---\nDo.",
+        );
+        let trusted = claude(dir.path(), true);
+        let a = trusted.agent("a").unwrap();
+        let expected = AgentKind {
+            name: "a".into(),
+            description: "A".into(),
+            prompt: "Work.".into(),
+            tools: Some(["Read", "Bash(git log:*)", "Edit"].map(String::from).into()),
+            without: vec!["Bash(rm:*)".into()],
+            effort: Some(Effort::Low),
+            max_turns: Some(5),
+            skills: vec!["one".into(), "two".into()],
+            background: true,
+            mode: Some(Mode::AcceptEdits),
+            lacks: a.lacks.clone(),
+            ..AgentKind::default()
+        };
+        assert_eq!(*a, expected);
+        let caveat = a.caveat().unwrap();
+        for what in ["hooks", "copy", "remembers", "MCP servers"] {
+            assert!(caveat.contains(what), "{what}: {caveat}");
+        }
+        let b = trusted.agent("b").unwrap();
+        assert!(b.read_only && b.mode.is_none() && b.lacks.is_empty() && b.max_turns.is_none());
+        assert_eq!(trusted.agent("c").unwrap().tools, None);
+        let warnings = trusted.warnings.join("\n");
+        for what in ["`maxTurns`", "`effort`", "no mode \"wild\""] {
+            assert!(warnings.contains(what), "{what}: {warnings}");
+        }
+        assert!(trusted.warnings.len() == 3 && trusted.risks.is_empty());
+
+        let untrusted = claude(dir.path(), false);
+        let a = untrusted.agent("a").unwrap();
+        assert!(a.mode.is_none() && a.caveat().unwrap().contains("vh trust"));
+        assert_eq!(untrusted.risks, ["lets the subagent a edit files without asking"]);
     }
 
     #[test]
@@ -563,14 +959,5 @@ mod tests {
         let sources = Sources { instructions: true, ..Sources::default() };
         let resources = Resources::load(&Home(dir.path().join("home")), &project, sources);
         assert!(resources.instructions.is_empty() && resources.warnings.len() == 1);
-    }
-
-    #[test]
-    fn arguments_go_where_the_text_wants_them() {
-        assert_eq!(fill("a $1 b $2 c $3.", "x y"), "a x b y c .");
-        assert_eq!(fill("all: $@", "x y"), "all: x y");
-        assert_eq!(fill("costs $5 and $x", ""), "costs  and $x");
-        assert_eq!(fill("plain", "x y"), "plain\n\nArguments: x y");
-        assert_eq!(fill("plain", ""), "plain");
     }
 }

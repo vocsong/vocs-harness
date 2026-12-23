@@ -393,6 +393,8 @@ impl Catalog {
             },
             None => (query, None),
         };
+        // Claude Code marks the long context like this. Models that have it always use it here.
+        let name = name.strip_suffix("[1m]").unwrap_or(name);
         if name.is_empty() {
             return Err("no model given".into());
         }
@@ -497,6 +499,7 @@ mod tests {
         assert_eq!(name("opus"), "anthropic/claude-opus-5-6");
         assert_eq!(name("sonnet"), "anthropic/claude-sonnet-5-6");
         assert_eq!(name("haiku"), "anthropic/claude-haiku-5-5");
+        assert_eq!(name("sonnet[1m]"), "anthropic/claude-sonnet-5-6");
         assert_eq!(name("fable"), "anthropic/claude-fable-5-2");
         assert_eq!(name("opus-4-8"), "anthropic/claude-opus-4-8");
         assert_eq!(name("opus-4"), "anthropic/claude-opus-4-8");

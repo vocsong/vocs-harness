@@ -12,7 +12,7 @@ For tools and commands of your own, or for something that needs to keep running,
 
 ## Examples
 
-Format each file that the agent changes, and forbid `npm` in a project that uses `pnpm`:
+Format the code after each change, and forbid `npm` in a project that uses `pnpm`:
 
 ```json
 {
@@ -20,9 +20,7 @@ Format each file that the agent changes, and forbid `npm` in a project that uses
     "PostToolUse": [
       {
         "matcher": "Edit|Write",
-        "hooks": [
-          { "type": "command", "command": "jq -r .tool_input.file_path | xargs npx prettier --write" }
-        ]
+        "hooks": [{ "type": "command", "command": "cargo fmt" }]
       }
     ],
     "PreToolUse": [
@@ -36,6 +34,27 @@ Format each file that the agent changes, and forbid `npm` in a project that uses
   }
 }
 ```
+
+A hook [gets](#what-a-hook-gets) what the call is about. This one formats only the file that has
+changed:
+
+```json
+{
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "Edit|Write",
+        "hooks": [
+          { "type": "command", "command": "npx prettier --write \"$(jq -r .tool_input.file_path)\"" }
+        ]
+      }
+    ]
+  }
+}
+```
+
+It needs [jq](https://jqlang.org), which does not come with Git for Windows. The quotes around `$(…)`
+keep paths with spaces and backslashes whole.
 
 Let the agent only stop when the tests pass:
 
@@ -199,5 +218,5 @@ named when `vh` starts and then left out; with `onFailure: "block"`, they block.
 not have are ignored in Claude Code's files. `updatedPermissions`, `CLAUDE_ENV_FILE` and
 `terminalSequence` do nothing.
 
-Hooks of a project only run once you [trust](permissions.md#trust) it. `vh trust` shows them before
-you decide.
+Hooks of a project only run once you [trust](permissions.md#trust) it. `vh` shows them before you
+decide.

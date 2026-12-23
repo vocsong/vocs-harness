@@ -8,16 +8,18 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    AgentEvent, Inner, Level, Outcome, RunHandle, State, UserInput,
+    AgentEvent, Inner, Level, Outcome, RunHandle, State, Terms, UserInput,
     prompt::{self, Facts},
 };
 use crate::{
     docs,
     hooks::Event,
     permissions::Mode,
-    provider::{Delta, ErrorKind, ProviderError, Request, StreamEvent, stream_with_retries},
+    provider::{
+        Delta, ErrorKind, ProviderError, Request, StreamEvent, catalog::Model, stream_with_retries,
+    },
     session::{EntryKind, Prefix},
-    types::{self, AssistantMessage, Block, Message, Origin, StopReason, ToolCall},
+    types::{self, AssistantMessage, Block, Effort, Message, Origin, StopReason, ToolCall},
     util::{ellipsize, first_line, lock},
 };
 
@@ -77,6 +79,7 @@ impl Inner {
                     // It was done just then. Messages that wait must not be sent any more.
                     outcome = Outcome::Aborted;
                 }
+                inner.end_terms();
                 if outcome == Outcome::Aborted {
                     lock(&inner.state).notes.push(STOPPED.into());
                 }
@@ -350,7 +353,7 @@ impl Inner {
         start.push(EntryKind::Prefix(Prefix {
             system: self.system.clone(),
             tools: tools.specs(),
-            web_search: self.shared.settings.web_search != Some(false) && has("web_fetch"),
+            web_search: self.may_search(),
             effort,
         }));
         start.push(EntryKind::Message { message: Message::user_from(Origin::Context, text) });
@@ -412,6 +415,9 @@ impl Inner {
                 outcome = interceptor.before_prompt(&text).await;
             }
         }
+        if let Some(terms) = &input.terms {
+            self.begin_terms(terms);
+        }
         if !self.model().images && content.iter().any(|block| matches!(block, Block::Image { .. }))
         {
             content.retain(|block| !matches!(block, Block::Image { .. }));
@@ -427,9 +433,68 @@ impl Inner {
         Admitted::Sent
     }
 
-    /// Records a new model or effort. The effort also becomes part of the conversation, because
-    /// changing it at the top of the request would throw away the prompt cache.
-    fn announce_model(&self) {
+    /// Lets what a command of the user sets apply until the agent is done with it.
+    fn begin_terms(&self, terms: &Terms) {
+        // The user has heard about rules that make no sense.
+        self.engine.lend(self.engine.read_rules(&terms.allow, &terms.deny).0);
+        if terms.model.is_none() && terms.effort.is_none() {
+            return;
+        }
+        let (own, own_effort) = (self.model(), lock(&self.state).effort);
+        let (mut model, mut effort) = (own.clone(), None);
+        if let Some(query) = &terms.model {
+            match self.find_model(query) {
+                Ok(found) => (model, effort) = found,
+                Err(problem) => {
+                    let text = format!(
+                        "{} works with {} and not with the model {query}. {problem}",
+                        terms.from, own.name
+                    );
+                    self.notice_once(Level::Warning, text);
+                }
+            }
+        }
+        let effort = terms.effort.or(effort).or(own_effort).or(model.default_effort);
+        let effort = effort.and_then(|effort| model.clamp_effort(effort));
+        if model.full_name() == own.full_name() && effort == own_effort {
+            return;
+        }
+        {
+            let mut state = lock(&self.state);
+            state.own_model.get_or_insert((own, own_effort));
+            (state.model, state.effort) = (Some(model), effort);
+        }
+        self.model_changed();
+    }
+
+    /// A model that this conversation can go on with.
+    fn find_model(&self, query: &str) -> Result<(Arc<Model>, Option<Effort>), String> {
+        let registry = &self.shared.registry;
+        let (model, effort) = registry.resolve(query).map_err(|error| format!("{error}."))?;
+        if let Some(missing) = registry.missing(&model.provider) {
+            return Err(missing);
+        }
+        if self.context_tokens() >= self.compaction_limit(&model) {
+            return Err(format!("The conversation is too long for {}.", model.name));
+        }
+        Ok((model, effort))
+    }
+
+    /// Takes back what a command of the user set, unless the user chose something else since.
+    fn end_terms(&self) {
+        self.engine.end_loan();
+        {
+            let mut state = lock(&self.state);
+            let Some((model, effort)) = state.own_model.take() else { return };
+            (state.model, state.effort) = (Some(model), effort);
+        }
+        // Whoever opens the session later goes on with the user's own choice.
+        self.record_model();
+        self.model_changed();
+    }
+
+    /// Records the model and the effort if they are new.
+    fn record_model(&self) {
         let context = lock(&self.session).context();
         let (model, effort) = (self.model(), lock(&self.state).effort);
         if context.model != Some((model.provider.clone(), model.id.clone())) {
@@ -440,6 +505,21 @@ impl Inner {
         }
         if let Some(level) = effort.filter(|_| effort != context.effort) {
             self.record(EntryKind::Effort { level });
+        }
+    }
+
+    /// Records a new model or effort. The effort also becomes part of the conversation, because
+    /// changing it at the top of the request would throw away the prompt cache.
+    fn announce_model(&self) {
+        self.record_model();
+        let effort = lock(&self.state).effort;
+        let context = lock(&self.session).context();
+        let told = context.messages.iter().rev().find_map(|message| match message {
+            Message::Effort { level } => Some(*level),
+            _ => None,
+        });
+        let told = told.or(context.prefix.and_then(|prefix| prefix.effort));
+        if let Some(level) = effort.filter(|_| effort != told) {
             self.record_message(Message::Effort { level });
         }
     }

@@ -28,6 +28,8 @@ pub struct McpTool {
     servers: Arc<Servers>,
     /// If set, only tools that match one of these names, for example `mcp__github`.
     only: Option<Vec<String>>,
+    /// No tools that match one of these.
+    without: Vec<String>,
 }
 
 enum Request {
@@ -36,13 +38,15 @@ enum Request {
 }
 
 impl McpTool {
-    pub fn new(servers: Arc<Servers>, only: Option<Vec<String>>) -> Self {
-        Self { servers, only }
+    pub fn new(servers: Arc<Servers>, only: Option<Vec<String>>, without: Vec<String>) -> Self {
+        Self { servers, only, without }
     }
 
     fn allows(&self, server: &Server, tool: &str) -> bool {
         let name = rule_name(server, tool);
-        self.only.as_ref().is_none_or(|only| only.iter().any(|rule| covers_name(rule, &name)))
+        let covers = |rule: &String| covers_name(rule, &name);
+        self.only.as_ref().is_none_or(|only| only.iter().any(covers))
+            && !self.without.iter().any(covers)
     }
 
     fn read(&self, input: &Value) -> Result<Request, String> {

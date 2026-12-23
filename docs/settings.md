@@ -89,7 +89,7 @@ This example shows every setting. None of them is needed.
 | `subagents` | the `model` for subagents, how many run at once (`maxConcurrent`) and how many a session may start (`maxTotal`) | same model, 6, 100 |
 | `cacheTtl` | how long Claude's prompt cache lives: `5m` or `1h`. An hour costs more to write and pays off if you often pause longer | `5m` |
 | `fallbacks` | let another Claude model answer when the first one declines; see [Refusals](models.md#refusals) | on |
-| `webSearch` | let Claude search the web with Anthropic's own tool, which is billed by Anthropic | on |
+| `webSearch` | let Claude search the web with Anthropic's own tool, which is billed by Anthropic. A `deny` rule for [`WebSearch`](permissions.md#everything-else) switches it off as well | on |
 | `maxRetries` | how often a request is repeated when the provider is overloaded or cannot be reached | 8 |
 | `shell` | the bash to use, if `vh` does not find it. PowerShell, zsh and others that know `-c` work as well, but with them [every command asks](permissions.md#commands) | bash; on Windows Git Bash, else PowerShell |
 | `tools` | the [tools](customizing.md#tools) to offer: names, `default` or `minimal` | all |

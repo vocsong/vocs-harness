@@ -329,6 +329,26 @@ async fn pictures_reach_the_model_and_bad_arguments_are_explained() {
 }
 
 #[tokio::test]
+async fn servers_and_their_tools_can_be_left_out() {
+    let calls = || [use_tool("add", json!({"a": 1, "b": 1})), mcp(json!({"search": "note"}))];
+    let texts_without = async |name: &str| {
+        let world = world(stdio_settings(Era::Modern), calls()).await;
+        let mut options = world.options(world.new_session());
+        options.mode = Some(Mode::BypassPermissions);
+        options.exclude_tools = vec![name.into()];
+        let agent = Agent::start(options).await.unwrap();
+        agent.prompt("go").await;
+        (world.api.calls()[0].has_tool("mcp"), texts(&agent))
+    };
+    let (_, texts) = texts_without("mcp__fake__add").await;
+    assert_eq!(texts[0], "You may not use fake/add.");
+    assert!(texts[1].contains("store_note"), "{}", texts[1]);
+    let (_, texts) = texts_without("mcp__fake").await;
+    assert!(texts[1].contains("No MCP tool matches"), "{}", texts[1]);
+    assert!(!texts_without("mcp__*").await.0 && texts_without("mcp__other").await.0);
+}
+
+#[tokio::test]
 async fn subagents_can_be_limited_to_some_servers() {
     let world = World::new([
         Reply::call("agent", json!({"description": "add", "prompt": "add", "type": "adder"})),

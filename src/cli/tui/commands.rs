@@ -147,7 +147,7 @@ impl App {
                 if arguments.is_empty() {
                     self.note(Level::Info, format!("{}.", Mode::Plan.description()));
                 } else {
-                    self.send(agent, arguments, Vec::new(), When::Steer);
+                    self.send(agent, arguments, Vec::new(), None, When::Steer);
                 }
             }
             "new" => {
@@ -215,7 +215,7 @@ impl App {
             "agents" => self.show_agents(agent),
             "init" => {
                 self.transcript.abbreviate(INIT, "/init");
-                self.send(agent, INIT, Vec::new(), When::Later);
+                self.send(agent, INIT, Vec::new(), None, When::Later);
             }
             "trust" => self.ask_trust(),
             "reload" => {
@@ -489,8 +489,12 @@ impl App {
         }
         let lines = resources.skills.iter().map(|skill| {
             let about = plain(&first_line(&skill.description, 200));
-            let who = if skill.manual { " (only you can start it)" } else { "" };
-            format!("- **/{}**{who}: {about}\n", plain(&skill.name))
+            let name = plain(&skill.name);
+            match (skill.manual, skill.automatic) {
+                (true, _) => format!("- **/{name}** (only you can start it): {about}\n"),
+                (_, true) => format!("- **{name}** (only the agent can start it): {about}\n"),
+                _ => format!("- **/{name}**: {about}\n"),
+            }
         });
         self.transcript.page(lines.collect());
     }
@@ -500,7 +504,9 @@ impl App {
         let lines = resources.agents.iter().map(|kind| {
             let model = kind.model.as_ref().map(|model| format!(" ({model})")).unwrap_or_default();
             let about = plain(&first_line(&kind.description, 200));
-            format!("- **{}**{model}: {about}\n", plain(&kind.name))
+            let lacks = kind.caveat().map(|text| format!(" *{}*", plain(&text)));
+            let lacks = lacks.unwrap_or_default();
+            format!("- **{}**{model}: {about}{lacks}\n", plain(&kind.name))
         });
         let folder = code(&paths::tilde(&agent.home().join("agents")));
         let end = format!(

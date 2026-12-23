@@ -12,7 +12,7 @@ use crate::{
     agent::{Agent, Frontend, Interceptor, Options},
     config::{self, Loaded},
     paths::{self, Home},
-    permissions::Mode,
+    permissions::{Mode, rules::split_rules},
     read,
     session::{Session, list},
 };
@@ -128,37 +128,5 @@ fn text_or_file(value: &str) -> anyhow::Result<String> {
             Ok(text.with_context(|| format!("cannot read {path}"))?.0)
         }
         None => Ok(value.to_owned()),
-    }
-}
-
-/// Splits `Bash(git log:*),Edit` at commas and spaces that are not inside parentheses.
-fn split_rules(text: &str) -> Vec<String> {
-    let mut rules = vec![String::new()];
-    let mut depth = 0;
-    for c in text.chars() {
-        match c {
-            '(' => depth += 1,
-            ')' => depth -= 1,
-            ',' | ' ' if depth <= 0 => {
-                rules.push(String::new());
-                continue;
-            }
-            _ => {}
-        }
-        rules.last_mut().expect("starts with one").push(c);
-    }
-    rules.retain(|rule| !rule.is_empty());
-    rules
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn rules_are_split_outside_of_parentheses() {
-        assert_eq!(split_rules("Bash(git log:*),Edit"), ["Bash(git log:*)", "Edit"]);
-        assert_eq!(split_rules("Read  Bash(a, b)"), ["Read", "Bash(a, b)"]);
-        assert_eq!(split_rules(""), Vec::<String>::new());
     }
 }

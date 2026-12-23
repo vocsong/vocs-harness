@@ -12,9 +12,10 @@ use super::{
     say,
     setup::{NOT_TRUSTED, Setup},
     signals::Signals,
+    warn,
 };
 use crate::{
-    agent::{Agent, AgentEvent, Expanded, Forward, Level, Outcome, Unattended, When},
+    agent::{Agent, AgentEvent, Expanded, Forward, Level, Outcome, Unattended, UserInput, When},
     util::{first_line, plural},
 };
 
@@ -22,7 +23,7 @@ pub async fn run(args: &StartArgs) -> anyhow::Result<u8> {
     let started = Instant::now();
     let setup = Setup::new(&args.run)?;
     if setup.loaded.needs_trust {
-        eprintln!("vh: {NOT_TRUSTED}");
+        warn(format!("vh: {NOT_TRUSTED}"));
     }
     let needs_input = args.prompt.is_empty();
     let piped = tokio::task::spawn_blocking(move || input::piped(needs_input)).await??;
@@ -64,12 +65,12 @@ pub async fn run(args: &StartArgs) -> anyhow::Result<u8> {
         }
     };
     let sends = command.as_ref().is_none_or(|command| command.prompt.is_some());
-    let Expanded { message, prompt } = command.unwrap_or_default();
+    let Expanded { message, prompt, terms } = command.unwrap_or_default();
     if let Some(prompt) = prompt {
         draft.text = prompt;
     }
     if let Some(input) = draft.finish().filter(|_| sends) {
-        agent.send(input, When::Later);
+        agent.send(UserInput { terms, ..input }, When::Later);
     }
 
     // Without a prompt, something can still run: an extension can send messages, too.
@@ -106,13 +107,13 @@ pub async fn run(args: &StartArgs) -> anyhow::Result<u8> {
 
     let running = agent.jobs().running();
     if running > 0 {
-        eprintln!("vh: {} stopped, because the program ends here.", plural(running, "job"));
+        warn(format!("vh: {} stopped, because the program ends here.", plural(running, "job")));
     }
     close(&agent, &mut signals).await;
     let (outcome, answer) = match ended {
         Some(outcome) => {
             if let Some(message) = message {
-                eprintln!("vh: {message}");
+                warn(format!("vh: {message}"));
             }
             (outcome, agent.answer().trim().to_owned())
         }
@@ -134,7 +135,7 @@ pub async fn run(args: &StartArgs) -> anyhow::Result<u8> {
         Outcome::Limit { turns } => format!("Stopped after {}.", plural(*turns as usize, "turn")),
         Outcome::Failed { error } => error.clone(),
     };
-    eprintln!("vh: {problem}");
+    warn(format!("vh: {problem}"));
     Ok(1)
 }
 
@@ -163,19 +164,22 @@ fn is_partial(event: &AgentEvent) -> bool {
 fn report(event: &AgentEvent, verbose: bool, indent: &str) {
     match event {
         AgentEvent::Notice { level, text } if verbose || *level != Level::Info => {
-            eprintln!("vh: {indent}{text}");
+            warn(format!("vh: {indent}{text}"));
         }
         AgentEvent::Retry { attempt, max, error, .. } => {
-            eprintln!("vh: {indent}{} Trying again ({attempt} of {max}).", first_line(error, 300));
+            warn(format!(
+                "vh: {indent}{} Trying again ({attempt} of {max}).",
+                first_line(error, 300)
+            ));
         }
         AgentEvent::ToolStart { name, title, .. } if verbose => {
-            eprintln!("{indent}{name} {}", first_line(title, 150));
+            warn(format!("{indent}{name} {}", first_line(title, 150)));
         }
         AgentEvent::ToolEnd { result, .. } if verbose && result.is_error => {
-            eprintln!("{indent}  failed: {}", first_line(&result.text(), 150));
+            warn(format!("{indent}  failed: {}", first_line(&result.text(), 150)));
         }
         AgentEvent::CompactionEnd { error: None, .. } if verbose => {
-            eprintln!("vh: {indent}The conversation was summarized.");
+            warn(format!("vh: {indent}The conversation was summarized."));
         }
         AgentEvent::Subagent { event, .. } => report(event, verbose, "    "),
         _ => {}

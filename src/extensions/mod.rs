@@ -168,9 +168,11 @@ impl Extensions {
             answer[key].as_str().filter(|text| !text.trim().is_empty()).map(str::to_owned)
         };
         Some(match result {
-            Ok(answer) => {
-                Ok(Expanded { message: text(&answer, "message"), prompt: text(&answer, "prompt") })
-            }
+            Ok(answer) => Ok(Expanded {
+                message: text(&answer, "message"),
+                prompt: text(&answer, "prompt"),
+                terms: None,
+            }),
             Err(problem) => Err(format!("/{name} failed: {problem}")),
         })
     }

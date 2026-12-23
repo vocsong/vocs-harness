@@ -364,7 +364,7 @@ mod tests {
     use super::*;
     use crate::{
         tools::ToolOutput,
-        types::{Origin, ToolResult, Usage},
+        types::{ToolResult, Usage},
     };
 
     fn view(client: Client) -> View {
@@ -555,6 +555,7 @@ mod tests {
     fn a_session_is_named_after_what_the_user_wrote() {
         let content =
             vec![crate::cli::input::file("text", "a.txt"), Block::text("\nFix @a.txt\nplease")];
-        assert_eq!(first_title(&UserInput { content, origin: Origin::Prompt }), "Fix @a.txt");
+        let input = UserInput { content, ..UserInput::default() };
+        assert_eq!(first_title(&input), "Fix @a.txt");
     }
 }

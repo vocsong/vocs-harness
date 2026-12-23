@@ -268,6 +268,32 @@ async fn an_ignored_signal_stays_ignored() {
     assert_eq!(stdout(&output), "Still here.\n", "{}", stderr(&output));
 }
 
+fn command_file(world: &World, name: &str, content: &str) {
+    let dir = world.path(".vocs-harness/commands");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(format!("{name}.md")), content).unwrap();
+}
+
+#[tokio::test]
+async fn commands_in_a_prompt_need_permission_as_well() {
+    let world = World::new([Reply::text("Saved.")]).await;
+    command_file(&world, "save", "Made: !`touch made && mkdir folder && echo it`");
+    let output = world.run(&["-p", "/save"]).await;
+    let said = stderr(&output);
+    let why = "/save was not sent, because of its command `touch made && mkdir folder && echo it`.";
+    assert!(said.contains(why), "{said}");
+    let hint =
+        "You can give it in advance with --allow \"Bash(touch:*)\" --allow \"Bash(mkdir:*)\".";
+    assert!(said.contains(hint), "{said}");
+    assert!(output.status.code() == Some(1) && !world.path("made").exists());
+
+    let args = ["-p", "--allow", "Bash(touch:*)", "--allow", "Bash(mkdir:*)", "/save"];
+    let output = world.run(&args).await;
+    assert_eq!((stdout(&output).as_str(), stderr(&output).as_str()), ("Saved.\n", ""));
+    assert!(world.api.calls()[0].last_input().ends_with("Made: it"));
+    assert!(world.path("folder").is_dir());
+}
+
 #[tokio::test]
 async fn an_untrusted_project_cannot_run_or_allow_anything() {
     let calls = || Reply::new([bash("touch allowed")]);
@@ -294,10 +320,43 @@ async fn an_untrusted_project_cannot_run_or_allow_anything() {
     assert!(world.path("hooked").exists() && world.path("allowed").exists());
 
     std::fs::remove_file(world.path("hooked")).unwrap();
-    assert!(stdout(&world.run(&["trust"]).await).starts_with("Trusted: "));
+    assert!(stdout(&world.run(&["trust"]).await).contains("\nTrusted: "));
     world.run(&["-p", "-m", "opus", "go"]).await;
     assert!(world.path("hooked").exists());
     assert!(stdout(&world.run(&["trust", "--revoke"]).await).starts_with("No longer trusted"));
+}
+
+#[tokio::test]
+async fn trust_shows_what_it_is_about() {
+    let world = World::new([]).await;
+    let nothing = stdout(&world.run(&["trust", "--yes"]).await);
+    assert!(nothing.starts_with("There is nothing in this folder yet"), "{nothing}");
+    assert!(nothing.contains("\nTrusted: "), "{nothing}");
+    assert!(stdout(&world.run(&["trust"]).await).starts_with("Trusted already: "));
+    assert!(stdout(&world.run(&["trust", "--revoke"]).await).starts_with("No longer trusted: "));
+
+    command_file(&world, "make", "---\nallowed-tools: Bash(touch:*)\n---\nMake it.");
+    let hook =
+        json!([{"hooks": [{"type": "command", "command": "echo \u{1b}[8mrm\nsecond\u{202e}"}]}]);
+    let settings = json!({"hooks": {"SessionStart": hook}, "model": "opus"}).to_string();
+    std::fs::write(world.path(".vocs-harness/settings.json"), settings).unwrap();
+    // Without a terminal nobody can be asked, and scripts have to work.
+    let said = stdout(&world.run(&["trust"]).await);
+    for line in [
+        "This project:",
+        "- runs a command at SessionStart: echo rm",
+        "  second<U+202E>",
+        "- lets /make do this without asking: Bash(touch:*)",
+    ] {
+        assert!(said.lines().any(|other| other == line), "{line}: {said}");
+    }
+    assert!(said.contains("\nTrusted: "), "{said}");
+
+    // A part of a project does not stand for all of it.
+    world.run(&["trust", "--revoke"]).await;
+    std::fs::create_dir_all(world.path(".git")).unwrap();
+    let said = stdout(&world.run(&["trust", ".vocs-harness"]).await);
+    assert!(said.contains("only a part of the project"), "{said}");
 }
 
 #[tokio::test]
@@ -584,6 +643,21 @@ async fn a_question_with_fixed_answers_takes_no_other() {
     assert!(other.unwrap_err().contains("one of the options"));
     client.call(answer("Yes")).await.unwrap();
     client.until(|line| line["type"] == "notice" && line["text"] == "sure: Sure: true").await;
+}
+
+#[tokio::test]
+async fn a_prompt_that_runs_commands_holds_up_nothing_else() {
+    let world = World::new([Reply::text("Good.")]).await;
+    let wait = "for i in $(seq 200); do [ -e go ] && exec echo it; sleep 0.1; done; echo late";
+    command_file(&world, "slow", &format!("Got: !`{wait}`"));
+    let mut client = Client::start(&world, &["--yolo"]).await;
+    client.send(json!({"type": "prompt", "message": "/slow"})).await;
+    client.until(|line| line["type"] == "tool_start").await;
+    let state = client.call(json!({"type": "get_state"})).await.unwrap();
+    assert_eq!(state["running"], false);
+    std::fs::write(world.path("go"), "").unwrap();
+    client.until(|line| line["type"] == "run_end").await;
+    assert!(world.api.calls()[0].last_input().ends_with("Got: it"));
 }
 
 #[tokio::test]

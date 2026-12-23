@@ -10,6 +10,7 @@ mod history;
 mod prompt;
 pub mod resources;
 mod run;
+mod templates;
 mod tools;
 
 use std::{
@@ -30,10 +31,13 @@ use tokio_util::sync::CancellationToken;
 
 pub use self::events::{
     AgentEvent, Approval, ApprovalRequest, Choice, Forward, Frontend, Interceptor, Level, Outcome,
-    PlanReview, Question, Scope, Unattended, UserInput,
+    PlanReview, Question, Scope, Terms, Unattended, UserInput,
 };
 pub use self::history::past;
-use self::resources::{AgentKind, Resources, Sources};
+use self::{
+    resources::{AgentKind, Draft, Resources, Sources},
+    templates::Part,
+};
 use crate::{
     checkpoints::{self, Change, Files},
     config::{self, Loaded, Settings},
@@ -154,6 +158,10 @@ pub(crate) struct Shared {
 struct State {
     model: Option<Arc<Model>>,
     effort: Option<Effort>,
+    /// The user's own choice, while a command has the agent work with another model or effort.
+    own_model: Option<(Arc<Model>, Option<Effort>)>,
+    /// What the user has read once and does not need to read again.
+    told: HashSet<String>,
     steering: VecDeque<UserInput>,
     follow_ups: VecDeque<UserInput>,
     /// What the user's own commands printed. It joins the conversation as soon as that has begun
@@ -303,6 +311,8 @@ pub struct Expanded {
     pub message: Option<String>,
     /// For the model. Without it there is nothing to send.
     pub prompt: Option<String>,
+    /// What belongs into the message with the prompt.
+    pub terms: Option<Arc<Terms>>,
 }
 
 /// The result of moving to another point of the session.
@@ -596,6 +606,7 @@ impl Agent {
             let effort = effort.or(state.effort).or(model.default_effort);
             state.effort = effort.and_then(|effort| model.clamp_effort(effort));
             state.model = Some(model.clone());
+            state.own_model = None;
         }
         self.inner.model_changed();
         Ok(model)
@@ -606,7 +617,13 @@ impl Agent {
         let effort = model
             .clamp_effort(effort)
             .ok_or_else(|| format!("{} has no adjustable effort", model.name))?;
-        lock(&self.inner.state).effort = Some(effort);
+        {
+            let mut state = lock(&self.inner.state);
+            state.effort = Some(effort);
+            if let Some((model, own)) = &mut state.own_model {
+                *own = model.clamp_effort(effort);
+            }
+        }
         self.inner.model_changed();
         Ok(effort)
     }
@@ -700,10 +717,11 @@ impl Agent {
             hint: command.hint.clone(),
             kind: CommandKind::Command,
         }));
-        commands.extend(resources.skills.iter().map(|skill| CommandInfo {
+        let skills = resources.skills.iter().filter(|skill| !skill.automatic);
+        commands.extend(skills.map(|skill| CommandInfo {
             name: skill.name.clone(),
             description: skill.description.clone(),
-            hint: String::new(),
+            hint: skill.hint.clone(),
             kind: CommandKind::Skill,
         }));
         // The first one with a name is the one that runs.
@@ -712,22 +730,78 @@ impl Agent {
         commands
     }
 
-    /// Whether `/name arguments` runs an extension. That can take a while, and it can ask the user
-    /// something.
-    pub fn runs_extension(&self, text: &str) -> bool {
+    /// Whether `/name arguments` runs something: an extension, or commands in a file. That can take
+    /// a while, and it can ask the user something.
+    pub fn runs_something(&self, text: &str) -> bool {
         let Some((name, _)) = slash_command(text) else { return false };
         self.extensions().list().iter().any(|extension| extension.has_command(name))
+            || self.resources().runs_commands(name)
     }
 
-    /// Turns `/name arguments` into what it stands for, which can mean to run an extension. `None`
-    /// if there is nothing with that name.
+    /// Turns `/name arguments` into what it stands for, which can mean to run something. `None` if
+    /// there is nothing with that name.
     pub async fn expand(&self, text: &str) -> Option<Result<Expanded, String>> {
         let (name, arguments) = slash_command(text)?;
         if let Some(result) = self.extensions().run_command(name, arguments).await {
             return Some(result);
         }
-        let prompt = self.resources().expand(name, arguments)?;
-        Some(prompt.map(|prompt| Expanded { message: None, prompt: Some(prompt) }))
+        let facts = resources::Facts {
+            project: paths::project_root(&self.inner.cwd),
+            session: self.session().id().to_owned(),
+            effort: self.effort(),
+        };
+        match self.resources().draft(name, arguments, &facts)? {
+            Ok(draft) => Some(self.complete(draft).await),
+            Err(error) => Some(Err(error)),
+        }
+    }
+
+    /// Runs the commands in a draft, and puts what they print into their places.
+    async fn complete(&self, draft: Draft) -> Result<Expanded, String> {
+        let Draft { parts, terms, shell, caveat } = draft;
+        let inner = &self.inner;
+        let (rules, problems) = inner.engine.read_rules(&terms.allow, &terms.deny);
+        let problems = problems.iter().map(|problem| format!("In {}: {problem}.", terms.from));
+        // The provider does that itself, and the conversation says from its beginning whether it may.
+        let searches = rules.deny.iter().any(|rule| rule.covers(WEB_SEARCH)) && inner.may_search();
+        let searches =
+            searches.then(|| format!("{} cannot switch off the model's web search.", terms.from));
+        for text in caveat.into_iter().chain(problems).chain(searches) {
+            inner.notice_once(Level::Warning, text);
+        }
+        let commands = parts.iter().filter_map(|part| match part {
+            Part::Command(command) => Some(command.clone()),
+            Part::Text(_) => None,
+        });
+        let commands: Vec<String> = commands.collect();
+        let mut printed = Vec::new();
+        if !commands.is_empty() {
+            let refuse = |why: String| format!("{} was not sent, because {why}", terms.from);
+            let own = &inner.shared.shell;
+            match shell.as_deref() {
+                Some(wanted @ ("bash" | "powershell")) if own.is_posix() != (wanted == "bash") => {
+                    let own = own.name();
+                    return Err(refuse(format!("its commands are for {wanted}, not for {own}")));
+                }
+                _ => {}
+            }
+            // They get to end in an orderly way, also if nobody waits for the result any more.
+            let cancel = lock(&inner.state).user_commands.child_token();
+            let _stop = cancel.clone().drop_guard();
+            let inner = inner.clone();
+            let work = async move { inner.run_for_prompt(&commands, &rules, &cancel).await };
+            printed = match tokio::spawn(work).await {
+                Ok(printed) => printed.map_err(refuse)?,
+                Err(_) => return Err(refuse("of an internal error".into())),
+            };
+        }
+        let mut printed = printed.into_iter();
+        let prompt = parts.into_iter().map(|part| match part {
+            Part::Text(text) => text,
+            Part::Command(_) => printed.next().unwrap_or_default(),
+        });
+        let prompt = Some(prompt.collect());
+        Ok(Expanded { message: None, prompt, terms: Some(Arc::new(terms)) })
     }
 
     /// Tells the model something with the next request, without starting to work.
@@ -1023,6 +1097,14 @@ impl Agent {
     }
 }
 
+/// How rules and lists of tools call the web search of the provider.
+const WEB_SEARCH: &str = "web_search";
+
+/// The tool that an entry in a list of tools is about. `Bash(git push:*)` is about all of `bash`.
+fn tool_name(entry: &str) -> String {
+    canonical_tool(entry.split('(').next().unwrap_or(entry).trim())
+}
+
 /// Splits `/name arguments`.
 fn slash_command(text: &str) -> Option<(&str, &str)> {
     let line = text.trim().strip_prefix('/')?;
@@ -1152,9 +1234,11 @@ impl Inner {
         }
         shared.extensions.add_tools(&mut tools);
 
-        let wanted = self.wanted_tools.as_ref().map(|wanted| {
-            wanted.iter().map(|name| canonical_tool(name.trim())).collect::<Vec<String>>()
-        });
+        let names = |names: &[String]| -> Vec<String> {
+            names.iter().map(|name| tool_name(name)).collect()
+        };
+        let wanted = self.wanted_tools.as_ref().map(|wanted| names(wanted));
+        let excluded = names(&self.excluded_tools);
         let has = |name: &str| {
             wanted.as_ref().is_none_or(|wanted| wanted.iter().any(|other| other == name))
         };
@@ -1163,7 +1247,9 @@ impl Inner {
             let named = wanted.iter().flatten().filter(|name| name.starts_with("mcp__"));
             let named: Vec<String> = named.cloned().collect();
             let all = named.is_empty() || has("mcp") || has("default");
-            tools.add(Arc::new(McpTool::new(mcp.clone(), (!all).then_some(named))));
+            let without = excluded.iter().filter(|name| name.starts_with("mcp__"));
+            let without = without.cloned().collect();
+            tools.add(Arc::new(McpTool::new(mcp.clone(), (!all).then_some(named), without)));
         }
         if !has("default") {
             tools.retain(|name| {
@@ -1173,9 +1259,22 @@ impl Inner {
             });
         }
         tools.retain(|name| {
-            !self.excluded_tools.iter().any(|excluded| canonical_tool(excluded.trim()) == name)
+            let is_left_out =
+                |excluded: &String| excluded == name || (name == "mcp" && excluded == "mcp__*");
+            !excluded.iter().any(is_left_out)
         });
         *lock(&self.tools) = Arc::new(tools);
+    }
+
+    /// Whether the model may search the web. The provider does that, so there is no call that
+    /// could be checked or asked about.
+    fn may_search(&self) -> bool {
+        let names = |names: &[String]| names.iter().any(|name| tool_name(name) == WEB_SEARCH);
+        self.shared.settings.web_search != Some(false)
+            && (self.tools().get("web_fetch").is_some()
+                || self.wanted_tools.as_ref().is_some_and(|wanted| names(wanted)))
+            && !names(&self.excluded_tools)
+            && !self.engine.is_off(WEB_SEARCH)
     }
 
     fn emit(&self, event: AgentEvent) {
@@ -1197,6 +1296,13 @@ impl Inner {
 
     fn notice(&self, level: Level, text: impl Into<String>) {
         self.emit(AgentEvent::Notice { level, text: text.into() });
+    }
+
+    /// Says something that is not worth repeating.
+    fn notice_once(&self, level: Level, text: String) {
+        if lock(&self.state).told.insert(text.clone()) {
+            self.notice(level, text);
+        }
     }
 
     fn model(&self) -> Arc<Model> {

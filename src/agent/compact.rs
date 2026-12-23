@@ -11,7 +11,7 @@ use super::{AgentEvent, Inner};
 use crate::{
     hooks::Event,
     permissions::Mode,
-    provider::{Request, stream_with_retries},
+    provider::{Request, catalog::Model, stream_with_retries},
     session::{EntryKind, Prefix},
     types::{Block, Message, Origin, ResultContent, StopReason, Usage},
     util::{ellipsize, lock},
@@ -72,9 +72,8 @@ impl Inner {
         known + messages[from..].iter().map(estimate).sum::<u64>()
     }
 
-    /// Where automatic compaction starts.
-    fn compaction_limit(&self) -> u64 {
-        let model = self.model();
+    /// Where automatic compaction starts with a model.
+    pub(super) fn compaction_limit(&self, model: &Model) -> u64 {
         self.shared.settings.compaction.at_tokens.unwrap_or(match model.context {
             // Long contexts cost more and dull the attention well before they are full.
             800_000.. => 400_000,
@@ -88,7 +87,7 @@ impl Inner {
     pub(super) fn is_full(&self) -> bool {
         self.shared.settings.compaction.auto != Some(false)
             && lock(&self.state).failed_compactions < 3
-            && self.context_tokens() >= self.compaction_limit()
+            && self.context_tokens() >= self.compaction_limit(&self.model())
     }
 
     pub(super) async fn compact(

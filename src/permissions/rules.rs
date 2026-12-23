@@ -17,6 +17,7 @@ pub fn canonical_tool(name: &str) -> String {
         "multiedit" | "notebookedit" => "edit".into(),
         "ls" | "find" => "glob".into(),
         "webfetch" => "web_fetch".into(),
+        "websearch" => "web_search".into(),
         "task" => "agent".into(),
         "askuserquestion" => "ask_user".into(),
         "exitplanmode" => "exit_plan".into(),
@@ -36,6 +37,7 @@ pub fn claude_tool(name: &str) -> &str {
         "grep" => "Grep",
         "glob" => "Glob",
         "web_fetch" => "WebFetch",
+        "web_search" => "WebSearch",
         "agent" => "Agent",
         "ask_user" => "AskUserQuestion",
         "exit_plan" => "ExitPlanMode",
@@ -49,6 +51,9 @@ pub struct Rule {
     pub text: String,
     tool: String,
     spec: Option<String>,
+    /// For a pattern with quotes, as in `Bash("my tool.sh" *)`: the program, and the pattern
+    /// without the quotes.
+    plain: Option<(String, String)>,
     paths: Option<GlobSet>,
 }
 
@@ -84,7 +89,8 @@ impl Rule {
             Some(spec) if tool == "git" => Some(path_globs(spec, base, false)?),
             _ => None,
         };
-        Ok(Self { text: text.to_owned(), tool, spec: spec.map(str::to_owned), paths })
+        let plain = spec.filter(|_| tool == "bash").and_then(without_quotes);
+        Ok(Self { text: text.to_owned(), tool, spec: spec.map(str::to_owned), plain, paths })
     }
 
     /// Whether the rule is about this tool. `Read` covers all tools that read files, and `Edit`
@@ -140,9 +146,16 @@ impl Rule {
         let Some(spec) = self.spec.as_deref() else {
             return true;
         };
-        command.env_is_safe()
-            && (matches_line(spec, &command.line())
-                || matches_line(spec, &command.unwrapped().line()))
+        let fits = |command: &Command| {
+            let line = command.line();
+            matches_line(spec, &line)
+                || self.plain.as_ref().is_some_and(|(program, plain)| {
+                    // Without the quotes, `my` with the argument `tool.sh` looks the same.
+                    command.words.first().is_some_and(|word| **word == **program)
+                        && matches_line(plain, &line)
+                })
+        };
+        command.env_is_safe() && (fits(command) || fits(&command.unwrapped()))
     }
 
     /// Whether the rule forbids something in this command line. Broad: it is enough that a part of it
@@ -178,9 +191,51 @@ impl Rule {
     }
 }
 
+/// Splits `Bash(git log:*),Edit` at commas and spaces that are not inside parentheses.
+pub fn split_rules(text: &str) -> Vec<String> {
+    let mut rules = vec![String::new()];
+    let mut depth = 0;
+    for c in text.chars() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            c if depth <= 0 && (c == ',' || c.is_whitespace()) => {
+                rules.push(String::new());
+                continue;
+            }
+            _ => {}
+        }
+        rules.last_mut().expect("starts with one").push(c);
+    }
+    rules.retain(|rule| !rule.is_empty());
+    rules
+}
+
 /// Whether a name like `mcp__server` or `mcp__server__get_*` covers an MCP tool.
 pub fn covers_name(rule: &str, tool: &str) -> bool {
     wildcard(rule, tool) || tool.strip_prefix(rule).is_some_and(|rest| rest.starts_with("__"))
+}
+
+/// The program in a pattern, and the pattern as [`Command::line`] would write it. `None` if it has
+/// no quotes, or if they mean more than that a word has spaces.
+fn without_quotes(spec: &str) -> Option<(String, String)> {
+    let mut quote = None;
+    let mut has_quotes = false;
+    for c in spec.chars() {
+        match quote {
+            Some(end) if c == end => quote = None,
+            // It stands for itself here, and would stand for anything without the quotes.
+            Some(_) if c == '*' => return None,
+            None if matches!(c, '"' | '\'') => (quote, has_quotes) = (Some(c), true),
+            _ => {}
+        }
+    }
+    let script = Script::parse(spec);
+    let [command] = script.commands.as_slice() else { return None };
+    let is_simple = command.env.is_empty() && command.writes.is_empty() && command.reads.is_empty();
+    let program = command.words.first()?;
+    let program = program.strip_suffix(":*").unwrap_or(program).to_owned();
+    (has_quotes && !script.opaque && is_simple).then(|| (program, command.line()))
 }
 
 fn is_file_tool(tool: &str) -> bool {
@@ -317,6 +372,16 @@ mod tests {
         assert!(!allows("Bash(git * main)", "git push origin main2"));
         assert!(allows("Bash", "anything at all"));
         assert!(allows("bash(ls:*)", "timeout 5 ls x"));
+        for rule in ["Bash(\"my tools/x.sh\" *)", "Bash('my tools/x.sh':*)"] {
+            assert!(
+                allows(rule, "\"my tools/x.sh\" a b") && allows(rule, "'my tools/x.sh'"),
+                "{rule}"
+            );
+            for other in ["\"my tools/x.sh2\"", "'my tools/y.sh'", "my tools/x.sh a b"] {
+                assert!(!allows(rule, other), "{rule}: {other}");
+            }
+        }
+        assert!(!allows("Bash(ls \"*\")", "ls -a"));
         assert!(!allows("Bash(ls:*)", "LD_PRELOAD=x ls"));
     }
 
@@ -382,6 +447,13 @@ mod tests {
             rule("WebFetch(domain:*.example.com)").matches_domain("web_fetch", "a.example.com")
         );
         assert!(rule("WebFetch").matches_domain("web_fetch", "x.org"));
+    }
+
+    #[test]
+    fn rules_are_split_outside_of_parentheses() {
+        assert_eq!(split_rules("Bash(git log:*),Edit"), ["Bash(git log:*)", "Edit"]);
+        assert_eq!(split_rules("Read  Bash(a, b)"), ["Read", "Bash(a, b)"]);
+        assert_eq!(split_rules(""), Vec::<String>::new());
     }
 
     #[test]

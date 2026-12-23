@@ -56,7 +56,8 @@ description: How to publish a new version. Use it when the user wants a release.
 The folder can hold scripts and other files for the skill, and the agent may read them without asking.
 
 You can start a skill yourself with `/release`, or with `/skill:release` if something else has that
-name. With `disable-model-invocation: true`, only you can. `/skills` shows all of them.
+name. `/skills` shows all of them. The first lines can hold more [fields](#fields), and the text can
+have [arguments](#arguments) and [commands that run first](#commands-that-run-first).
 
 ## Commands
 
@@ -72,9 +73,79 @@ Review the changes on this branch against main. Look for mistakes first, then fo
 be simpler. In particular: $ARGUMENTS
 ```
 
-`/review error handling` sends it. `$ARGUMENTS` (or `$@`) stands for everything after the name, `$1`,
-`$2` and so on for single words. If the text has none of these, the arguments go behind it. A file in
-a subfolder, such as `commands/db/migrate.md`, becomes `/db:migrate`.
+`/review error handling` sends it. A file in a subfolder, such as `commands/db/migrate.md`, becomes
+`/db:migrate`.
+
+What follows applies to commands and skills alike.
+
+### Arguments
+
+| | In `.vocs-harness` | In `.claude` |
+| --- | --- | --- |
+| all that you write after the name | `$ARGUMENTS` or `$@` | `$ARGUMENTS` |
+| the first word, the second word | `$1`, `$2` | `$0`, `$1` |
+| the same, in both kinds of folders | `$ARGUMENTS[0]`, `$ARGUMENTS[1]` | `$ARGUMENTS[0]`, `$ARGUMENTS[1]` |
+| a word that is missing | leaves nothing | leaves the text as it is |
+| with a default | `${1:-main}`, `${@:-everything}` | |
+| from the second word on, and two words from there | `${@:2}`, `${@:2:2}` | |
+
+Quotes keep words together: `/review "error handling" src` has two. `\$1` stands for a plain `$1`. If
+no place in the text takes an argument, all of them go behind it.
+
+`${CLAUDE_SKILL_DIR}` is the folder of the file, `${CLAUDE_PROJECT_DIR}` the root of the project,
+`${CLAUDE_SESSION_ID}` the session and `${CLAUDE_EFFORT}` the effort. A path like `@docs/style.md` says
+which file the agent should read.
+
+### Commands that run first
+
+The agent often has to know how things are. A command in backticks behind a `!`, or a block that
+begins with ```` ```! ````, runs before the message is sent, and what it prints takes its place.
+`.vocs-harness/commands/commit.md`:
+
+````markdown
+---
+description: Commits the changes
+allowed-tools: Bash(git add:*), Bash(git commit:*)
+---
+
+What changed: !`git status --short`
+
+```!
+git diff HEAD
+git log --oneline -5
+```
+
+Commit this with a message in the style of the last ones. $ARGUMENTS
+````
+
+The `!` has to be at the start of a line or behind a space. These commands need your
+[permission](permissions.md) like those of the agent, and `vh` asks before it runs the first one. If
+you decline one, or if one fails, nothing is sent and your text is in the field again. In print mode
+nobody can be asked, so allow what they need with `--allow`.
+
+### Fields
+
+| Field | |
+| --- | --- |
+| `name` | what comes behind the `/`, only for skills. Without it, or if it has spaces, the name of the folder |
+| `description` | what it is for. Without it, the first line of the text |
+| `when_to_use` | when the agent should use the skill, if the description does not say so |
+| `argument-hint` | what you see behind the name while you write, such as `[file] [format]` |
+| `arguments` | names for the words: with `issue, branch`, `$issue` is the first one |
+| `allowed-tools` | [rules](permissions.md#rules) for what needs no approval |
+| `disallowed-tools` | rules for what is forbidden |
+| `model`, `effort` | another [model](models.md#choosing-one), another effort |
+| `disable-model-invocation` | `true`: only you can start the skill |
+| `user-invocable` | `false`: only the agent can start it |
+| `shell` | `bash` or `powershell`: what the commands that run first are written for. If `vh` has the other one, it says so and sends nothing |
+
+Rules, model and effort apply from the moment you send it until the agent is done, and then
+everything is as before. In a project that you do not [trust](permissions.md#trust), `allowed-tools`
+has no effect. If the agent opens a skill by itself, it only reads the text. That allows nothing and
+changes no model, and if it needs what a command in the text prints, it has to run it like any other.
+
+`context: fork` and `hooks` have no effect here; `vh` says so when you use such a file. `paths` is
+ignored, so the agent always knows about the skill.
 
 ## Subagents
 
@@ -100,9 +171,24 @@ model: sonnet
 You write tests for this project. Cover what can go wrong, not every line. Run them before you answer.
 ```
 
-`tools` limits what it can use; without it, a subagent has all tools. `model` is another
-[model](models.md#choosing-one) for it; `inherit` or nothing means that of the main agent. The text is
-its system prompt. `/agents` shows all types.
+The text is its system prompt. `/agents` shows all types.
+
+| Field | |
+| --- | --- |
+| `name`, `description` | have to be there. The agent chooses a type by its description |
+| `tools` | what it can use. Without it, all tools that a subagent can have |
+| `disallowedTools` | what it cannot use |
+| `model` | another [model](models.md#choosing-one). `inherit` or nothing means that of the main agent |
+| `effort` | another effort |
+| `permissionMode` | `plan`: it can look but change nothing. `acceptEdits` or `dontAsk`: its own [mode](permissions.md#modes) as long as the session has the default one. With anything else, that of the session applies |
+| `maxTurns` | after so many replies it has to stop |
+| `skills` | names of skills that it knows from the start |
+| `background` | `true`: the agent never waits for it |
+
+In the lists of tools, an entry like `Bash(git log:*)` stands for all of `Bash`; what it may do there is
+a matter of your [rules](permissions.md#rules). `acceptEdits` has no effect in a project that you do
+not [trust](permissions.md#trust). `hooks`, `isolation`, `memory` and definitions of servers in
+`mcpServers` have no effect here; `vh` says so when the agent uses such a type.
 
 Six subagents can work at once, and a session can start a hundred. The
 [setting](settings.md#all-settings) `subagents` changes that.

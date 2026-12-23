@@ -301,27 +301,6 @@ fn editor() -> String {
     })
 }
 
-/// Splits a command at its spaces. Quotes keep a path together.
-fn words(command: &str) -> Vec<String> {
-    let mut words = Vec::new();
-    let mut word = None::<String>;
-    let mut quote = None;
-    for c in command.chars() {
-        match quote {
-            Some(end) if c == end => quote = None,
-            Some(_) => word.get_or_insert_default().push(c),
-            None if c == '"' || c == '\'' => {
-                quote = Some(c);
-                word.get_or_insert_default();
-            }
-            None if c.is_whitespace() => words.extend(word.take()),
-            None => word.get_or_insert_default().push(c),
-        }
-    }
-    words.extend(word);
-    words
-}
-
 /// Lets the user change a text in their own editor. The terminal has to be free for it.
 pub async fn edit(text: &str) -> anyhow::Result<String> {
     let dir = std::env::temp_dir().join(format!("vh-{}", crate::util::random_id(8)));
@@ -330,7 +309,7 @@ pub async fn edit(text: &str) -> anyhow::Result<String> {
     let result = async {
         std::fs::write(&file, text)?;
         let editor = editor();
-        let words = words(&editor);
+        let words = crate::util::split_words(&editor);
         let (name, arguments) = words.split_first().context("no editor is set")?;
         let status = proc::program(name).args(arguments).arg(&file).status().await;
         let status = status.with_context(|| format!("cannot start {name}"))?;
@@ -434,15 +413,5 @@ mod tests {
         std::thread::sleep(Duration::from_millis(20));
         gate.set(State::Ended);
         assert!(reader.join().unwrap() > 0);
-    }
-
-    #[test]
-    fn commands_are_split_like_in_a_shell() {
-        assert_eq!(words("code --wait"), ["code", "--wait"]);
-        assert_eq!(
-            words(r#""C:\Program Files\x\e.exe" -n ''"#),
-            [r"C:\Program Files\x\e.exe", "-n", ""]
-        );
-        assert_eq!(words("  "), Vec::<String>::new());
     }
 }

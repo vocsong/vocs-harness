@@ -22,7 +22,6 @@ use crate::{
     agent::{Level, Question, UserInput, When},
     jsonrpc::{self, Answered, Handler, Process, RpcError},
     proc,
-    types::Origin,
     util::lock,
 };
 
@@ -248,7 +247,7 @@ impl Handler for Requests {
             }
             "session/send" => {
                 let content = super::message(&params["content"]).map_err(RpcError::invalid)?;
-                let input = UserInput { content, origin: Origin::Prompt };
+                let input = UserInput { content, ..UserInput::default() };
                 match params["when"].as_str() {
                     Some("steer") => agent.send(input, When::Steer),
                     None | Some("later") => agent.send(input, When::Later),

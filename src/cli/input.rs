@@ -16,7 +16,7 @@ use crate::{
         files::{image, image_type},
         output::{MAX_BYTES, MAX_LINES, clean, head},
     },
-    types::{Block, Origin},
+    types::Block,
 };
 
 /// How long piped input may take to begin when there is a prompt without it.
@@ -119,7 +119,7 @@ impl Draft {
         if !text.trim().is_empty() {
             content.push(Block::text(text));
         }
-        (!content.is_empty()).then_some(UserInput { content, origin: Origin::Prompt })
+        (!content.is_empty()).then(|| UserInput { content, ..UserInput::default() })
     }
 }
 

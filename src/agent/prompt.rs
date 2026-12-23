@@ -136,10 +136,11 @@ fn skills(skills: &[Skill]) -> Option<String> {
         .iter()
         .filter(|skill| !skill.manual)
         .map(|skill| {
+            let about = format!("{} {}", skill.description, skill.when);
             let line = format!(
                 "- {}: {} ({})",
                 skill.name,
-                ellipsize(&skill.description, 500),
+                ellipsize(about.trim(), 1_000),
                 skill.path.display()
             );
             length += line.len();
@@ -152,7 +153,7 @@ fn skills(skills: &[Skill]) -> Option<String> {
         .collect();
     (!lines.is_empty()).then(|| {
         format!(
-            "<skills>\nEach skill is a file with instructions for one kind of task. When a task fits one, read its file first and follow it. Paths in it are relative to its folder.\n{}\n</skills>",
+            "<skills>\nEach skill is a file with instructions for one kind of task. When a task fits one, read its file first and follow it. Paths in it are relative to its folder. Something like !`date` in it stands for what that command prints, so run it if you need that.\n{}\n</skills>",
             lines.join("\n")
         )
     })
@@ -168,8 +169,10 @@ mod tests {
         let skill = |name: &str, manual| Skill {
             name: name.into(),
             description: format!("about {name}"),
+            when: "Use it often.".into(),
             path: "/s/SKILL.md".into(),
             manual,
+            ..Skill::default()
         };
         let resources = Resources {
             instructions: vec![Instructions {
@@ -194,7 +197,7 @@ mod tests {
         assert!(text.contains(&format!("Working directory: {}", dir.path().display())));
         assert!(text.contains("Git: not a repository"), "{text}");
         assert!(text.contains("AGENTS.md\">\nBe nice.\n</instructions>"));
-        assert!(text.contains("- one: about one") && !text.contains("two"));
+        assert!(text.contains("- one: about one Use it often. (") && !text.contains("two"));
         assert!(text.contains("runs you: manual (acp.md, customizing.md, "), "{text}");
         assert!(!text.contains("<agent_types>") && text.ends_with("<extra/>"));
     }

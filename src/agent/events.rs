@@ -1,6 +1,6 @@
 //! What an agent tells the program around it, and what it asks of it.
 
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -190,11 +190,26 @@ pub enum Outcome {
 }
 
 /// A message from the user.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct UserInput {
     pub content: Vec<Block>,
     #[serde(default)]
     pub origin: Origin,
+    /// What applies while the agent works on it, if it comes from a command.
+    #[serde(skip)]
+    pub terms: Option<Arc<Terms>>,
+}
+
+/// What the file of a command or a skill sets for as long as the agent works on it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Terms {
+    /// The command, for messages about it.
+    pub from: String,
+    /// Permission rules.
+    pub allow: Vec<String>,
+    pub deny: Vec<String>,
+    pub model: Option<String>,
+    pub effort: Option<Effort>,
 }
 
 impl UserInput {
@@ -206,7 +221,7 @@ impl UserInput {
 
 impl<T: Into<String>> From<T> for UserInput {
     fn from(text: T) -> Self {
-        Self { content: vec![Block::text(text)], origin: Origin::Prompt }
+        Self { content: vec![Block::text(text)], ..Self::default() }
     }
 }
 

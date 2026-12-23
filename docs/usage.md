@@ -20,8 +20,8 @@ are off.
 ## Prompts
 
 - **Enter** sends. For a new line, press Shift+Enter or Ctrl+J, or end the line with `\`.
-- `@` and a path mention a file. Tab completes it. Images behind an `@` are attached, and so are
-  images that you paste with Ctrl+V.
+- `@` and a path mention a file, and the agent reads it if it needs to. Tab completes it. Images
+  behind an `@` are attached, and so are images that you paste with Ctrl+V.
 - `/` starts a [command](#slash-commands), one of [your own](customizing.md#commands) or a
   [skill](customizing.md#skills).
 - `!git status` runs a command in the shell. The agent sees it and its output with your next
@@ -241,7 +241,7 @@ An argument like `@file` attaches that file. Several of Claude Code's names work
 | `vh sessions` | list the sessions of this folder, with `--all` of every folder. `vh sessions delete ID` deletes one |
 | `vh export [SESSION]` | write a session as an [HTML page](sessions.md#exporting). `-o`, `--output FILE` says where, and `-` prints it |
 | `vh models [NAME]` | list the [models](models.md) |
-| `vh trust [DIR]` | [trust](permissions.md#trust) a folder. `--revoke` takes it back, `--list` shows all answers |
+| `vh trust [DIR]` | show what a folder wants to do, and [trust](permissions.md#trust) it. `-y`, `--yes` does not ask, `--revoke` takes it back, `--list` shows all answers |
 | `vh mcp` | list, add and remove [MCP servers](mcp.md) |
 | `vh extensions` | list [extensions](extensions.md) and check that they start |
 | `vh config` | show or change your [settings](settings.md) |

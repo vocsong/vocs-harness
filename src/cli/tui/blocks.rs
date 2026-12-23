@@ -545,6 +545,12 @@ pub struct Transcript {
     manual_compaction: bool,
 }
 
+/// The text of a message without the files that came with it.
+fn written(content: &[Content]) -> String {
+    let own = content.iter().filter(|block| attached(block).is_none());
+    own.filter_map(Content::as_text).collect::<Vec<_>>().join("\n")
+}
+
 impl Transcript {
     pub fn new(key: &str) -> Self {
         Self {
@@ -665,9 +671,14 @@ impl Transcript {
         self.push(Kind::Note(style, text.into()), false, false);
     }
 
-    /// Shows `short` when a message with this text becomes part of the conversation.
+    /// Shows `short` for messages with this text.
     pub fn abbreviate(&mut self, text: &str, short: &str) {
         self.short.insert(text.to_owned(), short.to_owned());
+    }
+
+    /// What the user wrote instead of the text of a message.
+    pub fn short(&self, content: &[Content]) -> Option<&str> {
+        self.short.get(&written(content)).map(String::as_str)
     }
 
     /// Closes the block that the reply was adding to.
@@ -713,14 +724,12 @@ impl Transcript {
     fn user_message(&mut self, content: &[Content]) {
         let mut files: Vec<String> =
             content.iter().filter_map(attached).map(str::to_owned).collect();
-        let written = content.iter().filter(|block| attached(block).is_none());
-        let texts: Vec<&str> = written.filter_map(Content::as_text).collect();
-        let text = texts.join("\n");
+        let text = written(content);
         let images = content.iter().filter(|block| matches!(block, Content::Image { .. })).count();
         if images > 0 && !text.contains("[Image #") {
             files.push(plural(images, "image"));
         }
-        let text = self.short.remove(&text).unwrap_or(text);
+        let text = self.short.get(&text).cloned().unwrap_or(text);
         self.push(Kind::User { text, files }, false, false);
     }
 
@@ -1150,6 +1159,8 @@ mod tests {
         t.user("1", "a long prompt");
         t.user("1", "a long prompt");
         assert_eq!(t.printed(), ["> /short"]);
+        assert_eq!(t.short(&[Content::text("a long prompt")]), Some("/short"));
+        assert_eq!(t.short(&[Content::text("another")]), None);
         t.user("2", &numbered(40));
         assert_eq!(t.printed().last().unwrap(), "  … 20 more lines (ctrl+o)");
         t.event(&AgentEvent::UserMessage {

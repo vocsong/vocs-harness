@@ -13,7 +13,7 @@ use crate::{
     permissions::Mode,
     read,
     tools::{files::decode_image, label, text_arg},
-    types::{Block, Origin, ResultContent, ToolResult, Usage},
+    types::{Block, ResultContent, ToolResult, Usage},
     util::{ellipsize, format_tokens},
 };
 
@@ -117,7 +117,7 @@ pub fn prompt(blocks: &[Value], cwd: &Path) -> Result<UserInput, String> {
     if content.is_empty() {
         return Err("the prompt is empty".into());
     }
-    Ok(UserInput { content, origin: Origin::Prompt })
+    Ok(UserInput { content, ..UserInput::default() })
 }
 
 /// `@src/main.rs#L10-20` for a file, and the address for anything else.

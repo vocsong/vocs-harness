@@ -10,6 +10,7 @@ use super::{
     admin::{current_dir, table},
     say,
     setup::NOT_TRUSTED,
+    warn,
 };
 use crate::{
     agent::Unattended,
@@ -199,7 +200,7 @@ async fn connect(only: Option<&str>) -> anyhow::Result<(Loaded, Servers)> {
     let cwd = current_dir()?;
     let loaded = config::load(&Home::from_env(), &cwd, None);
     for warning in &loaded.warnings {
-        eprintln!("vh: {warning}");
+        warn(format!("vh: {warning}"));
     }
     let mut configs = loaded.settings.mcp_servers.clone();
     if let Some(name) = only {
@@ -266,7 +267,7 @@ async fn tools(only: Option<&str>, as_json: bool) -> anyhow::Result<u8> {
             }
             State::Failed(problem) => {
                 failed = true;
-                eprintln!("vh: {}: {problem}", server.name);
+                warn(format!("vh: {}: {problem}", server.name));
             }
             State::Waiting | State::Connecting => {}
         }
