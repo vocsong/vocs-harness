@@ -487,12 +487,12 @@ async fn closing_the_window_ends_everything() {
     ])
     .await;
     let (mut window, mut inside) = (0, 0);
-    let size = libc::winsize { ws_row: 30, ws_col: 90, ws_xpixel: 0, ws_ypixel: 0 };
+    let mut size = libc::winsize { ws_row: 30, ws_col: 90, ws_xpixel: 0, ws_ypixel: 0 };
     // SAFETY: these are valid places for the results, and the name and the settings can be missing.
     // The program does not get the end that belongs to the window.
     let result = unsafe {
         let nothing = std::ptr::null_mut();
-        libc::openpty(&mut window, &mut inside, nothing, nothing.cast(), &size)
+        libc::openpty(&mut window, &mut inside, nothing, nothing.cast(), &mut size)
             | libc::fcntl(window, libc::F_SETFD, libc::FD_CLOEXEC)
     };
     assert_eq!(result, 0);
