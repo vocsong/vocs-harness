@@ -749,6 +749,30 @@ async fn wrong_requests_get_an_answer() {
     client.close().await;
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn a_signal_ends_the_server_and_its_commands() {
+    let command = "while sleep 0.1; do echo x >> alive.txt; done";
+    let world = World::new([Reply::call("bash", json!({"command": command}))]).await;
+    let mut client = Client::start(&world, &["--yolo"], json!({})).await;
+    let session = client.new_session().await;
+    client.send_prompt(&session, "go").await;
+    let size = || std::fs::metadata(world.path("alive.txt")).map_or(0, |data| data.len());
+    for _ in 0..400 {
+        if size() > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // SAFETY: sending a signal has no preconditions.
+    unsafe { libc::kill(client.child.id().unwrap() as i32, libc::SIGTERM) };
+    let ended = tokio::time::timeout(Duration::from_secs(10), client.child.wait()).await;
+    assert!(ended.expect("it ends").unwrap().success());
+    let before = size();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(before > 0 && before == size());
+}
+
 #[tokio::test]
 async fn an_untrusted_project_is_mentioned_in_the_first_turn() {
     let world = World::new([Reply::text("Hello.")]).await;

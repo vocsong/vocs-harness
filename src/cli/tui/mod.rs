@@ -39,7 +39,7 @@ use self::{
     terminal::{Input, Terminal},
     text::{ACCENT, Line},
 };
-use super::{StartArgs, input::Draft, setup::Setup};
+use super::{StartArgs, input::Draft, setup::Setup, signals::Signals};
 use crate::{
     agent::Level,
     config::{self, Trust},
@@ -56,6 +56,7 @@ const OLD_TITLE: &str = "\x1b[23;0t";
 struct Stage {
     screen: Screen<Stdout>,
     terminal: Terminal,
+    signals: Signals,
     inputs: mpsc::UnboundedReceiver<Input>,
     keys: Keys,
 }
@@ -73,12 +74,11 @@ impl Stage {
         let (terminal, inputs) = Terminal::enter(home.join("logs/crash.log"))?;
         let mut screen = Screen::new(io::stdout(), terminal::size(), terminal::has_colors());
         screen.write(KEEP_TITLE)?;
-        Ok(Self { screen, terminal, inputs, keys })
+        Ok(Self { screen, terminal, signals: Signals::without_interrupts(), inputs, keys })
     }
 
     /// Asks something before there is an agent.
     async fn choose(&mut self, mut menu: Menu) -> anyhow::Result<Answer> {
-        let mut end = std::pin::pin!(terminal::asked_to_end());
         let answer = loop {
             let mut lines = vec![Line::new("─".repeat(self.screen.width()), ACCENT)];
             let (rows, cursor) = menu.view(self.screen.width(), self.screen.height() - 1);
@@ -87,7 +87,7 @@ impl Stage {
             self.screen.draw(&[], &lines, cursor)?;
             let input = tokio::select! {
                 input = self.inputs.recv() => input.unwrap_or(Input::Closed),
-                () = &mut end => Input::Closed,
+                () = self.signals.next() => Input::Closed,
             };
             match input {
                 Input::Key(key) => {

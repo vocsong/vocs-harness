@@ -21,6 +21,17 @@ fn bash(command: &str) -> Value {
     call("bash", json!({"command": command}))
 }
 
+/// Waits until a command has written a file.
+async fn appears(path: &Path) {
+    for _ in 0..400 {
+        if path.exists() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("nobody writes {}", path.display());
+}
+
 #[tokio::test]
 async fn print_writes_only_the_answer() {
     let world = World::new([
@@ -186,19 +197,75 @@ async fn a_killed_program_leaves_a_session_that_goes_on() {
     let world =
         World::new([Reply::new([bash("echo up > up.txt; sleep 60")]), Reply::text("I see.")]).await;
     let mut child = world.command(&["-p", "--yolo", "deploy"]).spawn().unwrap();
-    for _ in 0..400 {
-        if world.path("up.txt").exists() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert!(world.path("up.txt").exists());
+    appears(&world.path("up.txt")).await;
     child.kill().await.unwrap();
 
     let output = world.run(&["-p", "-c", "what happened?"]).await;
     assert_eq!(stdout(&output), "I see.\n", "{}", stderr(&output));
     assert!(world.api.calls()[1].transcript().contains(INTERRUPTED));
     world.check_history();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn nothing_goes_on_after_a_signal() {
+    let ends = async |signal, args: &[&str], background| {
+        let command = "while sleep 0.1; do echo x >> alive.txt; done";
+        let input = json!({"command": command, "background": background});
+        let world = World::new([Reply::call("bash", input), Reply::text("It runs.")]).await;
+        let mut child = world.command(args).stdin(Stdio::piped()).spawn().unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        if background {
+            stdin.write_all(b"{\"type\": \"prompt\", \"message\": \"go\"}\n").await.unwrap();
+        }
+        let alive = world.path("alive.txt");
+        appears(&alive).await;
+        send(&child, signal);
+        let wait = tokio::time::timeout(Duration::from_secs(10), child.wait());
+        let status = wait.await.unwrap_or_else(|_| panic!("{args:?} ends after signal {signal}"));
+        let size = || std::fs::metadata(&alive).unwrap().len();
+        let before = size();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(before, size(), "{args:?} left a command behind after signal {signal}");
+        status.unwrap().code()
+    };
+    let print = &["-p", "--yolo", "go"][..];
+    let rpc = &["rpc", "--yolo"][..];
+    let codes = tokio::join!(
+        ends(libc::SIGINT, print, false),
+        ends(libc::SIGTERM, print, false),
+        ends(libc::SIGHUP, print, false),
+        ends(libc::SIGTERM, rpc, true),
+        ends(libc::SIGHUP, rpc, true),
+    );
+    assert_eq!(codes, (Some(130), Some(130), Some(130), Some(0), Some(0)));
+}
+
+#[cfg(unix)]
+fn send(child: &Child, signal: i32) {
+    // SAFETY: sending a signal has no preconditions.
+    unsafe { libc::kill(child.id().unwrap() as i32, signal) };
+}
+
+/// Whoever starts it with `nohup` wants it to go on when the terminal is closed.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_ignored_signal_stays_ignored() {
+    let command = "touch up.txt; sleep 1";
+    let world = World::new([Reply::new([bash(command)]), Reply::text("Still here.")]).await;
+    let mut program = world.command(&["-p", "--yolo", "go"]);
+    // SAFETY: this only calls a function that is safe between fork and exec.
+    let program = unsafe {
+        program.pre_exec(|| {
+            libc::signal(libc::SIGHUP, libc::SIG_IGN);
+            Ok(())
+        })
+    };
+    let child = program.spawn().unwrap();
+    appears(&world.path("up.txt")).await;
+    send(&child, libc::SIGHUP);
+    let output = child.wait_with_output().await.unwrap();
+    assert_eq!(stdout(&output), "Still here.\n", "{}", stderr(&output));
 }
 
 #[tokio::test]

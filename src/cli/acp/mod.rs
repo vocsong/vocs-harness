@@ -26,6 +26,7 @@ use self::{
 use super::{
     RunArgs,
     setup::{NOT_TRUSTED, Setup, working_dir},
+    signals::Signals,
 };
 use crate::{
     agent::Level,
@@ -59,6 +60,7 @@ pub async fn run(args: &RunArgs) -> anyhow::Result<u8> {
             "vh: This is for editors and other programs. It waits for the Agent Client Protocol on stdin."
         );
     }
+    let mut signals = Signals::listen();
     let mut server = None;
     let base = working_dir(args)?;
     let peer = Peer::start(tokio::io::stdin(), tokio::io::stdout(), CANCEL, |peer| {
@@ -76,7 +78,7 @@ pub async fn run(args: &RunArgs) -> anyhow::Result<u8> {
     });
     tokio::select! {
         () = peer.closed() => {}
-        _ = tokio::signal::ctrl_c() => peer.close(),
+        () = signals.next() => peer.close(),
     }
     server.expect("the peer has started").close().await;
     Ok(0)

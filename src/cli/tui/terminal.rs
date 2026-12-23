@@ -353,40 +353,6 @@ pub fn suspend() {
     }
 }
 
-/// Resolves when the system wants the program to end, for example because the window was closed.
-pub async fn asked_to_end() {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        let (Ok(mut term), Ok(mut hangup)) =
-            (signal(SignalKind::terminate()), signal(SignalKind::hangup()))
-        else {
-            return std::future::pending().await;
-        };
-        tokio::select! {
-            _ = term.recv() => {}
-            _ = hangup.recv() => {}
-        }
-    }
-    #[cfg(windows)]
-    {
-        use tokio::signal::windows::{ctrl_close, ctrl_shutdown};
-        let (Ok(mut close), Ok(mut shutdown)) = (ctrl_close(), ctrl_shutdown()) else {
-            return std::future::pending().await;
-        };
-        tokio::select! {
-            _ = close.recv() => {}
-            _ = shutdown.recv() => {}
-        }
-    }
-}
-
-/// While another program has the terminal, Ctrl+C is meant for that one.
-pub async fn ignore_interrupts() {
-    while tokio::signal::ctrl_c().await.is_ok() {}
-    std::future::pending().await
-}
-
 #[cfg(test)]
 mod tests {
     use crossterm::event::KeyModifiers;

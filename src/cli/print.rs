@@ -11,6 +11,7 @@ use super::{
     input::{self, Draft},
     say,
     setup::{NOT_TRUSTED, Setup},
+    signals::Signals,
 };
 use crate::{
     agent::{Agent, AgentEvent, Expanded, Forward, Level, Outcome, Unattended, When},
@@ -30,8 +31,11 @@ pub async fn run(args: &StartArgs) -> anyhow::Result<u8> {
         bail!("there is no prompt. Try: vh -p \"what does this project do?\"");
     }
     let (sender, mut events) = mpsc::unbounded_channel();
-    let agent =
-        setup.start(&args.run, Arc::new(Unattended), vec![Arc::new(Forward(sender))]).await?;
+    let mut signals = Signals::listen();
+    let agent = tokio::select! {
+        agent = setup.start(&args.run, Arc::new(Unattended), vec![Arc::new(Forward(sender))]) => agent?,
+        () = signals.next() => return Ok(INTERRUPTED),
+    };
 
     let stream = args.output_format == Format::StreamJson;
     if stream {
@@ -47,15 +51,15 @@ pub async fn run(args: &StartArgs) -> anyhow::Result<u8> {
     }
     let command = tokio::select! {
         command = agent.expand(&draft.text) => command.transpose().map_err(anyhow::Error::msg),
-        _ = tokio::signal::ctrl_c() => {
-            agent.close().await;
+        () = signals.next() => {
+            close(&agent, &mut signals).await;
             return Ok(INTERRUPTED);
         }
     };
     let command = match command {
         Ok(command) => command,
         Err(error) => {
-            agent.close().await;
+            close(&agent, &mut signals).await;
             return Err(error);
         }
     };
@@ -80,7 +84,7 @@ pub async fn run(args: &StartArgs) -> anyhow::Result<u8> {
             Err(_) if !running => break,
             Err(_) => tokio::select! {
                 event = events.recv() => event.context("the agent ended unexpectedly")?,
-                _ = tokio::signal::ctrl_c() => {
+                () = signals.next() => {
                     if stopped {
                         std::process::exit(INTERRUPTED.into());
                     }
@@ -104,7 +108,7 @@ pub async fn run(args: &StartArgs) -> anyhow::Result<u8> {
     if running > 0 {
         eprintln!("vh: {} stopped, because the program ends here.", plural(running, "job"));
     }
-    agent.close().await;
+    close(&agent, &mut signals).await;
     let (outcome, answer) = match ended {
         Some(outcome) => {
             if let Some(message) = message {
@@ -132,6 +136,14 @@ pub async fn run(args: &StartArgs) -> anyhow::Result<u8> {
     };
     eprintln!("vh: {problem}");
     Ok(1)
+}
+
+/// Stops everything that still runs. Whoever cannot wait for that sends a second signal.
+async fn close(agent: &Agent, signals: &mut Signals) {
+    tokio::select! {
+        () = agent.close() => {}
+        () = signals.next() => std::process::exit(INTERRUPTED.into()),
+    }
 }
 
 fn is_partial(event: &AgentEvent) -> bool {

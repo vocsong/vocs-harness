@@ -22,8 +22,9 @@ use tokio::{
 };
 
 use super::{
-    RunArgs, export, say,
+    INTERRUPTED, RunArgs, export, say,
     setup::{NOT_TRUSTED, Setup},
+    signals::Signals,
 };
 use crate::{
     agent::{
@@ -182,6 +183,7 @@ pub async fn run(args: &RunArgs) -> anyhow::Result<u8> {
     if setup.loaded.needs_trust {
         eprintln!("vh: {NOT_TRUSTED}");
     }
+    let mut signals = Signals::listen();
     let (out, mut lines) = mpsc::unbounded_channel::<String>();
     let writer = tokio::spawn(async move {
         while let Some(line) = lines.recv().await {
@@ -189,7 +191,10 @@ pub async fn run(args: &RunArgs) -> anyhow::Result<u8> {
         }
     });
     let remote = Arc::new(Remote { out, next: AtomicU64::new(1), open: Mutex::default() });
-    let agent = setup.start(args, remote.clone(), vec![remote.clone()]).await?;
+    let agent = tokio::select! {
+        agent = setup.start(args, remote.clone(), vec![remote.clone()]) => agent?,
+        () = signals.next() => return Ok(INTERRUPTED),
+    };
     remote.send(&json!({
         "type": "ready",
         "protocol": PROTOCOL,
@@ -203,7 +208,7 @@ pub async fn run(args: &RunArgs) -> anyhow::Result<u8> {
         let mut line = Vec::new();
         let read = tokio::select! {
             read = input.read_until(b'\n', &mut line) => read?,
-            _ = tokio::signal::ctrl_c() => 0,
+            () = signals.next() => 0,
         };
         if read == 0 {
             break;

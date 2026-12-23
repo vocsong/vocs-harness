@@ -9,6 +9,7 @@ mod mcp;
 mod print;
 mod rpc;
 mod setup;
+mod signals;
 pub(crate) mod tui;
 
 use std::{

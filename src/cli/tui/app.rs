@@ -264,8 +264,6 @@ impl App {
     }
 
     async fn work(&mut self) -> io::Result<()> {
-        let mut end = std::pin::pin!(terminal::asked_to_end());
-        let mut interrupts = std::pin::pin!(terminal::ignore_interrupts());
         while !self.done {
             if let Some(wish) = self.wish.take() {
                 self.grant(wish).await?;
@@ -276,8 +274,7 @@ impl App {
             let due = self.due;
             tokio::select! {
                 biased;
-                () = &mut end => self.done = true,
-                () = &mut interrupts => {}
+                () = self.stage.signals.next() => self.done = true,
                 input = self.stage.inputs.recv() => {
                     self.input(input.unwrap_or(Input::Closed));
                     self.due = Some(Instant::now());
