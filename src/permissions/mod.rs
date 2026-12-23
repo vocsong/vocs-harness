@@ -417,10 +417,11 @@ impl Engine {
         lock(&lock(&self.lent)).add(rules);
     }
 
-    /// Takes back all rules that were lent, also from subagents that still work.
+    /// Takes back all rules that were lent. Subagents that still work may not do more than before,
+    /// so what is forbidden stays that way for them.
     pub fn end_loan(&self) {
         let loan = std::mem::take(&mut *lock(&self.lent));
-        *lock(&loan) = RuleSet::default();
+        lock(&loan).allow.clear();
     }
 
     /// Whether the user forbids a tool that cannot ask for approval, or wants to be asked for it.
@@ -682,14 +683,17 @@ impl Engine {
             .skip(known)
             .map(|part| part.as_os_str().to_string_lossy().to_lowercase())
             .collect();
-        let all = format!("/{}/", names.join("/"));
-        PROTECTED.iter().any(|protected| all.contains(&format!("/{protected}/")))
-            // For git, a folder with a `HEAD` can be a repository, also without a `.git` in it.
-            || names.last().is_some_and(|name| name == "head" || name.starts_with(git::HOOK))
-            || (!self.is_far(real) && {
-                let mut dirs = real.ancestors().skip(1);
-                dirs.by_ref().take(names.len()).any(|dir| dir.join("HEAD").exists())
-            })
+        // For git, a folder with a `HEAD` can be a repository, also without a `.git` in it.
+        let is_for_git =
+            names.last().is_some_and(|name| name == "head" || name.starts_with(git::HOOK));
+        let in_repository = || {
+            let mut dirs = real.ancestors().skip(1).take(names.len());
+            !self.is_far(real) && dirs.any(|dir| dir.join("HEAD").exists())
+        };
+        let names = format!("/{}/", names.join("/"));
+        PROTECTED.iter().any(|protected| names.contains(&format!("/{protected}/")))
+            || is_for_git
+            || in_repository()
     }
 
     fn judge_shell(
@@ -1457,8 +1461,12 @@ mod tests {
         f.engine.end_loan();
         for engine in [&f.engine, &during] {
             assert!(asks(&shell(engine, "npm test")));
-            assert!(!engine.hides(&f.cwd.join("secret"), &f.cwd));
         }
+        assert!(!f.engine.hides(&f.cwd.join("secret"), &f.cwd));
+        // Somebody who still works on it in the background must not get more than before.
+        assert!(during.hides(&f.cwd.join("secret"), &f.cwd) && denies(&shell(&during, "rm x")));
+        during.join_loan(&f.engine);
+        assert!(!during.hides(&f.cwd.join("secret"), &f.cwd));
 
         // Rules for a single call.
         let more = rules("Bash(npm *)", "Bash(npm audit)");

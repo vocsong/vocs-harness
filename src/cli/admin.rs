@@ -443,6 +443,9 @@ pub fn doctor() -> anyhow::Result<u8> {
     for warning in &loaded.warnings {
         line(false, "settings", warning.clone());
     }
+    for problem in Keys::new(&settings.keys).1 {
+        line(false, "settings", problem);
+    }
     let sources = Sources {
         claude: settings.compat.claude != Some(false),
         instructions: true,

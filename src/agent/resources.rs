@@ -382,8 +382,13 @@ impl Resources {
         for path in reader.files_in(dir) {
             let Some(text) = reader.read(&path) else { continue };
             let (fields, body) = frontmatter(&text);
-            // A README beside them, for example.
-            if fields.0.is_empty() {
+            // A README beside them has none, for example. If it has the line for them, though, the
+            // other one is missing, or something is in front of it.
+            let has_line = || {
+                let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
+                lines.by_ref().take(3).any(|line| line == "---")
+            };
+            if fields.0.is_empty() && !has_line() {
                 continue;
             }
             let (Some(name), Some(description)) = (fields.text("name"), fields.text("description"))
@@ -433,19 +438,14 @@ impl Resources {
         };
         let (fields, body) = frontmatter(&text);
         let dir = path.parent().unwrap_or(path);
-        // With slashes, so that bash understands them on Windows as well.
-        let slashes = |path: &Path| match cfg!(windows) {
-            true => path.to_string_lossy().replace('\\', "/"),
-            false => path.to_string_lossy().into_owned(),
-        };
         let effort = fields.word("effort").and_then(|effort| effort.parse().ok());
         let effort_now = effort.or(facts.effort).map_or(String::new(), |level| level.to_string());
         let values = Values {
             arguments,
             names: names(fields.text("arguments").unwrap_or_default()),
             variables: vec![
-                ("CLAUDE_SKILL_DIR", slashes(dir)),
-                ("CLAUDE_PROJECT_DIR", slashes(&facts.project)),
+                ("CLAUDE_SKILL_DIR", for_bash(dir)),
+                ("CLAUDE_PROJECT_DIR", for_bash(&facts.project)),
                 ("CLAUDE_SESSION_ID", facts.session.clone()),
                 ("CLAUDE_EFFORT", effort_now),
             ],
@@ -544,7 +544,7 @@ impl Resources {
         let skill = self.skills.iter().find(|skill| skill.name == name && !skill.manual)?;
         let text = self.open(&skill.path, skill.origin).ok()?;
         let dir = skill.path.parent().unwrap_or(&skill.path);
-        let folder = dir.display().to_string();
+        let folder = for_bash(dir);
         let text = frontmatter(&text).1.trim().replace("${CLAUDE_SKILL_DIR}", &folder);
         Some(format!("<skill name=\"{}\" folder=\"{folder}\">\n{text}\n</skill>", skill.name))
     }
@@ -796,6 +796,12 @@ impl Fields {
     fn rules(&self, name: &str) -> Vec<String> {
         self.text(name).map(split_rules).unwrap_or_default()
     }
+}
+
+/// A path as bash understands it on Windows as well.
+fn for_bash(path: &Path) -> String {
+    let path = path.to_string_lossy();
+    if cfg!(windows) { path.replace('\\', "/") } else { path.into_owned() }
 }
 
 /// Splits a file into the fields at its start and the text after them. This reads the part of YAML
@@ -1051,9 +1057,20 @@ mod tests {
         write(&own, "skills/web/forms/SKILL.md", "---\ndescription: Forms\n---\nx");
         write(&own, "skills/web/forms/more/SKILL.md", "---\ndescription: Part of it\n---\nx");
         write(&own, "commands/a/b/c.md", "---\neffort: low\n---\nx");
+        // This is no agent, but the other two are meant to be some.
+        write(&own, "agents/README.md", "# Our agents\n\nOne for reviews.\n\nMore soon.\n\n---\n");
+        write(&own, "agents/open.md", "---\nname: open\ndescription: O\n\nx");
+        write(&own, "agents/late.md", "# Late\n---\nname: late\ndescription: L\n---\nx");
         let load =
             |trusted| Resources::load(&home, &project, Sources { trusted, ..Sources::default() });
         let untrusted = load(false);
+        let broken = |name: &str| {
+            let is_meant =
+                |text: &&String| text.contains(&format!("agents/{name}.md needs a name"));
+            untrusted.warnings.iter().filter(is_meant).count()
+        };
+        assert_eq!((broken("open"), broken("late")), (1, 1), "{:?}", untrusted.warnings);
+        assert_eq!(untrusted.warnings.len(), 2, "{:?}", untrusted.warnings);
         assert_eq!(untrusted.skills.iter().map(|s| &*s.name).collect::<Vec<_>>(), ["forms"]);
         assert_eq!(untrusted.commands[0].name, "a:b:c");
         assert_eq!(untrusted.agent("s").unwrap().model, None);
@@ -1070,7 +1087,7 @@ mod tests {
         write(
             dir.path(),
             "skills/one/SKILL.md",
-            "---\nname: The first one\ndescription: First\nwhen_to_use: At noon.\nuser-invocable: no\n---\nOne",
+            "---\nname: The first one\ndescription: First\nwhen_to_use: At noon.\nuser-invocable: no\n---\nRun ${CLAUDE_SKILL_DIR}/x",
         );
         write(
             dir.path(),
@@ -1086,7 +1103,10 @@ mod tests {
         let one = resources.skills.iter().find(|skill| skill.name == "one").unwrap();
         assert!(one.automatic && !one.manual && one.when == "At noon.");
         assert!(resources.draft("one", "", &facts).is_none());
-        assert!(resources.preload("one").unwrap().ends_with("\nOne\n</skill>"));
+        let folder = one.path.parent().unwrap().to_string_lossy().replace('\\', "/");
+        let expected =
+            format!("<skill name=\"one\" folder=\"{folder}\">\nRun {folder}/x\n</skill>");
+        assert_eq!(resources.preload("one"), Some(expected));
 
         let two = resources.skills.iter().find(|skill| skill.name == "two").unwrap();
         assert!(two.manual && !two.automatic && two.description == "The second one");

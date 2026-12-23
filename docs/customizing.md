@@ -13,8 +13,8 @@ that you already have.
 
 `vh` looks into the last two in every folder from the root of the project to the one where you start
 it. If two files have the same name, the one further down the list wins, and among project folders the
-closest one. `"compat": { "claude": false }` in the [settings](settings.md) leaves out the `.claude`
-folders.
+closest one. Only files in `rules/` all count. `"compat": { "claude": false }` in the
+[settings](settings.md) leaves out the `.claude` folders.
 
 `/reload` reads everything again in a running session.
 
@@ -44,8 +44,8 @@ paths: src/api/**/*.ts, tests/api/**
 Every endpoint checks its input and has a test.
 ```
 
-The patterns start from the folder that `.claude` or `.vocs-harness` is in. One without a slash, such
-as `*.md`, fits files in every folder.
+The patterns start from the folder that `.claude` or `.vocs-harness` is in, and those in your own
+folders from where you start `vh`. One without a slash, such as `*.md`, fits files in every folder.
 
 A line `@docs/style.md` includes another file. In a project that you do not trust, that only works for
 files of the project. `--no-instructions` leaves all of this out for one run.
@@ -157,10 +157,11 @@ nobody can be asked, so allow what they need with `--allow`.
 | `shell` | `bash` or `powershell`: what the commands that run first are written for. If `vh` has the other one, it says so and sends nothing |
 
 Rules, model and effort apply from the moment you send it until the agent is done, and then
-everything is as before. In a project that you do not [trust](permissions.md#trust), `allowed-tools`,
-`model` and `effort` have no effect. If the agent opens a skill by itself, it only reads the text. That
-allows nothing and changes no model, and if it needs what a command in the text prints, it has to run
-it like any other.
+everything is as before. Only a subagent that goes on in the background still keeps to what is
+forbidden. In a project that you do not [trust](permissions.md#trust), `allowed-tools`, `model` and
+`effort` have no effect. If the agent opens a skill by itself, it only reads the text. That allows
+nothing and changes no model, and if it needs what a command in the text prints, it has to run it like
+any other.
 
 `context: fork` and `hooks` have no effect here; `vh` says so when you use such a file. `paths` is
 ignored, so the agent always knows about the skill.
