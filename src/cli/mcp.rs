@@ -2,8 +2,9 @@
 
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
-use anyhow::bail;
-use clap::{Args, Subcommand};
+use anyhow::{Context, bail};
+use clap::{Args, Subcommand, ValueEnum};
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use super::{
@@ -15,7 +16,7 @@ use super::{
 use crate::{
     agent::Unattended,
     config::{self, Loaded},
-    mcp::{Host, Servers, State},
+    mcp::{Host, ServerConfig, Servers, State},
     paths::{self, Home},
     read,
     util::first_line,
@@ -35,14 +36,23 @@ pub enum Action {
   vh mcp add files -- npx -y @modelcontextprotocol/server-filesystem ~/notes
   vh mcp add db -e DATABASE_URL='${DATABASE_URL}' -- my-db-server --read-only
 
-${NAME} is replaced when the server starts, so that the secret itself is not in the file.")]
+${NAME} is replaced when the server starts, so that the secret itself is not in the file.
+The arguments of `claude mcp add` work as well.")]
     Add(AddArgs),
+    /// Add a server from its settings in JSON
+    AddJson {
+        /// How the agent and permission rules call it
+        name: String,
+        /// For example '{"type": "http", "url": "https://example.com/mcp"}'
+        json: String,
+        #[command(flatten)]
+        place: Place,
+    },
     /// Remove a server
     Remove {
         name: String,
-        /// From this project's .mcp.json instead of your own settings
-        #[arg(long)]
-        project: bool,
+        #[command(flatten)]
+        place: Place,
     },
     /// Show what the tools of a server do
     Tools {
@@ -61,9 +71,11 @@ pub struct AddArgs {
     /// The address of an HTTP server, or a command. Put -- before a command with options
     #[arg(required = true, value_name = "URL | COMMAND")]
     target: Vec<String>,
-    /// Save it in this project's .mcp.json, for everyone who works on it
-    #[arg(long)]
-    project: bool,
+    #[command(flatten)]
+    place: Place,
+    /// What kind of server it is. Follows from the address or the command if you leave it out
+    #[arg(short, long)]
+    transport: Option<Transport>,
     /// An environment variable for the command
     #[arg(short, long, value_name = "NAME=VALUE")]
     env: Vec<String>,
@@ -75,22 +87,69 @@ pub struct AddArgs {
     timeout: Option<u64>,
 }
 
-pub async fn run(action: Option<Action>) -> anyhow::Result<u8> {
-    match action.unwrap_or(Action::List { json: false }) {
-        Action::List { json } => list(json).await,
-        Action::Add(args) => add(&args),
-        Action::Remove { name, project } => remove(&name, project),
-        Action::Tools { server, json } => tools(server.as_deref(), json).await,
+#[derive(Clone, Copy, PartialEq, ValueEnum)]
+enum Transport {
+    Stdio,
+    #[value(alias = "streamable-http")]
+    Http,
+    #[value(hide = true)]
+    Sse,
+}
+
+/// Where a server is saved.
+#[derive(Args)]
+pub struct Place {
+    /// In this project's .mcp.json, for everyone who works on it
+    #[arg(long, conflicts_with = "scope")]
+    project: bool,
+    /// For you everywhere, for everyone in this project, or for you in this project
+    #[arg(short, long, default_value = "user", hide_default_value = true)]
+    scope: Scope,
+}
+
+#[derive(Clone, Copy, PartialEq, ValueEnum)]
+enum Scope {
+    User,
+    Project,
+    Local,
+}
+
+impl Place {
+    fn scope(&self) -> Scope {
+        if self.project { Scope::Project } else { self.scope }
     }
 }
 
-/// The file with the user's own servers, or with those of the project.
-fn file(project: bool) -> anyhow::Result<PathBuf> {
-    Ok(if project {
-        paths::project_root(&current_dir()?).join(".mcp.json")
-    } else {
-        Home::from_env().join("settings.json")
-    })
+impl Scope {
+    const ALL: [Self; 3] = [Self::User, Self::Project, Self::Local];
+
+    fn file(self) -> anyhow::Result<PathBuf> {
+        let root = || Ok::<_, anyhow::Error>(paths::project_root(&current_dir()?));
+        Ok(match self {
+            Self::User => Home::from_env().join("settings.json"),
+            Self::Project => root()?.join(".mcp.json"),
+            Self::Local => root()?.join(".vocs-harness/settings.local.json"),
+        })
+    }
+
+    /// What to write behind a command so that it means this file.
+    fn flag(self) -> &'static str {
+        match self {
+            Self::User => "",
+            Self::Project => " --project",
+            Self::Local => " --scope local",
+        }
+    }
+}
+
+pub async fn run(action: Option<Action>) -> anyhow::Result<u8> {
+    match action.unwrap_or(Action::List { json: false }) {
+        Action::List { json } => list(json).await,
+        Action::Add(args) => add(&args.name, describe(&args)?, args.place.scope()),
+        Action::AddJson { name, json, place } => add(&name, parse(&json)?, place.scope()),
+        Action::Remove { name, place } => remove(&name, place.scope()),
+        Action::Tools { server, json } => tools(server.as_deref(), json).await,
+    }
 }
 
 fn has_server(path: &std::path::Path, name: &str) -> bool {
@@ -113,6 +172,16 @@ fn pairs(items: &[String], separator: char) -> anyhow::Result<Map<String, Value>
 fn describe(args: &AddArgs) -> anyhow::Result<Value> {
     let first = &args.target[0];
     let is_url = first.starts_with("http://") || first.starts_with("https://");
+    match args.transport {
+        Some(Transport::Sse) => check(&json!({"type": "sse", "url": first}))?,
+        Some(Transport::Http) if !is_url => {
+            bail!("a server of the type http needs an address such as https://example.com/mcp")
+        }
+        Some(Transport::Stdio) if is_url => {
+            bail!("a server of the type stdio needs a command, not an address")
+        }
+        _ => {}
+    }
     let mut server = if is_url {
         if args.target.len() > 1 {
             bail!("an address takes no arguments; found \"{}\"", args.target[1]);
@@ -144,31 +213,43 @@ fn describe(args: &AddArgs) -> anyhow::Result<Value> {
     Ok(server)
 }
 
-fn add(args: &AddArgs) -> anyhow::Result<u8> {
-    let name = &args.name;
+fn parse(text: &str) -> anyhow::Result<Value> {
+    let server = serde_json::from_str(text).context("the settings are not valid JSON")?;
+    check(&server)?;
+    Ok(server)
+}
+
+/// Makes sure that a server with these settings can start.
+fn check(server: &Value) -> anyhow::Result<()> {
+    let config = ServerConfig::deserialize(server).context("the settings do not fit a server")?;
+    config.problem().map_or(Ok(()), |problem| bail!(problem))
+}
+
+fn add(name: &str, server: Value, scope: Scope) -> anyhow::Result<u8> {
     let fits = |c: char| c.is_ascii_alphanumeric() || "-_.".contains(c);
     if name.is_empty() || !name.chars().all(fits) {
         bail!("the name \"{name}\" may only have letters, digits, \"-\", \"_\" and \".\"");
     }
-    let server = describe(args)?;
-    let path = file(args.project)?;
+    let path = scope.file()?;
     if has_server(&path, name) {
-        let flag = if args.project { " --project" } else { "" };
         bail!(
-            "{} already has a server \"{name}\". Remove it first: vh mcp remove {name}{flag}",
-            paths::tilde(&path)
+            "{} already has a server \"{name}\". Remove it first: vh mcp remove {name}{}",
+            paths::tilde(&path),
+            scope.flag()
         );
     }
     config::update(&path, &["mcpServers", name], Some(server.clone()))?;
     say(format!("Added {name} to {}. Check it with: vh mcp", paths::tilde(&path)));
-    if args.project {
-        let values = [&server["env"], &server["headers"]].into_iter().filter_map(Value::as_object);
-        let plain = |value: &Value| !value.as_str().unwrap_or_default().contains("${");
-        if let Some((name, _)) = values.flatten().find(|(_, value)| plain(value)) {
-            say(format!(
-                "Everyone with access to the project can read the value of {name} there. For a secret, use a variable such as ${{NAME}}."
-            ));
-        }
+    let values = [&server["env"], &server["headers"]].into_iter().filter_map(Value::as_object);
+    let plain = |value: &Value| !value.as_str().unwrap_or_default().contains("${");
+    if scope == Scope::Project
+        && let Some((name, _)) = values.flatten().find(|(_, value)| plain(value))
+    {
+        say(format!(
+            "Everyone with access to the project can read the value of {name} there. For a secret, use a variable such as ${{NAME}}."
+        ));
+    }
+    if scope != Scope::User {
         let loaded = config::load(&Home::from_env(), &current_dir()?, None);
         if !loaded.trusted {
             say("The servers of a project only start in trusted folders: vh trust");
@@ -177,16 +258,16 @@ fn add(args: &AddArgs) -> anyhow::Result<u8> {
     Ok(0)
 }
 
-fn remove(name: &str, project: bool) -> anyhow::Result<u8> {
-    let path = file(project)?;
+fn remove(name: &str, scope: Scope) -> anyhow::Result<u8> {
+    let path = scope.file()?;
     if !has_server(&path, name) {
         let mut problem = format!("{} has no server \"{name}\"", paths::tilde(&path));
-        if has_server(&file(!project)?, name) {
-            problem += if project {
-                ". Your own settings have it, so leave out --project"
-            } else {
-                ". This project has it: use --project"
-            };
+        for other in Scope::ALL {
+            let path = other.file()?;
+            if has_server(&path, name) {
+                let (path, flag) = (paths::tilde(&path), other.flag());
+                problem += &format!(". {path} has it: vh mcp remove {name}{flag}");
+            }
         }
         bail!(problem);
     }
@@ -312,5 +393,43 @@ mod tests {
         assert!(server(&["-H", "A: 1", "x", "npx"]).is_err());
         assert!(server(&["x", "https://a.b", "more"]).is_err());
         assert!(server(&["x"]).is_err());
+    }
+
+    /// These are from its documentation.
+    #[test]
+    fn the_arguments_of_claude_code_work_as_well() {
+        let words = |line: &str| crate::util::split_words(line);
+        for (line, expected) in [
+            (
+                "--transport http notion https://mcp.notion.com/mcp",
+                json!({"type": "http", "url": "https://mcp.notion.com/mcp"}),
+            ),
+            (
+                "--transport http api https://a.b/mcp --header \"Authorization: Bearer x\"",
+                json!({"type": "http", "url": "https://a.b/mcp", "headers": {"Authorization": "Bearer x"}}),
+            ),
+            (
+                "--env KEY=v --transport stdio airtable -- npx -y airtable-mcp-server",
+                json!({"command": "npx", "args": ["-y", "airtable-mcp-server"], "env": {"KEY": "v"}}),
+            ),
+            (
+                "--transport http paypal --scope project https://mcp.paypal.com/mcp",
+                json!({"type": "http", "url": "https://mcp.paypal.com/mcp"}),
+            ),
+        ] {
+            let words = words(line);
+            let words: Vec<&str> = words.iter().map(String::as_str).collect();
+            assert_eq!(server(&words).unwrap(), expected, "{line}");
+        }
+        let problem = |line: &[&str]| server(line).unwrap_err().to_string();
+        assert!(problem(&["-t", "sse", "x", "https://a.b/sse"]).contains("often ends in /mcp"));
+        assert!(problem(&["-t", "http", "x", "npx"]).contains("needs an address"));
+        assert!(problem(&["-t", "stdio", "x", "https://a.b"]).contains("needs a command"));
+
+        assert!(parse(r#"{"type": "http", "url": "https://a.b", "headers": {"A": "b"}}"#).is_ok());
+        assert!(parse(r#"{"type": "stdio", "command": "x", "args": ["y"]}"#).is_ok());
+        for text in ["{", "[]", r#"{"type": "http"}"#, r#"{"command": 1}"#, "{}"] {
+            assert!(parse(text).is_err(), "{text}");
+        }
     }
 }

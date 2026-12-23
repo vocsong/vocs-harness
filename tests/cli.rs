@@ -457,8 +457,19 @@ async fn mcp_servers_can_be_added_checked_and_removed() {
     assert_eq!(code, 1);
     assert_eq!((&servers[0]["ready"], &servers[1]["ready"]), (&json!(true), &json!(false)));
     let (code, text) = run(&["remove", "theirs"]).await;
-    assert!(code == 1 && text.contains("use --project"), "{text}");
-    assert_eq!(run(&["remove", "theirs", "--project"]).await.0, 0);
+    assert!(code == 1 && text.contains("vh mcp remove theirs --project"), "{text}");
+    assert_eq!(run(&["remove", "theirs", "--scope", "project"]).await.0, 0);
+
+    let settings = r#"{"type": "http", "url": "http://127.0.0.1:9/mcp"}"#;
+    let (code, text) = run(&["add-json", "here", settings, "-s", "local"]).await;
+    assert_eq!(code, 0, "{text}");
+    let local = std::fs::read_to_string(world.path(".vocs-harness/settings.local.json")).unwrap();
+    assert!(local.contains("127.0.0.1:9") && run(&["list"]).await.1.contains("here"));
+    let (code, text) = run(&["remove", "here"]).await;
+    assert!(code == 1 && text.contains("vh mcp remove here --scope local"), "{text}");
+    assert_eq!(run(&["remove", "here", "--scope", "local"]).await.0, 0);
+    let (code, text) = run(&["add-json", "here", r#"{"type": "http"}"#]).await;
+    assert!(code == 1 && text.contains("have no url"), "{text}");
     assert_eq!(run(&["remove", "fake"]).await.0, 0);
     assert!(run(&[]).await.1.contains("no MCP servers"));
 }

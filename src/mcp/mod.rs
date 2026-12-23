@@ -54,6 +54,11 @@ enum Transport {
 }
 
 impl ServerConfig {
+    /// Why a server with these settings could never start.
+    pub fn problem(&self) -> Option<String> {
+        self.transport().err()
+    }
+
     fn transport(&self) -> Result<Transport, String> {
         let kind =
             self.kind.as_deref().unwrap_or(if self.url.is_some() { "http" } else { "stdio" });
