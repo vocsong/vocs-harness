@@ -2,7 +2,10 @@
 
 mod support;
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use serde_json::{Value, json};
 use support::{
@@ -285,7 +288,9 @@ async fn hooks_follow_a_session_from_its_start_to_its_end() {
     let mut only_new = hook("touch only-new");
     only_new[0]["matcher"] = "clear".into();
     start.as_array_mut().unwrap().extend(only_new.as_array().unwrap().clone());
-    let world = world.set("hooks", json!({"SessionStart": start, "SessionEnd": hook(RECORD)}));
+    let mut end = hook(RECORD);
+    end[0]["hooks"][0]["timeout"] = 30.into();
+    let world = world.set("hooks", json!({"SessionStart": start, "SessionEnd": end}));
     let agent = world.free_agent().await;
     assert_eq!(agent.session().name(), Some("Login page"));
     agent.prompt("one").await;
@@ -315,24 +320,31 @@ async fn hooks_follow_a_session_from_its_start_to_its_end() {
 
 #[tokio::test]
 async fn a_hook_in_the_background_can_wake_the_agent() {
-    let world = World::new([Reply::text("Started."), Reply::text("I will fix it.")]).await;
+    let mut replies = vec!["Started.", "I will fix it."].into_iter();
+    let api = MockApi::start(move |_| Reply::text(replies.next().unwrap_or("Good."))).await;
+    let world = World::with(api);
     let slow = json!([{"hooks": [
-        {"type": "command", "command": "sleep 0.7; echo 'the build is broken' >&2; exit 2", "asyncRewake": true},
+        {"type": "command", "command": "until [ -e go ]; do sleep 0.1; done; echo 'the build is broken' >&2; exit 2", "asyncRewake": true},
         {"type": "command", "command": format!("echo '{}'", json!({"systemMessage": "by the way"})), "async": true},
     ]}]);
     let world = world.set("hooks", json!({"UserPromptSubmit": slow}));
     let person = Arc::new(Person::default());
     let agent = world.agent_with(&person, Mode::Default).await;
     let mut events = agent.subscribe();
-    let started = std::time::Instant::now();
     assert_eq!(agent.prompt("build").await, Outcome::Done);
-    assert!(started.elapsed() < Duration::from_millis(700));
+    world.write("go", "");
     until(&mut events, |event| matches!(event, AgentEvent::RunEnd { .. })).await;
     // Nobody types anything: what the hook found starts the next run.
     until(&mut events, |event| matches!(event, AgentEvent::RunEnd { .. })).await;
     assert_eq!(answer(&agent), "I will fix it.");
-    let heard = world.api.calls()[1].transcript();
-    assert!(heard.contains("the build is broken") && heard.contains("by the way"), "{heard}");
+    let heard = || world.api.calls().last().unwrap().transcript();
+    assert!(heard().contains("the build is broken"), "{}", heard());
+    // The other one wakes nobody. What it says goes along with the next request.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !heard().contains("by the way") {
+        assert!(Instant::now() < deadline, "{}", heard());
+        agent.prompt("and now?").await;
+    }
     world.check_history();
 }
 

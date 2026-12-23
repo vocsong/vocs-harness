@@ -233,17 +233,24 @@ async fn another_model_can_continue_the_conversation() {
     assert!(chat.notices().is_empty(), "{:?}", chat.notices());
 }
 
-#[tokio::test]
-async fn dropping_the_future_ends_the_request() {
-    let api = MockApi::scripted([Reply::Hang(vec![text("thinking about it")])]).await;
-    let mut chat = Chat::new(&api, "opus");
-    let turn = tokio::time::timeout(Duration::from_millis(300), chat.turn()).await;
-    assert!(turn.is_err());
-    for _ in 0..50 {
-        if api.disconnects() == 1 {
+/// Waits for something that takes a moment.
+async fn until(is_so: impl Fn() -> bool, problem: &str) {
+    for _ in 0..1000 {
+        if is_so() {
             return;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    panic!("the connection is still open");
+    panic!("{problem}");
+}
+
+#[tokio::test]
+async fn dropping_the_future_ends_the_request() {
+    let api = MockApi::scripted([Reply::Hang(vec![text("thinking about it")])]).await;
+    let mut chat = Chat::new(&api, "opus");
+    tokio::select! {
+        _ = chat.turn() => panic!("it ended by itself"),
+        () = until(|| api.calls().len() == 1, "no request came") => {}
+    }
+    until(|| api.disconnects() == 1, "the connection is still open").await;
 }

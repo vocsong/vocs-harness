@@ -404,7 +404,11 @@ async fn serve(mut stream: TcpStream, shared: &Mutex<State>) -> std::io::Result<
             tokio::time::sleep(delay).await;
         }
         let data = format!("event: {}\ndata: {event}\n\n", event["type"].as_str().unwrap());
-        stream.write_all(format!("{:x}\r\n{data}\r\n", data.len()).as_bytes()).await?;
+        let sent = stream.write_all(format!("{:x}\r\n{data}\r\n", data.len()).as_bytes()).await;
+        if sent.is_err() {
+            // Went away in the middle.
+            break;
+        }
     }
     match reply {
         Reply::Hang(_) => {

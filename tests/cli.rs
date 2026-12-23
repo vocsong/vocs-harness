@@ -2,7 +2,7 @@
 
 mod support;
 
-use std::{path::Path, process::Stdio, time::Duration};
+use std::{collections::VecDeque, path::Path, process::Stdio, time::Duration};
 
 use serde_json::{Value, json};
 use support::{
@@ -330,6 +330,8 @@ struct Client {
     _child: Child,
     input: ChildStdin,
     lines: Lines<BufReader<ChildStdout>>,
+    /// What came while a command waited for its response.
+    kept: VecDeque<Value>,
 }
 
 impl Client {
@@ -338,13 +340,21 @@ impl Client {
         all.extend(args);
         let mut child = world.command(&all).stdin(Stdio::piped()).spawn().unwrap();
         let lines = BufReader::new(child.stdout.take().unwrap()).lines();
-        let mut client = Self { input: child.stdin.take().unwrap(), _child: child, lines };
+        let input = child.stdin.take().unwrap();
+        let mut client = Self { input, _child: child, lines, kept: VecDeque::new() };
         client.until(|line| line["type"] == "ready").await;
         client
     }
 
     async fn send(&mut self, command: Value) {
         self.input.write_all(format!("{command}\n").as_bytes()).await.unwrap();
+    }
+
+    /// The next line, or `None` if none comes in time.
+    async fn read(&mut self) -> Option<Value> {
+        let line = tokio::time::timeout(Duration::from_secs(20), self.lines.next_line()).await;
+        let line = line.ok()?.unwrap().expect("it is still running");
+        Some(serde_json::from_str(&line).unwrap())
     }
 
     #[track_caller]
@@ -355,16 +365,19 @@ impl Client {
         let caller = std::panic::Location::caller();
         async move {
             let mut seen = Vec::new();
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-            while let Ok(line) = tokio::time::timeout_at(deadline, self.lines.next_line()).await {
-                let line = line.unwrap().expect("it is still running");
-                let line: Value = serde_json::from_str(&line).unwrap();
-                if fits(&line) {
-                    return line;
+            loop {
+                let next = match self.kept.pop_front() {
+                    Some(line) => Some(line),
+                    None => self.read().await,
+                };
+                match next {
+                    Some(line) if fits(&line) => return line,
+                    Some(line) => seen.push(line.to_string()),
+                    None => {
+                        panic!("nothing fits at {caller}. Since then:\n{}", seen.join("\n"));
+                    }
                 }
-                seen.push(line.to_string());
             }
-            panic!("nothing fits at {caller}. Since then:\n{}", seen.join("\n"));
         }
     }
 
@@ -372,7 +385,13 @@ impl Client {
     async fn call(&mut self, mut command: Value) -> Result<Value, String> {
         command["id"] = "x".into();
         self.send(command).await;
-        let response = self.until(|line| line["type"] == "response" && line["id"] == "x").await;
+        let response = loop {
+            let line = self.read().await.expect("there is a response");
+            if line["type"] == "response" && line["id"] == "x" {
+                break line;
+            }
+            self.kept.push_back(line);
+        };
         match response["success"].as_bool() {
             Some(true) => Ok(response["data"].clone()),
             _ => Err(response["error"].as_str().unwrap().to_owned()),

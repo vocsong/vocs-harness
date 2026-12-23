@@ -49,6 +49,7 @@ async fn a_prompt_is_answered_and_the_session_goes_on_later() {
     let place = |text: &str| screen.find(text).unwrap_or_else(|| panic!("no {text}:\n{screen}"));
     assert!(place("> how many parts") < place("- two"));
     assert!(place("- two") < place("> and now?"));
+    vh.wait_until("the end of the reply", |screen| !screen.contains("to stop")).await;
     vh.press("ctrl+c ctrl+c").await;
     assert_eq!(vh.exit_code().await, 0);
     assert_eq!(world.api.calls().len(), 2);
@@ -252,7 +253,10 @@ async fn pasted_text_and_shell_commands_are_not_sent_by_accident() {
     vh.press("ctrl+c").await;
 
     vh.send("!echo from-the-shell").await;
-    vh.wait_until("the output", |screen| screen.contains("\n  from-the-shell\n")).await;
+    vh.wait_until("its end", |screen| {
+        screen.contains("\n  from-the-shell\n") && !screen.contains("to stop")
+    })
+    .await;
     assert_eq!(world.api.calls().len(), 0);
     vh.send("/no-such-command").await;
     vh.wait_for("There is no command /no-such-command").await;
@@ -318,4 +322,25 @@ async fn problems_at_the_start_leave_the_terminal_as_it_was() {
     // Without a terminal on both sides there is no interface.
     let output = world.run(&["hello"]).await;
     assert_eq!(output.status.code(), Some(1));
+}
+
+/// Nobody waits long after a paste, and none of it may get lost.
+#[tokio::test]
+async fn enter_soon_after_a_paste_sends_it() {
+    let world = World::new([Reply::text("Got it."), Reply::text("Got that too.")]).await;
+    let vh = start(&world, &[]).await;
+    let lines: Vec<String> =
+        (1..=300).map(|n| format!("line {n}:\t{}", "wörter @{} 漢字 😀 ".repeat(4))).collect();
+    let long = lines.join("\n");
+    vh.paste(&long).await;
+    vh.wait_for("[Pasted text #1, 300 lines]").await;
+    vh.press("enter").await;
+    vh.wait_for("Got it.").await;
+    let input = world.api.calls()[0].last_input();
+    assert!(input.contains(long.trim_end()), "{input}");
+    vh.wait_until("the end", |screen| !screen.contains("to stop")).await;
+    vh.paste("some text").await;
+    vh.press("enter").await;
+    vh.wait_for("Got that too.").await;
+    assert_eq!(world.api.calls()[1].last_input(), "some text");
 }
