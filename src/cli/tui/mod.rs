@@ -9,6 +9,7 @@ mod complete;
 mod console;
 mod dialogs;
 mod editor;
+mod focus;
 pub(super) mod highlight;
 mod keys;
 pub(super) mod markdown;
@@ -34,7 +35,8 @@ use std::{
 use tokio::sync::mpsc;
 
 use self::{
-    app::{App, Begin, SEEN},
+    app::{App, Begin},
+    focus::{Press, SEEN},
     keys::Action,
     menu::{Choice, Menu, Reply},
     pickers::{session_choices, trust_menu},
@@ -94,12 +96,14 @@ impl Stage {
                 input = self.inputs.recv() => input.unwrap_or(Input::Closed),
                 () = self.signals.next() => Input::Closed,
             };
-            // What was typed before anybody could read the question is not an answer to it.
+            // What was typed before anybody could read the question does not answer it.
             let is_early = shown.elapsed() < SEEN;
             match input {
                 Input::Key(key) => {
                     let action = self.keys.action(&key);
-                    if is_early && action != Some(Action::Cancel) {
+                    let press = Press::of(&key, action, &menu, "");
+                    if is_early && matches!(press, Press::Enter | Press::Write) {
+                        menu.forget();
                         continue;
                     }
                     match menu.key(&key, action) {

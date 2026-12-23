@@ -3,7 +3,7 @@
 use std::{fmt::Write as _, path::Path};
 
 use super::{
-    app::App,
+    app::{App, OnStop},
     blocks::spent,
     complete::Item,
     keys::{ACTIONS, Action},
@@ -159,7 +159,7 @@ impl App {
             "new" => {
                 let agent = agent.clone();
                 let work = async move { agent.new_session().await };
-                self.spawn("Starting again", false, work, Self::report);
+                self.spawn("Starting again", OnStop::Agent, work, Self::report);
             }
             "resume" if arguments.is_empty() => self.pick_session(),
             "resume" => match list::find(agent.home(), agent.cwd(), arguments) {
@@ -180,7 +180,7 @@ impl App {
                 };
                 let agent = agent.clone();
                 let work = async move { agent.fork(None).await };
-                self.spawn("Copying the session", false, work, move |app, result| {
+                self.spawn("Copying the session", OnStop::Agent, work, move |app, result| {
                     if result.is_ok() {
                         let text =
                             format!("This is a copy now. The original: vh -r {}", short(&old));
@@ -196,7 +196,7 @@ impl App {
                 let work = async move {
                     agent.compact(Some(wish.as_str()).filter(|wish| !wish.is_empty())).await
                 };
-                self.spawn("Summarizing the conversation", false, work, |app, result| {
+                self.spawn("Summarizing the conversation", OnStop::Agent, work, |app, result| {
                     app.report(result.map_err(anyhow::Error::msg));
                 });
             }
@@ -227,7 +227,7 @@ impl App {
             "reload" => {
                 let agent = agent.clone();
                 let work = async move { agent.reload().await };
-                self.spawn("Reading everything again", false, work, |app, result| match result {
+                self.spawn("Reading everything again", OnStop::Nothing, work, |app, result| match result {
                     Ok(()) => app.note(Level::Info, "Instructions, skills, commands, agent types and extensions are up to date. Settings are read when vh starts."),
                     Err(error) => app.report(Err(anyhow::Error::msg(error))),
                 });
@@ -437,18 +437,15 @@ impl App {
             };
             let work =
                 async move { server.client().await.map(|client| client.known_tools().len()) };
-            self.spawn(
-                &format!("Connecting to {name}"),
-                true,
-                work,
-                move |app, result| match result {
+            self.spawn(&format!("Connecting to {name}"), OnStop::Task, work, move |app, result| {
+                match result {
                     Ok(count) => {
                         let tools = plural(count, "tool");
                         app.note(Level::Info, format!("{name} is ready and has {tools}."));
                     }
                     Err(error) => app.note(Level::Error, format!("{name}: {error}")),
-                },
-            );
+                }
+            });
             return;
         }
         let lines = servers.summary().into_iter().map(|(name, ready, text)| {
@@ -531,7 +528,7 @@ impl App {
             let session = tokio::task::spawn_blocking(move || Session::open(&path)).await??;
             agent.switch_session(session).await
         };
-        self.spawn("Opening the session", false, work, Self::report);
+        self.spawn("Opening the session", OnStop::Agent, work, Self::report);
     }
 
     /// Keeps the answer about the project's own settings.

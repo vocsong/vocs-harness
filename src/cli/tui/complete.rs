@@ -89,7 +89,7 @@ impl Popup {
 /// A command that can be completed, with other names for it.
 pub struct Command {
     pub name: String,
-    pub aliases: &'static [&'static str],
+    pub aliases: Vec<&'static str>,
     pub hint: String,
     pub about: String,
 }
@@ -351,9 +351,9 @@ mod tests {
     use super::*;
 
     fn commands() -> Vec<Command> {
-        let command = |name: &str, aliases, hint: &str, about: &str| Command {
+        let command = |name: &str, aliases: &[_], hint: &str, about: &str| Command {
             name: name.into(),
-            aliases,
+            aliases: aliases.to_vec(),
             hint: hint.into(),
             about: about.into(),
         };

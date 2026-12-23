@@ -5,7 +5,7 @@ use std::{path::PathBuf, sync::Arc};
 use crossterm::event::KeyEvent;
 
 use super::{
-    app::App,
+    app::{App, OnStop},
     keys::Action,
     menu::{Choice, Menu, Reply},
     text::{DIM, Line, WARNING, reveal, tidy},
@@ -174,7 +174,7 @@ impl App {
             sessions.retain(|session| session.id != current);
             sessions
         });
-        self.spawn("Looking for sessions", true, work, |app, sessions| {
+        self.spawn("Looking for sessions", OnStop::Task, work, |app, sessions| {
             let sessions = sessions.unwrap_or_default();
             if sessions.is_empty() {
                 app.note(Level::Info, "There are no other sessions in this folder.");

@@ -194,21 +194,29 @@ impl Keys {
         // Keys from the settings win over the usual keys of other actions.
         for own in [false, true] {
             for (action, name, usual, _) in ACTIONS {
-                let list: Vec<&str> = match settings.get(*name) {
-                    Some(KeyList::One(key)) if own => vec![key],
-                    Some(KeyList::Several(list)) if own => {
-                        list.iter().map(String::as_str).collect()
-                    }
-                    None if !own => usual.split(' ').filter(|key| !key.is_empty()).collect(),
-                    _ => continue,
+                let wanted: Option<Vec<&str>> = settings.get(*name).map(|keys| match keys {
+                    KeyList::One(key) => vec![key.as_str()],
+                    KeyList::Several(list) => list.iter().map(String::as_str).collect(),
+                });
+                // Without any that works, the usual ones stay. An empty list switches it off.
+                let works = |keys: &Vec<&str>| {
+                    keys.is_empty() || keys.iter().any(|key| Key::parse(key).is_some())
                 };
+                let stays = !wanted.as_ref().is_some_and(works);
+                let mut list = wanted.unwrap_or_default();
+                if !own {
+                    let usual = usual.split(' ').filter(|key| !key.is_empty() && stays);
+                    list = usual.collect();
+                }
                 for key in list {
                     match Key::parse(key) {
                         Some(parsed) => {
                             keys.actions.insert(parsed, *action);
                             keys.names.entry(*action).or_insert_with(|| key.to_lowercase());
                         }
-                        None => problems.push(format!("Settings: \"{key}\" is not a key.")),
+                        None => problems.push(format!(
+                            "Settings: \"{key}\" is not a key, so \"{name}\" is not on it."
+                        )),
                     }
                 }
             }
@@ -294,10 +302,18 @@ mod tests {
             "model": ["f2", "ctrl+o"],
             "dance": "x",
             "undo": "hyper+x",
+            "send": ["cmd+enter"],
+            "history": ["cmd+r", "f3"],
         }))
         .unwrap();
         let (keys, problems) = Keys::new(&settings);
-        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert_eq!(problems.len(), 4, "{problems:?}");
+        let expected = "Settings: \"cmd+enter\" is not a key, so \"send\" is not on it.";
+        assert!(problems.contains(&expected.to_owned()), "{problems:?}");
+        // The usual key stays if none of the others exists.
+        let enter = event(KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(keys.action(&enter), Some(Action::Send));
+        assert_eq!(keys.name(Action::History), "f3");
         let ctrl = |c| keys.action(&event(KeyCode::Char(c), KeyModifiers::CONTROL));
         assert_eq!((ctrl('t'), ctrl('o')), (Some(Action::Details), Some(Action::Model)));
         assert_eq!((ctrl('q'), ctrl('p')), (None, None));

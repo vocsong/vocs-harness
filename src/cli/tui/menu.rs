@@ -58,6 +58,8 @@ pub struct Menu {
     filter: Option<Editor>,
     /// The choices that are ticked, if there can be several.
     ticked: Option<BTreeSet<usize>>,
+    /// The same before what is in `typed` ticked some.
+    before: BTreeSet<usize>,
     /// The first choice means yes and the last one no, so that these words stand for them.
     confirms: bool,
     text: Editor,
@@ -82,6 +84,7 @@ impl Menu {
             at: 0,
             filter: None,
             ticked: None,
+            before: BTreeSet::new(),
             confirms: false,
             text: Editor::default(),
             typed: String::new(),
@@ -214,7 +217,8 @@ impl Menu {
         match action {
             Action::Stop | Action::Cancel => return Reply::Cancelled,
             // This ends a line that was meant for something else.
-            Action::Send if !typed.is_empty() && self.named(&typed).is_none() => {}
+            Action::Send
+                if self.ticked.is_none() && !typed.is_empty() && self.named(&typed).is_none() => {}
             Action::Send => return self.choose(),
             Action::Up => self.move_by(-1),
             Action::Down | Action::Complete => self.move_by(1),
@@ -236,6 +240,24 @@ impl Menu {
             }
         }
         Reply::Open
+    }
+
+    /// Whether something typed only goes to a choice so far, and says nothing by itself.
+    pub fn is_name(&self, typed: &str) -> bool {
+        let is_no = self.confirms && "no".starts_with(&typed.to_lowercase());
+        self.filter.is_none() && self.ticked.is_none() && (is_no || self.named(typed).is_some())
+    }
+
+    /// What comes next does not go on with what was typed before.
+    pub fn forget(&mut self) {
+        self.typed.clear();
+    }
+
+    /// Takes back everything that was done, because it was meant for something else.
+    pub fn restart(&mut self) {
+        (self.at, self.top) = (0, 0);
+        self.typed.clear();
+        self.text = Editor::default();
     }
 
     /// The choice that something typed stands for: by its number, or as a yes or no.
@@ -265,11 +287,22 @@ impl Menu {
         if self.writes() || self.filter.is_some() {
             return self.insert(c.encode_utf8(&mut [0; 4]));
         }
+        if self.ticks(c) {
+            return;
+        }
         let before = std::mem::take(&mut self.typed);
         if before.is_empty() && c == ' ' {
-            return self.tick();
+            return;
         }
         let mut typed = format!("{before}{c}");
+        if self.ticked.is_some() && !before.is_empty() {
+            // Every number is one of its own there.
+            typed = c.to_string();
+            if self.named(&typed).is_none() {
+                self.typed = before;
+                return self.insert(&typed);
+            }
+        }
         if self.field().is_none() && self.named(&typed).is_none() && self.named(&before).is_some() {
             // Another number instead of the one before.
             let last = c.to_string();
@@ -278,15 +311,31 @@ impl Menu {
         match self.named(&typed) {
             Some(choice) => {
                 self.at = choice;
-                if self.ticked.is_some() && !self.writes() {
-                    self.tick();
-                } else {
-                    self.typed = typed;
-                }
+                self.typed = typed;
             }
             None if self.field().is_some() => self.insert(&typed),
             None => self.typed = typed,
         }
+    }
+
+    /// If there can be several choices, a number ticks its choice, and a space the current one.
+    fn ticks(&mut self, c: char) -> bool {
+        let choice = if c == ' ' { Some(self.at) } else { self.named(c.encode_utf8(&mut [0; 4])) };
+        let is_plain = |place: &usize| {
+            self.shown.get(*place).is_some_and(|choice| !self.choices[*choice].takes_text)
+        };
+        let (Some(ticked), Some(place)) = (&self.ticked, choice.filter(is_plain)) else {
+            return false;
+        };
+        if self.typed.is_empty() {
+            self.before = ticked.clone();
+        }
+        if c != ' ' || !self.typed.is_empty() {
+            self.typed.push(c);
+        }
+        self.at = place;
+        self.tick();
+        true
     }
 
     fn tick(&mut self) {
@@ -305,6 +354,14 @@ impl Menu {
         // first. With `4use spaces`, somebody has chosen it and then written.
         if self.writes() && text.starts_with(char::is_alphabetic) {
             typed.clear();
+        }
+        if self.ticked.is_some() && !self.writes() {
+            // `1and more` ticks the first one and goes on. `2 of them` is an answer in words.
+            if typed.contains(' ') {
+                self.ticked = Some(std::mem::take(&mut self.before));
+            } else {
+                typed.clear();
+            }
         }
         if !self.writes() {
             if let Some(filter) = &mut self.filter {
@@ -683,6 +740,20 @@ mod tests {
         let mut menu = Menu::new("?".to_owned(), choices()).multiple();
         menu.press(KeyCode::Down);
         assert_eq!(menu.press(KeyCode::Enter), Reply::Chosen(vec![1], String::new()));
+        // A number can also be the beginning of an answer in words, and then it ticks nothing.
+        for (typed, ticked, text) in [
+            ("12", vec![0, 1], ""),
+            ("121", vec![1], ""),
+            ("1 ", vec![0], ""),
+            ("1and more", vec![0, 2], "and more"),
+            (" and more", vec![0, 2], "and more"),
+            ("13and more", vec![0, 2], "and more"),
+            ("2 of them, you choose", vec![2], "2 of them, you choose"),
+            ("4 or 5", vec![2], "4 or 5"),
+        ] {
+            let menu = Menu::new("?".to_owned(), choices()).multiple();
+            assert_eq!(answer(menu, typed), Reply::Chosen(ticked, text.into()), "{typed:?}");
+        }
     }
 
     #[test]

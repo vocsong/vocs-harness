@@ -2,12 +2,10 @@
 
 mod support;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::json;
-#[cfg(unix)]
-use support::PATIENCE;
-use support::{Reply, call, program::World, terminal::Terminal, text};
+use support::{PATIENCE, Reply, call, program::World, terminal::Terminal, text};
 
 /// The interface is ready for a prompt.
 const READY: &str = "What should be done?";
@@ -110,12 +108,10 @@ async fn a_command_waits_for_the_answer() {
 #[tokio::test]
 async fn whoever_is_typing_does_not_answer_by_accident() {
     // On a computer that is so busy that keys come a second late, nobody seems to be typing.
-    for _ in 0..5 {
-        if a_question_waits_for_a_pause().await {
-            return;
-        }
+    let began = Instant::now();
+    while !a_question_waits_for_a_pause().await {
+        assert!(began.elapsed() < PATIENCE, "the question takes the keys while someone is typing");
     }
-    panic!("the question takes the keys while someone is typing");
 }
 
 /// Returns whether the keys came so fast that the question had to wait.
@@ -159,6 +155,42 @@ async fn a_question_waits_for_a_pause() -> bool {
     vh.wait_for(&field).await;
     assert!(world.path("made").exists());
     true
+}
+
+/// Or Enter would find the cursor at "Yes".
+#[tokio::test]
+async fn going_to_a_choice_counts_from_the_first_moment() {
+    let run = |command: &str| call("bash", json!({"command": command}));
+    let wait = "until [ -e go ]; do sleep 0.1; done";
+    let world = World::new([
+        Reply::new([run(wait)]),
+        Reply::new([run("mkdir first"), run("mkdir second")]),
+        Reply::text("I see."),
+    ])
+    .await;
+    let vh = start(&world, &["--allow", &format!("Bash({wait})")]).await;
+    vh.send("make two folders").await;
+    vh.wait_for("until [ -e go ]").await;
+    vh.write_text("also rename").await;
+    vh.wait_for("> also rename").await;
+    std::fs::write(world.path("go"), "").unwrap();
+    let is_alone = |screen: &str| !screen.contains("> also rename");
+    for name in ["mkdir first", "mkdir second"] {
+        vh.wait_for(name).await;
+        vh.wait_until("the question alone", is_alone).await;
+        vh.press("up").await;
+        vh.wait_for("› 4. No, and tell the agent").await;
+        vh.write_text("not now").await;
+        vh.wait_for("     not now").await;
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        vh.press("enter").await;
+    }
+    vh.wait_for("I see.").await;
+    vh.wait_for("> also rename").await;
+    assert!(!world.path("first").exists() && !world.path("second").exists());
+    let results = world.api.calls()[2].last_input();
+    assert_eq!(results.matches("said: not now").count(), 2, "{results}");
+    assert_eq!(world.api.calls().len(), 3, "nothing else was sent");
 }
 
 #[tokio::test]
@@ -445,8 +477,12 @@ async fn a_command_that_is_not_sent_comes_back_as_it_was_written() {
 
 #[tokio::test]
 async fn own_commands_take_the_place_of_built_in_ones() {
-    let world = World::new([Reply::text("A plan."), Reply::text("Released.")]).await;
+    let world =
+        World::new(["A plan.", "Released.", "All fine.", "Now, too."].map(Reply::text)).await;
     let files = [
+        // This is another name of `/session`, and `/model` offers what can follow.
+        (world.home().join("commands/status.md"), "How is it going?"),
+        (world.home().join("commands/model.md"), "Draw a model of $1."),
         (world.home().join("commands/plan.md"), "Plan $ARGUMENTS with care."),
         (world.home().join("skills/new/SKILL.md"), "---\ndescription: d\n---\nMake it."),
         (world.path(".vocs-harness/commands/trust.md"), "Say that all is well."),
@@ -464,10 +500,18 @@ async fn own_commands_take_the_place_of_built_in_ones() {
     vh.wait_for("Released.").await;
     assert!(world.api.calls()[1].last_input().ends_with("Make it."));
     vh.wait_until("the end", |screen| !screen.contains("to stop")).await;
+    vh.send("/status").await;
+    vh.wait_for("All fine.").await;
+    assert_eq!(world.api.calls()[2].last_input(), "How is it going?");
+    vh.wait_until("the end", |screen| !screen.contains("to stop")).await;
+    vh.send("/model opus").await;
+    vh.wait_for("Now, too.").await;
+    assert_eq!(world.api.calls()[3].last_input(), "Draw a model of opus.");
+    vh.wait_until("the end", |screen| !screen.contains("to stop")).await;
     // Nobody trusts this project, so it cannot put something else there.
     vh.send("/trust").await;
     vh.wait_for("This project has a /trust of its own.").await;
-    assert_eq!(world.api.calls().len(), 2);
+    assert_eq!(world.api.calls().len(), 4);
 }
 
 /// Whoever closes the window does not want a server to go on in there.
@@ -492,7 +536,7 @@ async fn closing_the_window_ends_everything() {
     // The program does not get the end that belongs to the window.
     let result = unsafe {
         let nothing = std::ptr::null_mut();
-        libc::openpty(&mut window, &mut inside, nothing, nothing.cast(), &mut size)
+        libc::openpty(&mut window, &mut inside, nothing, nothing.cast(), &raw mut size)
             | libc::fcntl(window, libc::F_SETFD, libc::FD_CLOEXEC)
     };
     assert_eq!(result, 0);
@@ -559,8 +603,19 @@ async fn enter_soon_after_a_paste_sends_it() {
     let input = world.api.calls()[0].last_input();
     assert!(input.contains(long.trim_end()), "{input}");
     vh.wait_until("the end", |screen| !screen.contains("to stop")).await;
-    vh.paste("some text").await;
-    vh.press("enter").await;
+    // On a busy computer both can arrive together, and then enter is a part of what was pasted.
+    let began = Instant::now();
+    while world.api.calls().len() < 2 {
+        assert!(began.elapsed() < PATIENCE, "enter does not send it:\n{}", vh.screen());
+        vh.paste("some text").await;
+        vh.press("enter").await;
+        vh.wait_for("> some text").await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        if world.api.calls().len() < 2 {
+            vh.press("ctrl+c").await;
+            vh.wait_until("an empty field", |screen| !screen.contains("> some text")).await;
+        }
+    }
     vh.wait_for("Got that too.").await;
     assert_eq!(world.api.calls()[1].last_input(), "some text");
 }

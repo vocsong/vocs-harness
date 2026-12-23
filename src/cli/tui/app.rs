@@ -22,6 +22,7 @@ use super::{
     complete::{self, Files, Popup},
     dialogs::{Ask, Dialog},
     editor::{Editor, Written},
+    focus::{Focus, Owner, Press},
     keys::{Action, typed},
     menu::Menu,
     pickers::Picker,
@@ -51,10 +52,6 @@ const FRAME: Duration = Duration::from_millis(15);
 const SETTLED: Duration = Duration::from_millis(100);
 /// How long the first of two presses of a key counts.
 const TWICE: Duration = Duration::from_secs(2);
-/// Whoever is typing does not want to answer a question by accident. People pause between words.
-const PAUSE: Duration = Duration::from_millis(1000);
-/// Keys that come sooner after a question took over were meant for something else.
-pub const SEEN: Duration = Duration::from_millis(250);
 /// How long the list of files is good for.
 const FILES: Duration = Duration::from_secs(10);
 
@@ -130,8 +127,18 @@ struct Work {
     text: String,
     began: Instant,
     task: AbortHandle,
-    /// Stopping the agent does not stop it.
-    apart: bool,
+    on_stop: OnStop,
+}
+
+/// What ends something in the background when the user stops everything.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum OnStop {
+    /// The agent does it.
+    Agent,
+    /// Its task is dropped.
+    Task,
+    /// Nothing does. It takes only a moment.
+    Nothing,
 }
 
 /// What the interface has to know from the start.
@@ -166,8 +173,8 @@ pub struct App {
     /// When the files were last looked for.
     looked: Option<Instant>,
     dialogs: VecDeque<Dialog>,
-    /// Since when the first of them gets the keys.
-    answering: Option<Instant>,
+    /// Whether the first of them gets the keys.
+    focus: Focus,
     activity: Option<Activity>,
     work: Vec<Work>,
     count: u64,
@@ -177,8 +184,6 @@ pub struct App {
     held: Vec<(Written, When)>,
     /// The key that does something when it is pressed again, and what that is.
     armed: Option<(Action, Instant, String)>,
-    /// When the user last wrote something.
-    typed: Option<Instant>,
     /// `None` if the terminal says nothing about it.
     focused: Option<bool>,
     resized: Option<Instant>,
@@ -219,7 +224,7 @@ impl App {
             files: Arc::default(),
             looked: None,
             dialogs: VecDeque::new(),
-            answering: None,
+            focus: Focus::default(),
             activity: None,
             work: Vec::new(),
             count: 0,
@@ -227,7 +232,6 @@ impl App {
             early: Vec::new(),
             held: Vec::new(),
             armed: None,
-            typed: None,
             focused: None,
             resized: None,
             wish: None,
@@ -246,7 +250,7 @@ impl App {
     pub fn start(&mut self, setup: Setup, args: RunArgs) {
         let front = Arc::new(Front(self.sender.clone()));
         let work = async move { setup.start(&args, front.clone(), vec![front]).await };
-        self.spawn("Starting", true, work, Self::started);
+        self.spawn("Starting", OnStop::Task, work, Self::started);
     }
 
     /// Runs until the user leaves. Returns the agent, which still has to be closed, also after an
@@ -325,7 +329,7 @@ impl App {
 
     /// Begins to show the first question, if there is one.
     fn next_dialog(&mut self) {
-        self.answering = None;
+        self.focus.next();
         if !self.dialogs.is_empty() {
             self.ring();
         }
@@ -561,12 +565,11 @@ impl App {
         let _ = self.sender.send(Event::Task(Box::new(task)));
     }
 
-    /// Runs something in the background and goes on with its result. `apart` is for what the agent
-    /// cannot stop.
+    /// Runs something in the background and goes on with its result.
     pub fn spawn<T: Send + 'static>(
         &mut self,
         what: &str,
-        apart: bool,
+        on_stop: OnStop,
         work: impl Future<Output = T> + Send + 'static,
         then: impl FnOnce(&mut Self, T) + Send + 'static,
     ) {
@@ -590,7 +593,7 @@ impl App {
             text: what.to_owned(),
             began: Instant::now(),
             task: task.abort_handle(),
-            apart,
+            on_stop,
         });
     }
 
@@ -634,14 +637,14 @@ impl App {
         let built_in = commands::BUILT_IN.iter().filter(|command| !is_replaced(command.name));
         let built_in = built_in.map(|command| complete::Command {
             name: command.name.into(),
-            aliases: command.aliases,
+            aliases: command.aliases.iter().copied().filter(|name| !is_replaced(name)).collect(),
             hint: command.hint.into(),
             about: command.about.into(),
         });
         self.commands = built_in.collect();
         self.commands.extend(own.into_iter().map(|command| complete::Command {
             name: command.name,
-            aliases: &[],
+            aliases: Vec::new(),
             hint: command.hint,
             about: command.description,
         }));
@@ -667,22 +670,18 @@ impl App {
 
     /// Whether the keys belong to a question of the agent.
     fn answers(&mut self) -> bool {
-        if self.dialogs.is_empty() || self.menu.is_some() {
-            return false;
-        }
-        let is_typing =
-            !self.editor.is_empty() && self.typed.is_some_and(|typed| typed.elapsed() < PAUSE);
-        if self.answering.is_none() && !is_typing {
-            self.answering = Some(Instant::now());
-        }
-        self.answering.is_some()
+        !self.dialogs.is_empty()
+            && self.menu.is_none()
+            && self.focus.is_asked(!self.editor.is_empty(), Instant::now())
     }
 
-    /// Whether nobody can have read the question yet. The next key could still be the one that
-    /// sends what is in the field.
-    fn is_early(&self) -> bool {
-        let seen = if self.editor.is_empty() { SEEN } else { PAUSE };
-        self.answering.is_some_and(|since| since.elapsed() < seen)
+    /// What somebody has begun to type for the question was meant for the field.
+    fn give_back(&mut self) {
+        let text = self.focus.take_early();
+        if let Some(dialog) = self.dialogs.front_mut().filter(|_| !text.is_empty()) {
+            dialog.menu.restart();
+            self.editor.insert(&text);
+        }
     }
 
     fn key(&mut self, key: &KeyEvent) {
@@ -703,22 +702,24 @@ impl App {
         if self.menu.is_some() {
             return self.menu_key(key, action);
         }
-        if self.answers() {
-            if self.is_early() && !matches!(action, Some(Action::Stop | Action::Cancel)) {
-                // Whoever goes on typing means the field, so the question waits for the next pause.
-                if action.is_none() && typed(key).is_some() {
-                    self.answering = None;
-                    self.field_key(key, None);
+        if let Some(dialog) = self.dialogs.pop_front() {
+            let press = Press::of(key, action, &dialog.menu, self.focus.early());
+            let owner = self.focus.owner(press, !self.editor.is_empty(), Instant::now());
+            if owner == Owner::Question {
+                match dialog.key(key, action) {
+                    Some(dialog) => self.dialogs.push_front(dialog),
+                    None => {
+                        self.focus.answered(Instant::now());
+                        self.next_dialog();
+                    }
                 }
                 return;
             }
-            if let Some(dialog) = self.dialogs.pop_front() {
-                match dialog.key(key, action) {
-                    Some(dialog) => self.dialogs.push_front(dialog),
-                    None => self.next_dialog(),
-                }
+            self.dialogs.push_front(dialog);
+            if owner == Owner::Nobody {
+                return self.dialogs[0].menu.forget();
             }
-            return;
+            self.give_back();
         }
         if self.popup.is_some() && self.popup_key(action) {
             return;
@@ -790,7 +791,7 @@ impl App {
             Some(action) => {
                 let before = self.editor.text().len();
                 if self.editor.act(action, self.field_width()) {
-                    self.typed = Some(Instant::now());
+                    self.focus.wrote(Instant::now());
                     // Moving around, also in the history, is not a reason to offer something.
                     let moves = matches!(action, Action::Up | Action::Down);
                     if moves || self.editor.text().len() == before {
@@ -802,7 +803,7 @@ impl App {
             }
             None => {
                 if let Some(c) = typed(key) {
-                    self.typed = Some(Instant::now());
+                    self.focus.wrote(Instant::now());
                     self.editor.insert(c.encode_utf8(&mut [0; 4]));
                     self.complete();
                 }
@@ -814,13 +815,14 @@ impl App {
         if let Some((menu, _)) = &mut self.menu {
             return menu.insert(text);
         }
-        if self.answers() {
-            if !self.is_early() {
-                return self.dialogs[0].menu.insert(text);
+        if !self.dialogs.is_empty() {
+            let has_text = !self.editor.is_empty();
+            match self.focus.owner(Press::Write, has_text, Instant::now()) {
+                Owner::Question => return self.dialogs[0].menu.insert(text),
+                Owner::Field | Owner::Nobody => self.give_back(),
             }
-            self.answering = None;
         }
-        self.typed = Some(Instant::now());
+        self.focus.wrote(Instant::now());
         // Files that are dropped on a terminal arrive like this.
         match image_path(text) {
             Some(path) if paths::resolve(&self.begin.cwd, &path).is_file() => {
@@ -836,7 +838,9 @@ impl App {
         let (text, cursor) = (self.editor.text(), self.editor.cursor());
         self.popup = complete::command(text, cursor, &self.commands).or_else(|| {
             let (name, _) = commands::split(text)?;
-            let values = self.values(commands::find(name)?.name);
+            let own = self.agent.as_ref().and_then(|agent| agent.command(name));
+            let own = own.filter(commands::is_in_reach);
+            let values = self.values(commands::find(name).filter(|_| own.is_none())?.name);
             let popup = complete::argument(text, cursor, values)?;
             // Everything is written already.
             let written = text[popup.range.clone()].trim() == popup.current().text;
@@ -933,7 +937,7 @@ impl App {
         }
         let (agent, command) = (agent.clone(), command.to_owned());
         let work = async move { agent.shell(&command, private).await };
-        self.spawn("Running your command", false, work, |_, _| {});
+        self.spawn("Running your command", OnStop::Agent, work, |_, _| {});
     }
 
     /// Runs a command that a file, a skill or an extension offers.
@@ -944,8 +948,8 @@ impl App {
             async move { agent.expand(&text).await }
         };
         let name = text.split_whitespace().next().unwrap_or_default().to_owned();
-        let apart = kind == CommandKind::Extension;
-        self.spawn(&format!("Running {name}"), apart, work, move |app, result| {
+        let on_stop = if kind == CommandKind::Extension { OnStop::Task } else { OnStop::Agent };
+        self.spawn(&format!("Running {name}"), on_stop, work, move |app, result| {
             let Some(agent) = app.agent.clone() else { return };
             match result {
                 Some(Ok(Expanded { message, prompt, terms })) => {
@@ -1014,7 +1018,7 @@ impl App {
     fn interrupt(&mut self) {
         let Some(agent) = &self.agent else { return };
         agent.abort();
-        for work in self.work.iter().filter(|work| work.apart) {
+        for work in self.work.iter().filter(|work| work.on_stop == OnStop::Task) {
             work.task.abort();
         }
     }
@@ -1082,11 +1086,8 @@ impl App {
     }
 
     fn paste_from_clipboard(&mut self) {
-        self.spawn(
-            "Reading the clipboard",
-            true,
-            clipboard::paste(),
-            |app, content| match content {
+        self.spawn("Reading the clipboard", OnStop::Task, clipboard::paste(), |app, content| {
+            match content {
                 Ok(Some(clipboard::Content::Image(image))) => app.editor.insert_image(image),
                 Ok(Some(clipboard::Content::Text(text))) => app.paste(&text),
                 Ok(Some(clipboard::Content::Files(files))) => {
@@ -1096,13 +1097,13 @@ impl App {
                 }
                 Ok(None) => app.note(Level::Info, "The clipboard is empty."),
                 Err(error) => app.note(Level::Warning, error),
-            },
-        );
+            }
+        });
     }
 
     pub fn copy(&mut self, text: String) {
         let work = async move { (clipboard::copy(&text).await, text) };
-        self.spawn("Copying", true, work, |app, (copied, text)| {
+        self.spawn("Copying", OnStop::Task, work, |app, (copied, text)| {
             if !copied {
                 let _ = app.stage.screen.write(&clipboard::sequence(&text));
             }
@@ -1167,11 +1168,10 @@ impl App {
 
     /// When something changes by itself.
     fn next_picture(&self) -> Option<Instant> {
-        let waits = !self.dialogs.is_empty() && self.answering.is_none();
         let times = [
             self.is_busy().then(|| self.drawn + PULSE),
             self.armed.as_ref().map(|(_, since, _)| *since + TWICE),
-            self.typed.filter(|_| waits).map(|typed| typed + PAUSE),
+            self.focus.due().filter(|_| !self.dialogs.is_empty()),
         ];
         times.into_iter().flatten().filter(|time| *time > self.drawn).min()
     }
@@ -1237,6 +1237,7 @@ impl App {
             return Some(activity.line(&self.begin.cwd, key));
         }
         let work = self.work.last()?;
+        let key = if work.on_stop == OnStop::Nothing { "" } else { key };
         Some(pulse(work.began, &work.text, PLAIN, key))
     }
 
