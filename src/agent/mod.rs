@@ -1184,6 +1184,19 @@ fn changes<'a>(entries: impl IntoIterator<Item = &'a Entry>) -> Vec<Change> {
     changes.collect()
 }
 
+/// What the model saw of files, with their hashes, oldest first.
+fn seen_files<'a>(entries: impl IntoIterator<Item = &'a Entry>) -> Vec<(PathBuf, String)> {
+    let results = entries.into_iter().flat_map(|entry| match &entry.kind {
+        EntryKind::Message { message: Message::ToolResults { results } } => results.as_slice(),
+        _ => &[],
+    });
+    let seen = results.filter_map(|result| {
+        let seen = &result.details.as_ref()?["seen"];
+        Some((seen["path"].as_str()?.into(), seen["sha256"].as_str()?.to_owned()))
+    });
+    seen.collect()
+}
+
 /// The folder for the long output of a session. The agent may read what is there, and also what the
 /// session refers to if it is a copy of another one.
 fn open_logs(home: &Home, session: &Session, engine: &Engine) -> PathBuf {
@@ -1479,6 +1492,7 @@ impl Inner {
         let damaged = {
             let mut session = lock(&self.session);
             session.close_open_calls();
+            self.files.start_over(seen_files(session.current_path()));
             self.files.track(&changes(session.current_path()));
             let agents = session.entries().iter();
             let agents =

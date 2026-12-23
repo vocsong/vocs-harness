@@ -149,7 +149,7 @@ impl Tool for EditTool {
         }
         let mut details = diff(text, &edited.text);
         details["path"] = path.to_string_lossy().into();
-        ToolOutput::text(message).with_details(details)
+        ToolOutput::text(message).with_details(details).with_seen(cx.files.last_seen(&path))
     }
 }
 
@@ -270,6 +270,40 @@ fn signs(token: &str) -> (&str, &str) {
     (&token[..token.len() - front.len()], &token[back.len()..])
 }
 
+/// What comments begin with. Behind it, quotes mean nothing.
+const COMMENTS: &[&str] = &["#", "//", "/*", "{/*", "<!--", "--", ";", "%"];
+
+/// For every token, whether it is in a comment.
+fn in_comments(tokens: &[&str]) -> Vec<bool> {
+    let (mut inside, mut is_first) = (false, true);
+    let tokens = tokens.iter().map(|token| {
+        // In a longer comment, lines can begin with a star.
+        inside |= COMMENTS.iter().any(|sign| token.starts_with(sign))
+            || (is_first && token.starts_with('*'));
+        let is_inside = inside;
+        if token.contains('\n') {
+            (inside, is_first) = (false, true);
+        } else if !token.trim().is_empty() {
+            is_first = false;
+        }
+        is_inside
+    });
+    tokens.collect()
+}
+
+/// Whether two forms of a token differ only in apostrophes inside of words, as in `don't`. They are
+/// never a part of the code around them.
+fn differs_in_apostrophes(one: &str, plain: &str) -> bool {
+    let (one, plain): (Vec<char>, Vec<char>) = (one.chars().collect(), plain.chars().collect());
+    let is_letter =
+        |at: Option<usize>| at.and_then(|at| one.get(at)).is_some_and(|c| c.is_alphanumeric());
+    one.len() == plain.len()
+        && (0..one.len()).all(|at| {
+            let is_inside = is_letter(at.checked_sub(1)) && is_letter(Some(at + 1));
+            one[at] == plain[at] || (plain[at] == '\'' && is_inside)
+        })
+}
+
 /// The new text of an edit for a place in the file that differs from the old text in typography.
 /// What the edit leaves as it was stays as the file has it. `None` if there is no telling which part
 /// belongs to which.
@@ -346,6 +380,9 @@ fn changed_words<'a>(
 ) -> Option<String> {
     let (was, is) = (tokens(before), tokens(after));
     let place = |token: usize| was[..token].iter().map(|token| token.len()).sum::<usize>();
+    // A comment can become code, and there quotes do mean something.
+    let (was_comment, is_comment) = (in_comments(&was), in_comments(&is));
+    let becomes_code = |old: usize, new: usize| was_comment[old] && !is_comment[new];
     let count = |tokens: &[&str]| tokens.iter().filter(|token| is_word(token)).count();
     let ops = capture_diff_slices(Algorithm::Myers, &was, &is);
     let same = ops.iter().filter(|op| op.tag() == DiffTag::Equal);
@@ -371,13 +408,26 @@ fn changed_words<'a>(
                     continue;
                 };
                 text.push_str(&ends(&was[old.start..first].concat()));
-                text.push_str(own(place(first)..place(last + 1)));
+                let is_new = |at: &usize| {
+                    becomes_code(*at, new.start + at - old.start)
+                        && !differs_in_apostrophes(own(place(*at)..place(at + 1)), was[*at])
+                };
+                let all: Vec<usize> = (first..=last).collect();
+                for part in all.chunk_by(|one, next| is_new(one) == is_new(next)) {
+                    let (from, to) = (part[0], part[part.len() - 1] + 1);
+                    if is_new(&from) {
+                        text.push_str(&ends(&was[from..to].concat()));
+                    } else {
+                        text.push_str(own(place(from)..place(to)));
+                    }
+                }
                 text.push_str(&ends(&was[last + 1..old.end].concat()));
             }
             DiffTag::Replace if old.len() == new.len() => {
-                for (at, token) in old.zip(&is[new]) {
-                    let ((front, back), start) = (signs(was[at]), place(at));
-                    if is_word(was[at]) && is_word(token) && signs(token) == (front, back) {
+                for (at, to) in old.zip(new) {
+                    let ((front, back), start, token) = (signs(was[at]), place(at), is[to]);
+                    let stays = is_word(was[at]) && is_word(token) && !becomes_code(at, to);
+                    if stays && signs(token) == (front, back) {
                         let end = start + was[at].len();
                         text.push_str(own(start..start + front.len()));
                         text.push_str(&token[front.len()..token.len() - back.len()]);
@@ -593,6 +643,13 @@ mod tests {
             ("<b>We\u{2019}re sorry \u{2013} try again</b>", "<b>{{ $t('sorry') }}</b>"),
             ("-- the customer\u{2019}s name\n", "WHERE name = 'Bob'\n"),
             ("echo 'It\u{2019}s ' . $n;", "echo __('it_is') . $n;"),
+            // Here the words stay, but a comment becomes code.
+            ("# return \u{2018}ok\u{2019} or \u{2018}no\u{2019}", "return 'ok' or 'no'"),
+            ("  // if (a === \u{201c}x\u{201d}) b();\n", "  if (a === \"x\") b();\n"),
+            ("# return \u{2018}ok\u{2019} or \u{2018}no\u{2019}", "return 'fine' or 'no'"),
+            ("x = 1  # or \u{2018}a\u{2019}", "x = 'a'"),
+            ("/*\n * f(\u{2018}a\u{2019});\n */", "f('a');"),
+            ("# a = b\u{a0}\u{2013} 1", "a = b - 1"),
         ] {
             let old: String = file.chars().flat_map(plain).collect();
             assert_eq!(edited(file, &[edit(&old, new)]), new, "{file}");
@@ -601,6 +658,15 @@ mod tests {
         let file = "msg: 'You\u{2019}re in \u{2013} now',";
         let (old, new) = ("msg: 'You're in - now',", "msg: 'You're out - now',");
         assert_eq!(edited(file, &[edit(old, new)]), "msg: 'You\u{2019}re out - now',");
+        // An apostrophe inside of a word belongs to it, wherever that is.
+        let file = "# print(\"don\u{2019}t \u{2018}stop\u{2019}\")";
+        let (old, new) = ("# print(\"don't 'stop'\")", "print(\"don't 'stop'\")");
+        assert_eq!(edited(file, &[edit(old, new)]), "print(\"don\u{2019}t 'stop'\")");
+        // And a comment that stays one keeps all of it.
+        let file = "# It\u{2019}s \u{2018}ok\u{2019} for now\nrun()";
+        let (old, new) = ("# It's 'ok' for now\nrun()", "# It's 'ok' for good\nrun()");
+        let expected = "# It\u{2019}s \u{2018}ok\u{2019} for good\nrun()";
+        assert_eq!(edited(file, &[edit(old, new)]), expected);
     }
 
     #[test]

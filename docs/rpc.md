@@ -197,4 +197,5 @@ declined a call and wants to say something), `refused` with a `reason` (the mode
 
 A `result` has the fields of a [tool result](sessions.md#the-file) in the session file. Its `details`
 depend on the tool: `diff`, `added`, `removed` and `path` for an edit, `exitCode`, `seconds` and `log`
-for a command, `agent`, `kind`, `calls` and `usage` for a subagent.
+for a command, `agent`, `kind`, `calls` and `usage` for a subagent. `seen` is the version of a file that
+the model knows now.

@@ -10,7 +10,8 @@ use support::{
 use vocs_harness::{
     agent::{Agent, AgentEvent, Level, Outcome, When},
     paths,
-    session::Session,
+    permissions::Mode,
+    session::{EntryKind, Session},
     types::{Message, Origin},
 };
 
@@ -156,6 +157,64 @@ async fn a_message_of_a_hook_does_not_make_changes_the_agents() {
     let moved = agent.move_to(&prompt_entry(&agent, "go"), true).unwrap();
     assert!(moved.restored.is_empty() && moved.skipped.len() == 1, "{moved:?}");
     assert_eq!(world.read("a.txt").unwrap(), "from the user");
+}
+
+/// The model knows only what it saw on the other day.
+#[tokio::test]
+async fn what_the_user_wrote_between_two_days_is_not_replaced() {
+    let read = |path: &str| call("read", json!({"path": path}));
+    let world = World::new([
+        Reply::new([read("read.txt"), write_call("own.txt", "agent\n")]),
+        Reply::text("Good night."),
+        Reply::new([write_call("read.txt", "agent\n"), write_call("own.txt", "agent 2\n")]),
+        Reply::new([read("read.txt"), read("own.txt")]),
+        Reply::new([write_call("read.txt", "agent\n"), write_call("own.txt", "agent 2\n")]),
+        Reply::text("Now I know."),
+    ])
+    .await;
+    world.write("read.txt", "one\n");
+    let agent = world.free_agent().await;
+    assert_eq!(agent.prompt("look").await, Outcome::Done);
+    let path = agent.session().path().unwrap().to_owned();
+    agent.close().await;
+    drop(agent);
+    world.write("read.txt", "one\nof the user\n");
+    world.write("own.txt", "agent\nand the user\n");
+
+    let mut options = world.options(Session::open(&path).unwrap());
+    options.mode = Some(Mode::BypassPermissions);
+    let agent = Agent::start(options).await.unwrap();
+    assert_eq!(agent.prompt("go on").await, Outcome::Done);
+    let refused = world.input(3);
+    assert_eq!(refused.matches("changed on disk since you last saw it").count(), 2, "{refused}");
+    // After another look, it knows what it does.
+    assert_eq!(world.read("read.txt").as_deref(), Some("agent\n"));
+    assert_eq!(world.read("own.txt").as_deref(), Some("agent 2\n"));
+}
+
+/// The new session has nothing to do with the files of the one before.
+#[tokio::test]
+async fn a_new_session_does_not_take_files_for_its_own() {
+    let world = World::new([
+        Reply::new([write_call("a.txt", "agent\n")]),
+        Reply::text("Written."),
+        Reply::new([bash("touch begun; until [ -e go ]; do sleep 0.1; done")]),
+        Reply::text("Waited."),
+    ])
+    .await;
+    let agent = world.free_agent().await;
+    agent.prompt("write").await;
+    agent.new_session().await.unwrap();
+    let work = async {
+        appears(&world.path("begun")).await;
+        world.write("a.txt", "agent\nand the user\n");
+        world.write("go", "");
+    };
+    tokio::join!(agent.prompt("wait"), work);
+    let session = agent.session();
+    let changes = session.entries().iter();
+    let changes = changes.filter(|entry| matches!(entry.kind, EntryKind::FileChange { .. }));
+    assert_eq!(changes.count(), 0);
 }
 
 #[tokio::test]

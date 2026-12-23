@@ -12,6 +12,7 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use tokio::sync::OwnedMutexGuard;
 
 use crate::{
@@ -174,6 +175,14 @@ impl Files {
         Self { store: store.map(Store::new), state: Mutex::default(), put }
     }
 
+    /// Begins with another session. `seen` is what its model saw of files, oldest first.
+    pub fn start_over(&self, seen: impl IntoIterator<Item = (PathBuf, String)>) {
+        let mut state = lock(&self.state);
+        state.seen = seen.into_iter().collect();
+        state.tracked.clear();
+        state.changes.clear();
+    }
+
     /// Continues with the files that an earlier run of the session changed.
     pub fn track<'a>(&self, changes: impl IntoIterator<Item = &'a Change>) {
         let mut state = lock(&self.state);
@@ -193,6 +202,14 @@ impl Files {
         let bytes = read::bytes(path)?;
         lock(&self.state).seen.insert(paths::real_path(path), sha256_hex(&bytes));
         Ok(bytes)
+    }
+
+    /// What the model last saw of a file, for the details of a result. From there, the session still
+    /// knows it when it goes on another day.
+    pub fn last_seen(&self, path: &Path) -> Option<Value> {
+        let real = paths::real_path(path);
+        let hash = lock(&self.state).seen.get(&real)?.clone();
+        Some(json!({"path": real.to_str()?, "sha256": hash}))
     }
 
     /// Whether the content differs from what the model last saw. A file that it never saw does not

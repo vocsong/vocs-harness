@@ -107,6 +107,14 @@ impl ToolOutput {
         self
     }
 
+    /// Notes what the model has seen of a file; see [`Files::last_seen`](crate::checkpoints::Files).
+    pub fn with_seen(mut self, seen: Option<Value>) -> Self {
+        if let Some(seen) = seen {
+            self.details.get_or_insert_with(|| json!({}))["seen"] = seen;
+        }
+        self
+    }
+
     /// Says in a few words what came out, for people who do not look at all of it.
     pub fn with_summary(self, summary: impl Into<String>) -> Self {
         self.with_details(json!({"summary": summary.into()}))
@@ -257,6 +265,9 @@ mod tests {
             if done["created"].is_null() {
                 done["created"] = false.into();
             }
+            // What the model has seen by then.
+            assert_eq!(done["seen"]["sha256"].as_str().map(str::len), Some(64));
+            done.as_object_mut().unwrap().shift_remove("seen");
             assert_eq!(shown, done);
         }
         let wrong = json!({"path": "a.txt", "edits": [{"oldText": "nine", "newText": "9"}]});

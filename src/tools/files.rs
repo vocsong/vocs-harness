@@ -164,8 +164,9 @@ impl Tool for Read {
             Ok(bytes) => bytes,
             Err(error) => return cannot_open("read", &args.path, &cx.cwd, &error),
         };
+        let seen = cx.files.last_seen(&path);
         if let Some(kind) = image_type(&bytes) {
-            return read_image(&bytes, kind, &args.path, cx.images);
+            return read_image(&bytes, kind, &args.path, cx.images).with_seen(seen);
         }
         let Some((text, encoding)) = decode(&bytes) else {
             return ToolOutput::error(format!(
@@ -179,7 +180,7 @@ impl Tool for Read {
                 if let Some(note) = note(encoding) {
                     text.push_str(&format!("\n\n[{note}]"));
                 }
-                ToolOutput::text(text).with_summary(summary)
+                ToolOutput::text(text).with_summary(summary).with_seen(seen)
             }
             Err(error) => ToolOutput::error(error),
         }
@@ -486,7 +487,7 @@ impl Tool for Write {
         let mut details = diff(old.as_deref().unwrap_or(""), &args.content);
         details["path"] = path.to_string_lossy().into();
         details["created"] = before.is_none().into();
-        ToolOutput::text(text).with_details(details)
+        ToolOutput::text(text).with_details(details).with_seen(cx.files.last_seen(&path))
     }
 }
 
