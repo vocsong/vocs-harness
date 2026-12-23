@@ -64,7 +64,7 @@ pub fn write(
     to: Option<&Path>,
     cwd: &Path,
 ) -> anyhow::Result<PathBuf> {
-    let name = PathBuf::from(format!("vh-session-{}.html", &session.id()[..12]));
+    let name = PathBuf::from(format!("vh-session-{}.html", session.short_id()));
     let path = paths::resolve(cwd, &to.unwrap_or(&name).to_string_lossy());
     std::fs::write(&path, page(session, events))
         .with_context(|| format!("cannot write {}", path.display()))?;

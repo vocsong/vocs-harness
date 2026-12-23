@@ -344,7 +344,7 @@ impl Agent {
         let mode = options.mode.or(old_mode).or(settings.permission_mode).unwrap_or_default();
 
         let engine = Engine::new(base, &extra_dirs, rules, mode, trusted);
-        let logs = options.home.join("logs").join(&options.session.id()[..12]);
+        let logs = options.home.join("logs").join(options.session.short_id());
         let sources = Sources {
             claude: settings.compat.claude != Some(false),
             instructions: !options.no_instructions,

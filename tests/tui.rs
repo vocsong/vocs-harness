@@ -98,6 +98,32 @@ async fn a_command_waits_for_the_answer() {
 }
 
 #[tokio::test]
+async fn whoever_is_typing_does_not_answer_by_accident() {
+    let call = Reply::call("bash", json!({"command": "mkdir made"}));
+    let world = World::new([call.slowly(Duration::from_millis(100)), Reply::text("Done.")]).await;
+    let vh = start(&world, &[]).await;
+    vh.send("make a folder").await;
+    vh.press("y").await;
+    let mut written = 1;
+    while !vh.screen().contains("Run this command?") || written < 12 {
+        vh.press("y").await;
+        written += 1;
+        assert!(written < 100, "{}", vh.screen());
+    }
+    let field = format!("> {}", "y".repeat(written));
+    vh.wait_for(&field).await;
+    assert!(!world.path("made").exists());
+
+    // After a pause the question gets the keys, and the text waits.
+    vh.wait_until("the question alone", |screen| !screen.contains(&field)).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    vh.press("y").await;
+    vh.wait_for("Done.").await;
+    vh.wait_for(&field).await;
+    assert!(world.path("made").exists());
+}
+
+#[tokio::test]
 async fn a_reply_is_shown_while_it_arrives_and_can_be_stopped() {
     // More than fits on the screen. This reply never ends, so what is shown was shown before its end.
     let lines: Vec<String> = (1..=60).map(|number| format!("line {number}")).collect();

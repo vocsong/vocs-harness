@@ -52,9 +52,9 @@ const FRAME: Duration = Duration::from_millis(15);
 const SETTLED: Duration = Duration::from_millis(100);
 /// How long the first of two presses of a key counts.
 const TWICE: Duration = Duration::from_secs(2);
-/// Whoever is typing does not want to answer a question by accident.
-const PAUSE: Duration = Duration::from_millis(500);
-/// Keys that come sooner after a question appeared were meant for something else.
+/// Whoever is typing does not want to answer a question by accident. People pause between words.
+const PAUSE: Duration = Duration::from_millis(1000);
+/// Keys that come sooner after a question took over were meant for something else.
 const SEEN: Duration = Duration::from_millis(250);
 /// How long the list of files is good for.
 const FILES: Duration = Duration::from_secs(10);
@@ -167,9 +167,8 @@ pub struct App {
     /// When the files were last looked for.
     looked: Option<Instant>,
     dialogs: VecDeque<Dialog>,
-    /// Since when the first of them can be seen, and whether it gets the keys.
-    asked: Option<Instant>,
-    answering: bool,
+    /// Since when the first of them gets the keys.
+    answering: Option<Instant>,
     activity: Option<Activity>,
     work: Vec<Work>,
     count: u64,
@@ -221,8 +220,7 @@ impl App {
             files: Arc::default(),
             looked: None,
             dialogs: VecDeque::new(),
-            asked: None,
-            answering: false,
+            answering: None,
             activity: None,
             work: Vec::new(),
             count: 0,
@@ -331,9 +329,8 @@ impl App {
 
     /// Begins to show the first question, if there is one.
     fn next_dialog(&mut self) {
-        self.answering = false;
-        self.asked = (!self.dialogs.is_empty()).then(Instant::now);
-        if self.asked.is_some() {
+        self.answering = None;
+        if !self.dialogs.is_empty() {
             self.ring();
         }
     }
@@ -674,13 +671,15 @@ impl App {
 
     /// Whether the keys belong to a question of the agent.
     fn answers(&mut self) -> bool {
-        if self.dialogs.is_empty() {
+        if self.dialogs.is_empty() || self.menu.is_some() {
             return false;
         }
         let is_typing =
             !self.editor.is_empty() && self.typed.is_some_and(|typed| typed.elapsed() < PAUSE);
-        self.answering |= !is_typing;
-        self.answering
+        if self.answering.is_none() && !is_typing {
+            self.answering = Some(Instant::now());
+        }
+        self.answering.is_some()
     }
 
     fn key(&mut self, key: &KeyEvent) {
@@ -702,7 +701,7 @@ impl App {
             return self.menu_key(key, action);
         }
         if self.answers() {
-            if self.asked.is_some_and(|asked| asked.elapsed() < SEEN) {
+            if self.answering.is_some_and(|since| since.elapsed() < SEEN) {
                 return;
             }
             if let Some(dialog) = self.dialogs.pop_front() {
@@ -1148,7 +1147,7 @@ impl App {
 
     /// When something changes by itself.
     fn next_picture(&self) -> Option<Instant> {
-        let waits = !self.dialogs.is_empty() && !self.answering;
+        let waits = !self.dialogs.is_empty() && self.answering.is_none();
         let times = [
             self.is_busy().then(|| self.drawn + PULSE),
             self.armed.as_ref().map(|(_, since, _)| *since + TWICE),

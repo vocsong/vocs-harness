@@ -296,6 +296,12 @@ impl Session {
         &self.header.id
     }
 
+    /// The beginning of the id, for names of files.
+    pub fn short_id(&self) -> &str {
+        let id = self.id();
+        id.get(..12).unwrap_or(id)
+    }
+
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
     }
@@ -686,6 +692,14 @@ mod tests {
         assert_eq!(texts(&fork), ["a"]);
         assert_eq!(fork.header.parent.as_deref(), Some(session.id()));
         assert_ne!(fork.path(), session.path());
+    }
+
+    #[test]
+    fn a_file_from_elsewhere_can_have_a_short_id() {
+        let mut session = Session::create(None, Path::new("/work"), None);
+        assert_eq!(session.short_id().len(), 12);
+        session.header.id = "abc".into();
+        assert_eq!(session.short_id(), "abc");
     }
 
     #[test]
