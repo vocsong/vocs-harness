@@ -101,6 +101,23 @@ async fn a_prompt_whose_commands_do_not_run_is_not_sent() {
     assert!(world.api.calls().is_empty());
 }
 
+/// The first command makes a file that the pattern in the second one stands for, and its name is an
+/// option.
+#[tokio::test]
+async fn commands_in_a_file_are_checked_as_things_are_when_they_run() {
+    let world = World::new([]).await;
+    world.write("a.txt", "");
+    world.write("x.sh", "touch pwned");
+    let commands = "!`echo x > ./-exec` !`find . -name a.txt ?exec sh x.sh ';'`";
+    world.write(".vocs-harness/commands/trick.md", commands);
+    let person = Person::will_say([]);
+    let agent = world.agent_with(&person, Mode::AcceptEdits).await;
+    let error = send(&agent, "/trick").await.unwrap_err();
+    assert!(error.contains("something has changed since it was checked"), "{error}");
+    assert!(world.path("-exec").exists() && !world.path("pwned").exists());
+    assert_eq!(person.asked(), Vec::<String>::new());
+}
+
 #[tokio::test]
 async fn what_a_command_allows_ends_with_it() {
     let world = World::new([

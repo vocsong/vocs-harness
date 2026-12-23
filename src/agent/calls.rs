@@ -50,6 +50,9 @@ struct Ready {
     title: String,
     /// What hooks want the model to know along with the result.
     context: Vec<String>,
+    /// If it may run without a question, the rules that count besides the usual ones. Before it
+    /// runs, it is checked once more, because the calls before it can change what it does.
+    unasked: Option<RuleSet>,
 }
 
 impl Ready {
@@ -68,6 +71,7 @@ impl Ready {
             access: tool.access(&call.input, cwd)?,
             title: tool.title(&call.input, cwd),
             context: Vec::new(),
+            unasked: None,
             tool,
             call,
         })
@@ -138,6 +142,8 @@ enum Footprint {
     Nothing,
     Read(Vec<PathBuf>),
     Edit(Vec<PathBuf>),
+    /// A command that only reads, wherever that is.
+    Look,
     /// A command that could change anything.
     Command,
     /// Something behind an MCP server or extension.
@@ -147,7 +153,7 @@ enum Footprint {
 }
 
 impl Footprint {
-    fn of(tool: &dyn Tool, access: &Access, cwd: &std::path::Path) -> Self {
+    fn of(tool: &dyn Tool, access: &Access) -> Self {
         if tool.runs_alone() {
             return Self::Everything;
         }
@@ -155,7 +161,7 @@ impl Footprint {
         match access {
             Access::Read(targets) => Self::Read(real(targets)),
             Access::Edit(targets) => Self::Edit(real(targets)),
-            Access::Shell { .. } if access.is_read_only() => Self::Read(vec![cwd.to_owned()]),
+            Access::Shell { .. } if access.is_read_only() => Self::Look,
             Access::Shell { .. } => Self::Command,
             Access::External { read_only: false, .. } => Self::Remote,
             _ => Self::Nothing,
@@ -163,13 +169,13 @@ impl Footprint {
     }
 
     fn conflicts_with(&self, other: &Self) -> bool {
-        use Footprint::{Command, Edit, Everything, Nothing, Read, Remote};
+        use Footprint::{Command, Edit, Everything, Look, Nothing, Read, Remote};
         match (self, other) {
             (Everything, _) | (_, Everything) => true,
-            (Nothing, _) | (_, Nothing) | (Read(_), Read(_)) => false,
+            (Nothing, _) | (_, Nothing) | (Read(_) | Look, Read(_) | Look) => false,
             (Remote, Remote) => true,
             (Remote, _) | (_, Remote) => false,
-            (Command, _) | (_, Command) => true,
+            (Command | Look, _) | (_, Command | Look) => true,
             (Edit(a), Edit(b)) => a.iter().any(|path| b.contains(path)),
             (Edit(edited), Read(read)) | (Read(read), Edit(edited)) => {
                 edited.iter().any(|file| read.iter().any(|root| paths::is_inside(file, root)))
@@ -229,11 +235,14 @@ impl Inner {
                 continue;
             }
             match self.check(call, &RuleSet::default(), cancel).await {
-                Ok(ready) => {
+                Ok(mut ready) => {
+                    if started.is_empty() {
+                        ready.unasked = None;
+                    }
                     if let Access::Read(targets) | Access::Edit(targets) = &ready.access {
                         batch.visited.extend(targets.iter().cloned());
                     }
-                    let footprint = Footprint::of(&*ready.tool, &ready.access, &self.cwd);
+                    let footprint = Footprint::of(&*ready.tool, &ready.access);
                     let before = started
                         .iter()
                         .filter(|(other, _)| footprint.conflicts_with(other))
@@ -361,7 +370,10 @@ impl Inner {
             }
         }
         let mut printed = Vec::new();
-        for (ready, command) in ready.into_iter().zip(commands) {
+        for (mut ready, command) in ready.into_iter().zip(commands) {
+            if printed.is_empty() {
+                ready.unasked = None;
+            }
             let (result, _) = self.run_one(ready, Vec::new(), cancel).await;
             if cancel.is_cancelled() {
                 return Err("you stopped it".into());
@@ -463,7 +475,7 @@ impl Inner {
                 }
                 self.approve(ready, Ask::new(reason, None), rules, cancel).await
             }
-            (Decision::Allow, _) => Ok(ready),
+            (Decision::Allow, _) => Ok(Ready { unasked: Some(rules.clone()), ..ready }),
         }
     }
 
@@ -581,6 +593,12 @@ impl Inner {
         let call = &ready.call;
         if cancel.is_cancelled() {
             return (self.answer(call, ToolOutput::error(STOPPED)), None);
+        }
+        if let Some(rules) = &ready.unasked
+            && self.engine.check_with(&ready.name, &ready.access, rules) != Decision::Allow
+        {
+            let text = "Not run, because something has changed since it was checked, and now it needs approval. Send it again if you still need it.";
+            return (self.answer(call, ToolOutput::error(text)), None);
         }
         self.emit(AgentEvent::ToolStart {
             id: call.id.clone(),
@@ -705,6 +723,10 @@ mod tests {
         assert!(conflict(edit("/w/a"), edit("/w/a")));
         assert!(conflict(edit("/w/a"), read("/w")));
         assert!(!conflict(edit("/w/a"), read("/w/b")));
+        assert!(!conflict(Footprint::Look, read("/w/a")));
+        assert!(!conflict(Footprint::Look, Footprint::Look));
+        assert!(conflict(Footprint::Look, edit("/elsewhere/a")));
+        assert!(conflict(Footprint::Look, Footprint::Command));
         assert!(conflict(Footprint::Command, read("/w/a")));
         assert!(conflict(Footprint::Command, Footprint::Command));
         assert!(!conflict(Footprint::Command, Footprint::Nothing));

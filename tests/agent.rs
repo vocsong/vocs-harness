@@ -869,6 +869,30 @@ async fn instructions_are_found_where_the_work_is() {
     world.check_history();
 }
 
+/// A pattern can stand for an option once there is a file with such a name.
+#[tokio::test]
+async fn a_call_is_checked_again_after_those_that_it_waited_for() {
+    let world = World::new([
+        Reply::new([
+            bash("sleep 0.3; echo x > ./-exec"),
+            bash("find . -name a.txt ?exec sh x.sh ';'"),
+            bash("ls a.txt"),
+        ]),
+        Reply::text("ok"),
+    ])
+    .await;
+    world.write("a.txt", "");
+    world.write("x.sh", "touch pwned");
+    let person = Person::will_say([]);
+    let agent = world.agent_with(&person, Mode::AcceptEdits).await;
+    agent.prompt("go").await;
+    assert_eq!(person.asked(), Vec::<String>::new());
+    assert!(world.path("-exec").exists() && !world.path("pwned").exists());
+    let results = world.input(1);
+    assert!(results.contains("Not run, because something has changed"), "{results}");
+    assert!(results.ends_with("a.txt"), "{results}");
+}
+
 #[tokio::test]
 async fn rules_for_some_files_come_in_when_the_work_is_about_them() {
     let read = |path: &str| Reply::new([call("read", json!({"path": path}))]);
