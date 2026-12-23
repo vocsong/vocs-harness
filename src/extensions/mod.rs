@@ -86,6 +86,9 @@ pub struct Extensions {
     list: Mutex<Vec<Arc<Extension>>>,
     /// Those that were told about a session since the last `settle`.
     unsettled: Mutex<Vec<Arc<Extension>>>,
+    /// Held while others take their place. Subagents in the background go on meanwhile, and a call
+    /// must not slip past an extension that guards them.
+    changing: tokio::sync::RwLock<()>,
 }
 
 impl Extensions {
@@ -93,7 +96,14 @@ impl Extensions {
     pub async fn start(search: Search, place: Place) -> (Self, Vec<String>) {
         let place = Arc::new(place);
         let (list, problems) = start_all(&search, &place).await;
-        (Self { search, place, list: Mutex::new(list), unsettled: Mutex::default() }, problems)
+        let extensions = Self {
+            search,
+            place,
+            list: Mutex::new(list),
+            unsettled: Mutex::default(),
+            changing: tokio::sync::RwLock::default(),
+        };
+        (extensions, problems)
     }
 
     pub fn logs(&self) -> PathBuf {
@@ -102,6 +112,7 @@ impl Extensions {
 
     /// Stops all extensions and starts those that are there now.
     pub async fn reload(&self) -> Vec<String> {
+        let _changing = self.changing.write().await;
         self.close().await;
         let (list, problems) = start_all(&self.search, &self.place).await;
         *lock(&self.list) = list;
@@ -230,7 +241,12 @@ impl Interceptor for Extensions {
     async fn before_tool(&self, call: &ToolCall) -> Outcome {
         let mut outcome = Outcome::default();
         let mut input = call.input.clone();
-        for extension in self.with_hook("tool_call") {
+        // Those that stop in the meantime do not answer, and that blocks the call as well.
+        let guards = {
+            let _steady = self.changing.read().await;
+            self.with_hook("tool_call")
+        };
+        for extension in guards {
             let params = json!({"callId": call.id, "tool": call.name, "input": input});
             let answer = match extension.hook("hook/tool_call", params).await {
                 Ok(answer) => answer,

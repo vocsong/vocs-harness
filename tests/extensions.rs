@@ -24,7 +24,7 @@ use vocs_harness::{
     extensions::{Extensions, Place, Search},
     permissions::Mode,
     session::Session,
-    types::{Effort, Message, ToolResult},
+    types::{Effort, Message, ToolCall, ToolResult},
 };
 
 /// What the user was told, from the very start.
@@ -630,6 +630,29 @@ async fn reload_takes_in_what_changed() {
     std::fs::remove_file(world.home().join("extensions/hi.mjs")).unwrap();
     agent.reload().await.unwrap();
     assert!(agent.expand("/hi").await.is_none());
+    agent.close().await;
+}
+
+/// A subagent in the background goes on during a reload.
+#[tokio::test]
+async fn a_guard_is_there_during_a_reload() {
+    let guard = r#"
+    export default async (vh) => {
+      await new Promise((done) => setTimeout(done, 300));
+      vh.on("tool_call", () => ({ block: true, reason: "never" }));
+    };"#;
+    let world = world([], "guard.mjs", guard).await;
+    let agent = world.free_agent().await;
+    let call = ToolCall { id: "1".into(), name: "bash".into(), input: json!({"command": "ls"}) };
+    let calls = async {
+        for _ in 0..20 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let outcome = agent.extensions().before_tool(&call).await;
+            assert!(outcome.block.is_some(), "nobody looked at the call");
+        }
+    };
+    let (reloaded, ()) = tokio::join!(agent.reload(), calls);
+    reloaded.unwrap();
     agent.close().await;
 }
 

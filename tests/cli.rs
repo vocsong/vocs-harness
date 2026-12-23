@@ -462,6 +462,10 @@ async fn settings_and_models_can_be_looked_at() {
     let (_, report) = run(&["doctor"]).await;
     assert!(report.contains("anthropic (settings)"), "{report}");
     assert!(report.contains("anthropic/claude-sonnet-5-6"), "{report}");
+    assert_eq!(run(&["config", "set", "shell", "/no/such/bash"]).await.0, 0);
+    let (_, report) = run(&["doctor"]).await;
+    assert!(report.contains("/no/such/bash was not found"), "{report}");
+    assert_eq!(run(&["config", "unset", "shell"]).await.0, 0);
     let provider = r#"{"baseUrl": "http://127.0.0.1:9/v1", "apiKey": "$VH_NO_SUCH_KEY"}"#;
     assert_eq!(run(&["config", "set", "providers.work", provider]).await.0, 0);
     let (_, report) = run(&["doctor"]).await;

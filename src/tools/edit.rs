@@ -319,6 +319,21 @@ fn in_style(found: &str, old: &str, new: &str, ends: impl Fn(&str) -> String) ->
     (View::loose(&text).text == View::loose(new).text).then_some(text)
 }
 
+/// The new text of an edit whose old text is in the file, apart from the line ends. Lines that stay
+/// as they were keep theirs.
+fn with_own_ends(found: &str, old: &str, new: &str, ends: impl Fn(&str) -> String) -> String {
+    fn lines(text: &str) -> Vec<&str> {
+        text.split_inclusive('\n').collect()
+    }
+    let (own, was, is) = (lines(found), lines(old), lines(new));
+    let ops = capture_diff_slices(Algorithm::Myers, &was, &is);
+    let parts = ops.iter().map(|op| match op.tag() {
+        DiffTag::Equal => own[op.old_range()].concat(),
+        _ => ends(&is[op.new_range()].concat()),
+    });
+    parts.collect()
+}
+
 /// A changed piece of text in which the words that are the same are as the file has them, which is
 /// what `own` returns for a part of `before`. What is new gets the line ends of the file with `ends`.
 /// `None` if it is about something else than before: a quote in new code has nothing to do with the
@@ -434,17 +449,19 @@ pub fn apply(original: &str, edits: &[Edit]) -> Result<Edited, String> {
     }
     let windows_lines = original.find('\n').is_some_and(|at| original[..at].ends_with('\r'));
     let ends = |new: &str| if windows_lines { new.replace('\n', "\r\n") } else { new.to_owned() };
+    let both = original.matches("\r\n").count();
+    let is_mixed = both > 0 && both < original.matches('\n').count();
     let mut text = String::with_capacity(original.len());
     let mut done = 0;
     for (range, index) in &replacements {
         text.push_str(&original[done..range.start]);
         let Edit { old_text, new_text, .. } = &edits[*index];
-        let new = new_text.replace("\r\n", "\n");
-        let styled = loose[*index]
-            .then(|| {
-                in_style(&original[range.clone()], &old_text.replace("\r\n", "\n"), &new, ends)
-            })
-            .flatten();
+        let (old, new) = (old_text.replace("\r\n", "\n"), new_text.replace("\r\n", "\n"));
+        let found = &original[range.clone()];
+        let styled = match loose[*index] {
+            true => in_style(found, &old, &new, ends),
+            false => is_mixed.then(|| with_own_ends(found, &old, &new, ends)),
+        };
         text.push_str(&styled.unwrap_or_else(|| ends(&new)));
         done = range.end;
     }
@@ -509,8 +526,11 @@ mod tests {
             "\u{feff}x\r\ny\r\nz\r\nc\r\n"
         );
         assert_eq!(edited("a\r\nb\r\n", &[edit("a\r\nb\r\n", "c\n")]), "c\r\n");
-        // Lines outside the edit keep their ends, even if the file mixes them.
-        assert_eq!(edited("a\r\nb\nc\r\nd", &[edit("d", "e\nf")]), "a\r\nb\nc\r\ne\r\nf");
+        // Lines that stay keep their ends, even if the file mixes them.
+        let mixed = "a\r\nb\nc\r\nd";
+        assert_eq!(edited(mixed, &[edit("d", "e\nf")]), "a\r\nb\nc\r\ne\r\nf");
+        assert_eq!(edited(mixed, &[edit("a\nb\nc", "a\nb\nx\ny")]), "a\r\nb\nx\r\ny\r\nd");
+        assert_eq!(edited(mixed, &[edit("\nb\nc\n", "\nb\nx\n")]), "a\r\nb\nx\r\nd");
         assert_eq!(edited("a\nb\r\nc", &[edit("a", "x")]), "x\nb\r\nc");
     }
 

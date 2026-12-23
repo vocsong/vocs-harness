@@ -505,9 +505,9 @@ impl App {
         let lines = resources.agents.iter().map(|kind| {
             let model = kind.model.as_ref().map(|model| format!(" ({model})")).unwrap_or_default();
             let about = plain(&first_line(&kind.description, 200));
-            let lacks = kind.caveat().map(|text| format!(" *{}*", plain(&text)));
+            let lacks = kind.caveat().map(|text| format!("  - {}\n", plain(&text)));
             let lacks = lacks.unwrap_or_default();
-            format!("- **{}**{model}: {about}{lacks}\n", plain(&kind.name))
+            format!("- **{}**{model}: {about}\n{lacks}", plain(&kind.name))
         });
         let folder = code(&paths::tilde(&agent.home().join("agents")));
         let end = format!(

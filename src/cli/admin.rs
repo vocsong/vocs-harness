@@ -373,7 +373,7 @@ pub fn doctor() -> anyhow::Result<u8> {
     );
 
     let shell = Shell::find(settings.shell.as_deref());
-    let found = shell.program.is_absolute() || which(&shell.program.to_string_lossy()).is_some();
+    let found = which(&shell.program.to_string_lossy()).is_some();
     line(
         found,
         "shell",
