@@ -40,13 +40,31 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 /// Writes a file through a temporary neighbour, so a crash never leaves half of it. A link stays a
 /// link, and who may read the file stays the same.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
     let path = &std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(format!(".{}.tmp", random_id(8)));
     let temp = path.with_file_name(name);
+    let create = || match path.parent() {
+        Some(parent) => std::fs::create_dir_all(parent).and_then(|()| std::fs::File::create(&temp)),
+        None => std::fs::File::create(&temp),
+    };
+    // A cleanup, also that of another `vh`, can remove the folder as long as it is empty. While
+    // Windows does that, it lets nobody in.
+    let create = || {
+        use std::io::ErrorKind::{AlreadyExists, NotFound, PermissionDenied};
+        let is_passing = |error: &std::io::Error| {
+            error.kind() == NotFound
+                || (cfg!(windows) && matches!(error.kind(), PermissionDenied | AlreadyExists))
+        };
+        let mut tries = 0;
+        loop {
+            match create() {
+                Err(error) if is_passing(&error) && tries < 100 => tries += 1,
+                result => return result,
+            }
+            std::thread::sleep(std::time::Duration::from_micros(50 * tries));
+        }
+    };
     let write = |mut file: std::fs::File| {
         #[cfg(unix)]
         if let Ok(about) = std::fs::metadata(path) {
@@ -55,8 +73,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         file.write_all(bytes)?;
         file.sync_all()
     };
-    let result =
-        std::fs::File::create(&temp).and_then(write).and_then(|()| std::fs::rename(&temp, path));
+    let result = create().and_then(write).and_then(|()| std::fs::rename(&temp, path));
     if result.is_err() {
         let _ = std::fs::remove_file(&temp);
     }
@@ -210,6 +227,30 @@ mod tests {
         let now = now();
         assert!(now.ends_with('Z') && now.len() == 24, "{now}");
         assert!(now.parse::<jiff::Timestamp>().is_ok());
+    }
+
+    #[test]
+    fn a_cleanup_does_not_get_in_the_way_of_a_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("ab");
+        let is_over = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !is_over.load(std::sync::atomic::Ordering::Relaxed) {
+                    let _ = std::fs::remove_dir(&folder);
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            });
+            let results: Vec<_> = (0..300)
+                .map(|_| {
+                    write_atomic(&folder.join("x"), b"x")
+                        .and_then(|()| std::fs::remove_file(folder.join("x")))
+                })
+                .collect();
+            is_over.store(true, std::sync::atomic::Ordering::Relaxed);
+            let failed = results.iter().find(|result| result.is_err());
+            assert!(failed.is_none(), "{failed:?}");
+        });
     }
 
     #[test]
