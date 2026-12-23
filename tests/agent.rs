@@ -622,16 +622,14 @@ async fn an_explorer_cannot_change_anything() {
 async fn a_session_goes_on_after_a_crash_during_a_tool_call() {
     let world = World::new([Reply::text("Let me check what happened.")]).await;
     let mut session = world.new_session();
-    session.append_message(Message::user("deploy")).unwrap();
-    session
-        .append_message(Message::Assistant(AssistantMessage {
-            content: vec![Block::tool_use("toolu_1", "bash", json!({"command": "deploy.sh"}))],
-            provider: "anthropic".into(),
-            model: "claude-opus-5-6".into(),
-            stop_reason: StopReason::ToolUse,
-            ..AssistantMessage::default()
-        }))
-        .unwrap();
+    session.append_message(Message::user("deploy"));
+    session.append_message(Message::Assistant(AssistantMessage {
+        content: vec![Block::tool_use("toolu_1", "bash", json!({"command": "deploy.sh"}))],
+        provider: "anthropic".into(),
+        model: "claude-opus-5-6".into(),
+        stop_reason: StopReason::ToolUse,
+        ..AssistantMessage::default()
+    }));
     let path = session.path().unwrap().to_owned();
     drop(session);
     // The crash came in the middle of the next line.

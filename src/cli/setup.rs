@@ -13,6 +13,7 @@ use crate::{
     config::{self, Loaded},
     paths::{self, Home},
     permissions::Mode,
+    read,
     session::{Session, list},
 };
 
@@ -55,7 +56,7 @@ impl Setup {
             Session::open(&list::find(&home, &cwd, query)?)?
         } else if let Some(query) = &args.fork {
             let old = Session::read(&list::find(&home, &cwd, query)?)?;
-            old.fork(saved, old.leaf())?
+            old.fork(saved, old.leaf())
         } else {
             Session::create(saved, &cwd, None)
         };
@@ -122,7 +123,10 @@ pub const NOT_TRUSTED: &str = "This project has settings of its own, such as hoo
 
 fn text_or_file(value: &str) -> anyhow::Result<String> {
     match value.strip_prefix('@') {
-        Some(path) => std::fs::read_to_string(path).with_context(|| format!("cannot read {path}")),
+        Some(path) => {
+            let text = read::text(std::path::Path::new(path));
+            Ok(text.with_context(|| format!("cannot read {path}"))?.0)
+        }
         None => Ok(value.to_owned()),
     }
 }

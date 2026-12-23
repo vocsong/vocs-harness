@@ -1,6 +1,8 @@
 # Sessions
 
 Every conversation is saved as it happens, so nothing is lost when the program or the machine stops.
+If a file cannot be written, for example because the disk is full, `vh` says so and goes on. As soon
+as there is room again, it saves what is missing.
 
 ```sh
 vh -c                   # go on with the last session of this folder
@@ -29,9 +31,11 @@ You choose what goes back:
 - only the conversation,
 - only the files.
 
-`vh` restores the files that the agent changed with its tools, also through subagents. A file that
-somebody else has changed in the meantime stays as it is, and you are told. What commands did to other
-files, for example `rm` or a code generator, cannot be undone. This is no replacement for git.
+`vh` restores the files that the agent changed with its tools, also through subagents, and undoes what
+its commands and your hooks did to these files afterwards, such as formatting them. A file that
+somebody else has changed since, or between two changes of the agent, stays as it is, and you are told.
+What commands did to other files, for example `rm` or a code generator, cannot be undone. This is no
+replacement for git.
 
 `/tree` shows the whole tree and goes to any point on any branch. `/fork` makes a new session from the
 current branch.

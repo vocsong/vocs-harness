@@ -143,16 +143,16 @@ mod tests {
     #[test]
     fn branches_are_shown_below_each_other() {
         let mut session = Session::create(None, Path::new("."), None);
-        let first = session.append_message(Message::user("first\nmore")).unwrap();
-        let answer = session.append_message(reply("answer 1")).unwrap();
-        session.append(change("a.txt")).unwrap();
-        session.append_message(Message::user("second")).unwrap();
-        let old = session.append_message(reply("answer 2")).unwrap();
+        let first = session.append_message(Message::user("first\nmore"));
+        let answer = session.append_message(reply("answer 1"));
+        session.append(change("a.txt"));
+        session.append_message(Message::user("second"));
+        let old = session.append_message(reply("answer 2"));
         session.checkout(Some(&answer)).unwrap();
-        session.append(change("b.txt")).unwrap();
-        let other = session.append_message(Message::user("another way")).unwrap();
+        session.append(change("b.txt"));
+        let other = session.append_message(Message::user("another way"));
         let label = EntryKind::Label { target: other.clone(), label: Some("best".into()) };
-        session.append(label).unwrap();
+        session.append(label);
 
         let shown: Vec<String> = rows(&session)
             .iter()

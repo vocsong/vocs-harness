@@ -196,7 +196,7 @@ impl Handler for Server {
                         if own != cwd {
                             bail!("that session belongs to {}", own.display());
                         }
-                        session.fork(saved, session.leaf())
+                        Ok(session.fork(saved, session.leaf()))
                     };
                     match self.find(&place.session_id) {
                         Ok(open) => copy(&open.agent.session()),

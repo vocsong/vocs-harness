@@ -5,6 +5,7 @@
 
 use std::{
     collections::HashMap,
+    io,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, SystemTime},
@@ -13,7 +14,7 @@ use std::{
 use tokio::sync::OwnedMutexGuard;
 
 use crate::{
-    paths,
+    paths, read,
     util::{lock, sha256_hex, write_atomic},
 };
 
@@ -32,7 +33,7 @@ impl Store {
         self.dir.join(&hash[..2]).join(hash)
     }
 
-    pub fn save(&self, bytes: &[u8]) -> std::io::Result<String> {
+    pub fn save(&self, bytes: &[u8]) -> io::Result<String> {
         let hash = sha256_hex(bytes);
         let path = self.path(&hash);
         match std::fs::File::options().append(true).open(&path) {
@@ -43,7 +44,7 @@ impl Store {
         Ok(hash)
     }
 
-    pub fn load(&self, hash: &str) -> std::io::Result<Vec<u8>> {
+    pub fn load(&self, hash: &str) -> io::Result<Vec<u8>> {
         std::fs::read(self.path(hash))
     }
 }
@@ -93,26 +94,61 @@ struct State {
     tracked: HashMap<PathBuf, Option<String>>,
     changes: Vec<Change>,
     locks: HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>,
+    /// How many commands of the agent run that could change files.
+    commands: usize,
 }
 
 #[derive(Debug)]
 pub struct Files {
     store: Option<Store>,
     state: Mutex<State>,
+    /// Puts content into a file. Tests let it fail.
+    put: fn(&Path, &[u8]) -> io::Result<()>,
 }
 
-fn read_if_exists(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
-    match std::fs::read(path) {
+/// While it exists, what happens to the agent's files counts as its work.
+#[derive(Debug)]
+pub struct Watch<'a>(&'a Files);
+
+impl Drop for Watch<'_> {
+    fn drop(&mut self) {
+        let mut state = lock(&self.0.state);
+        self.0.sync(&mut state, true);
+        state.commands -= 1;
+    }
+}
+
+fn read_if_exists(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    match read::bytes(path) {
         Ok(bytes) => Ok(Some(bytes)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
     }
+}
+
+/// Whether the agent made one version of a file from another, in one or more steps.
+fn leads_to(own: &[&Change], from: &Option<String>, to: &Option<String>) -> bool {
+    let mut reached = vec![from];
+    let mut at = 0;
+    while let Some(version) = reached.get(at).copied() {
+        if version == to {
+            return true;
+        }
+        for change in own.iter().filter(|change| change.before == *version) {
+            if !reached.contains(&&change.after) {
+                reached.push(&change.after);
+            }
+        }
+        at += 1;
+    }
+    false
 }
 
 impl Files {
     /// Without a folder, changes are noticed but cannot be undone.
     pub fn new(store: Option<PathBuf>) -> Self {
-        Self { store: store.map(Store::new), state: Mutex::default() }
+        let put = |path: &Path, bytes: &[u8]| std::fs::write(path, bytes);
+        Self { store: store.map(Store::new), state: Mutex::default(), put }
     }
 
     /// Continues with the files that an earlier run of the session changed.
@@ -130,8 +166,8 @@ impl Files {
     }
 
     /// Reads a file for the model.
-    pub fn read(&self, path: &Path) -> std::io::Result<Vec<u8>> {
-        let bytes = std::fs::read(path)?;
+    pub fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
+        let bytes = read::bytes(path)?;
         lock(&self.state).seen.insert(paths::real_path(path), sha256_hex(&bytes));
         Ok(bytes)
     }
@@ -144,7 +180,7 @@ impl Files {
     }
 
     /// Writes a file and records the change. `before` is the content that it replaces.
-    pub fn write(&self, path: &Path, before: Option<&[u8]>, after: &[u8]) -> std::io::Result<()> {
+    pub fn write(&self, path: &Path, before: Option<&[u8]>, after: &[u8]) -> io::Result<()> {
         let real = paths::real_path(path);
         if let Some(dir) = real.parent() {
             std::fs::create_dir_all(dir)?;
@@ -153,43 +189,69 @@ impl Files {
             Some(store) => store.save(bytes),
             None => Ok(sha256_hex(bytes)),
         };
-        let before = before.map(save).transpose()?;
-        // Written in place, which keeps permissions, hard links and symlinks.
-        std::fs::write(&real, after)?;
-        let after = Some(save(after)?);
+        // Both are safe before the file is touched, so whatever happens to it can be undone.
+        let old = before.map(save).transpose()?;
+        let new = save(after)?;
+        // A command that ends just now must not take this for its own work.
         let mut state = lock(&self.state);
-        state.seen.extend(after.clone().map(|hash| (real.clone(), hash)));
-        state.tracked.insert(real.clone(), after.clone());
-        state.changes.push(Change { path: real, before, after });
+        self.replace(&real, before, Some(after))?;
+        state.seen.insert(real.clone(), new.clone());
+        state.tracked.insert(real.clone(), Some(new.clone()));
+        state.changes.push(Change { path: real, before: old, after: Some(new) });
         Ok(())
     }
 
-    /// Records what a shell command did to files that the agent had changed before, for example a
-    /// formatter.
-    pub fn after_shell(&self) {
-        self.sync(true);
+    /// Gives a file other content, or removes it. It is written in place, which keeps permissions,
+    /// hard links and symlinks. If that fails halfway, for example because the disk is full, the
+    /// file gets its old content back.
+    fn replace(&self, path: &Path, old: Option<&[u8]>, new: Option<&[u8]>) -> io::Result<()> {
+        let put = |content: Option<&[u8]>| match content {
+            Some(bytes) => (self.put)(path, bytes),
+            None => std::fs::remove_file(path),
+        };
+        let Err(error) = put(new) else { return Ok(()) };
+        let is_as_before = || read_if_exists(path).is_ok_and(|now| now.as_deref() == old);
+        if is_as_before() || (put(old).is_ok() && is_as_before()) {
+            return Err(error);
+        }
+        let mut text = format!("{error}. The file is damaged now");
+        if let (Some(store), Some(old)) = (&self.store, old) {
+            let saved = store.path(&sha256_hex(old));
+            text.push_str(&format!(", but what was in it before is in {}", saved.display()));
+        }
+        Err(io::Error::other(text))
+    }
+
+    /// Records what the agent's commands and hooks do to files that it has changed before, for
+    /// example with a formatter. Everything that happened to them until now was somebody else.
+    pub fn watch(&self) -> Watch<'_> {
+        let mut state = lock(&self.state);
+        if state.commands == 0 {
+            self.sync(&mut state, false);
+        }
+        state.commands += 1;
+        Watch(self)
     }
 
     /// Accepts changes that were made while the agent was idle. They are the user's own, so a
     /// rewind must not undo them.
     pub fn before_prompt(&self) {
-        self.sync(false);
+        self.sync(&mut lock(&self.state), false);
     }
 
-    fn sync(&self, record: bool) {
-        let mut state = lock(&self.state);
-        let state = &mut *state;
+    fn sync(&self, state: &mut State, record: bool) {
         for (path, known) in &mut state.tracked {
             let Ok(bytes) = read_if_exists(path) else { continue };
             let hash = bytes.as_deref().map(sha256_hex);
             if hash == *known {
                 continue;
             }
+            // Also what somebody else wrote: the agent's next change may have to go back to it.
+            if let (Some(store), Some(bytes)) = (&self.store, &bytes) {
+                let _ = store.save(bytes);
+            }
             let before = std::mem::replace(known, hash.clone());
             if record {
-                if let (Some(store), Some(bytes)) = (&self.store, &bytes) {
-                    let _ = store.save(bytes);
-                }
                 state.changes.push(Change { path: path.clone(), before, after: hash });
             }
         }
@@ -200,9 +262,9 @@ impl Files {
         std::mem::take(&mut lock(&self.state).changes)
     }
 
-    /// Undoes changes, given newest first, and then redoes others, given oldest first. A file that
-    /// does not look as the agent left it is skipped.
-    pub fn switch(&self, undo: &[Change], redo: &[Change]) -> Restored {
+    /// Undoes changes, given newest first, and then redoes others, given oldest first. `all` are
+    /// the changes on every branch. A file is skipped if that would lose what somebody else wrote.
+    pub fn switch(&self, undo: &[Change], redo: &[Change], all: &[Change]) -> Restored {
         let mut plans: Vec<(PathBuf, Option<String>, Option<String>)> = Vec::new();
         let steps = undo
             .iter()
@@ -216,7 +278,15 @@ impl Files {
         }
         let mut result = Restored::default();
         for (path, expected, wanted) in plans {
-            match self.restore(&path, expected.as_ref(), wanted.as_ref()) {
+            let own: Vec<&Change> = all.iter().filter(|change| change.path == path).collect();
+            // A version that the agent found, but had not written, must live on in the result.
+            let is_lost = |version: &Option<String>| {
+                !own.iter().any(|change| change.after == *version)
+                    && !leads_to(&own, version, &wanted)
+            };
+            let mut undone = undo.iter().filter(|change| change.path == path);
+            let loses_work = undone.any(|change| is_lost(&change.before));
+            match self.restore(&path, expected.as_ref(), wanted.as_ref(), loses_work) {
                 Ok(true) => result.restored.push(path),
                 Ok(false) => {}
                 Err(reason) => result.skipped.push((path, reason)),
@@ -231,26 +301,29 @@ impl Files {
         path: &Path,
         expected: Option<&String>,
         wanted: Option<&String>,
+        loses_work: bool,
     ) -> Result<bool, String> {
-        let current = read_if_exists(path).map_err(|error| error.to_string())?;
-        let current = current.as_deref().map(sha256_hex);
+        let bytes = read_if_exists(path).map_err(|error| error.to_string())?;
+        let current = bytes.as_deref().map(sha256_hex);
         let changed = current.as_ref() != wanted;
         if changed && current.as_ref() != expected {
             return Err("it was changed by someone else since".into());
         }
+        if changed && loses_work {
+            return Err("someone else changed it between the changes of the agent".into());
+        }
         if changed {
             let store = self.store.as_ref().ok_or("no earlier version was saved")?;
-            match wanted {
-                Some(hash) => {
-                    let bytes =
-                        store.load(hash).map_err(|_| "the earlier version is no longer stored")?;
-                    if let Some(dir) = path.parent() {
-                        std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
-                    }
-                    std::fs::write(path, bytes).map_err(|error| error.to_string())?;
-                }
-                None => std::fs::remove_file(path).map_err(|error| error.to_string())?,
+            let load = |hash: &String| store.load(hash);
+            let earlier = wanted
+                .map(load)
+                .transpose()
+                .map_err(|_| "the earlier version is no longer stored")?;
+            if let (Some(_), Some(dir)) = (&earlier, path.parent()) {
+                std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
             }
+            self.replace(path, bytes.as_deref(), earlier.as_deref())
+                .map_err(|error| error.to_string())?;
         }
         let mut state = lock(&self.state);
         state.tracked.insert(path.to_owned(), wanted.cloned());
@@ -305,13 +378,13 @@ mod tests {
         changes.extend(f.write("old", "3"));
         changes.extend(f.write("sub/new", "x"));
 
-        let result = f.files.switch(&reversed(&changes), &[]);
+        let result = f.files.switch(&reversed(&changes), &[], &changes);
         assert_eq!(result.restored.len(), 2);
         assert_eq!((f.content("old").as_deref(), f.content("sub/new")), (Some("1"), None));
 
-        f.files.switch(&[], &changes[..1]);
+        f.files.switch(&[], &changes[..1], &changes);
         assert_eq!(f.content("old").as_deref(), Some("2"));
-        f.files.switch(&[], &changes[1..]);
+        f.files.switch(&[], &changes[1..], &changes);
         assert_eq!(f.content("old").as_deref(), Some("3"));
         assert_eq!(f.content("sub/new").as_deref(), Some("x"));
     }
@@ -325,10 +398,88 @@ mod tests {
         std::fs::write(f.path("a"), "mine").unwrap();
         f.files.before_prompt();
         assert!(f.files.take_changes().is_empty());
-        let result = f.files.switch(&reversed(&changes), &[]);
+        let result = f.files.switch(&reversed(&changes), &[], &changes);
         assert_eq!(result.restored, [f.path("b")]);
         assert_eq!(result.skipped[0].0, f.path("a"));
         assert_eq!(f.content("a").as_deref(), Some("mine"));
+    }
+
+    #[test]
+    fn work_between_two_changes_is_not_lost() {
+        let f = fixture();
+        std::fs::write(f.path("a"), "1").unwrap();
+        let mut changes = f.write("a", "2");
+        std::fs::write(f.path("a"), "2, mine").unwrap();
+        changes.extend(f.write("a", "3, mine"));
+        let undo = reversed(&changes);
+        let result = f.files.switch(&undo, &[], &changes);
+        let reason = "someone else changed it between the changes of the agent";
+        assert_eq!(result.skipped, [(f.path("a"), reason.to_owned())]);
+        assert_eq!(f.content("a").as_deref(), Some("3, mine"));
+
+        // Only the last change can go, and it can come back.
+        assert_eq!(f.files.switch(&undo[..1], &[], &changes).restored.len(), 1);
+        assert_eq!(f.content("a").as_deref(), Some("2, mine"));
+        assert_eq!(f.files.switch(&[], &changes[1..], &changes).restored.len(), 1);
+        assert_eq!(f.content("a").as_deref(), Some("3, mine"));
+        // There is nothing to say about a file that is as it should be.
+        std::fs::write(f.path("a"), "1").unwrap();
+        assert_eq!(f.files.switch(&undo, &[], &changes), Restored::default());
+    }
+
+    #[test]
+    fn branches_that_kept_the_files_do_not_count_as_somebody_else() {
+        let f = fixture();
+        std::fs::write(f.path("a"), "1").unwrap();
+        let first = f.write("a", "2");
+        // The user went back in the conversation, but not with the files.
+        let second = f.write("a", "3");
+        let all = [first.clone(), second.clone()].concat();
+        assert_eq!(f.files.switch(&second, &first, &all).skipped, []);
+        assert_eq!(f.content("a").as_deref(), Some("2"));
+        assert_eq!(f.files.switch(&first, &second, &all).skipped, []);
+        assert_eq!(f.content("a").as_deref(), Some("3"));
+
+        // Work of the user on one branch does not reach the other one.
+        f.files.switch(&second, &[], &all);
+        f.files.switch(&first, &[], &all);
+        std::fs::write(f.path("a"), "1, mine").unwrap();
+        let third = f.write("a", "4, mine");
+        let all = [all, third.clone()].concat();
+        assert_eq!(f.files.switch(&third, &first, &all).skipped.len(), 1);
+        assert_eq!(f.content("a").as_deref(), Some("4, mine"));
+    }
+
+    #[test]
+    fn a_write_that_fails_halfway_is_undone() {
+        fn full_disk(path: &Path, bytes: &[u8]) -> io::Result<()> {
+            let fits = &bytes[..bytes.len().min(10)];
+            std::fs::write(path, fits)?;
+            if fits == bytes { Ok(()) } else { Err(io::ErrorKind::StorageFull.into()) }
+        }
+        fn broken_disk(path: &Path, bytes: &[u8]) -> io::Result<()> {
+            std::fs::write(path, &bytes[..bytes.len() / 2])?;
+            Err(io::ErrorKind::StorageFull.into())
+        }
+        let mut f = fixture();
+        std::fs::write(f.path("a"), "short").unwrap();
+        f.files.put = full_disk;
+        let write = |f: &Fixture, name: &str, old: Option<&str>| {
+            let new = b"longer than the disk";
+            f.files.write(&f.path(name), old.map(str::as_bytes), new).unwrap_err().to_string()
+        };
+        let plain = io::Error::from(io::ErrorKind::StorageFull).to_string();
+        assert_eq!(write(&f, "a", Some("short")), plain);
+        assert_eq!(f.content("a").as_deref(), Some("short"));
+        assert_eq!(write(&f, "new", None), plain);
+        assert_eq!(f.content("new"), None);
+        assert!(f.files.take_changes().is_empty());
+
+        // Even then, nothing is gone for good.
+        f.files.put = broken_disk;
+        let error = write(&f, "a", Some("short"));
+        let (_, place) = error.split_once("what was in it before is in ").unwrap();
+        assert_eq!(std::fs::read_to_string(place).unwrap(), "short");
     }
 
     #[test]
@@ -336,12 +487,27 @@ mod tests {
         let f = fixture();
         std::fs::write(f.path("a"), "1").unwrap();
         let mut changes = f.write("a", "x  =  1");
+        let watch = f.files.watch();
         std::fs::write(f.path("a"), "x = 1").unwrap();
-        f.files.after_shell();
+        drop(watch);
         changes.extend(f.files.take_changes());
         assert_eq!(changes.len(), 2);
-        f.files.switch(&reversed(&changes), &[]);
+        f.files.switch(&reversed(&changes), &[], &changes);
         assert_eq!(f.content("a").as_deref(), Some("1"));
+
+        // What happened before the command began was not its doing.
+        let mut changes = f.write("a", "x  =  2");
+        std::fs::write(f.path("a"), "x  =  2, mine").unwrap();
+        let (first, second) = (f.files.watch(), f.files.watch());
+        std::fs::write(f.path("a"), "x = 2, mine").unwrap();
+        drop(first);
+        drop(second);
+        changes.extend(f.files.take_changes());
+        assert_eq!(changes.len(), 2);
+        assert_eq!(f.files.switch(&reversed(&changes), &[], &changes).skipped.len(), 1);
+        assert_eq!(f.content("a").as_deref(), Some("x = 2, mine"));
+        assert_eq!(f.files.switch(&changes[1..], &[], &changes).restored.len(), 1);
+        assert_eq!(f.content("a").as_deref(), Some("x  =  2, mine"));
     }
 
     #[test]

@@ -1,0 +1,256 @@
+//! What happens to a session when several things happen at once, or when something goes wrong.
+
+mod support;
+
+use std::{path::Path, time::Duration};
+
+use serde_json::{Value, json};
+use support::{
+    Reply, call,
+    world::{World, bash, prompt_entry, until, write_call},
+};
+use vocs_harness::{
+    agent::{Agent, AgentEvent, Level, Outcome, When},
+    session::Session,
+    types::{Message, Origin},
+};
+
+/// A hook that says when it begins, and ends when the test wants it to.
+fn gate(event: &str, matcher: &str) -> Value {
+    let command = "touch began; until [ -e go ]; do sleep 0.05; done";
+    let hook = json!({"type": "command", "command": command, "timeout": 30});
+    json!({event: [{"matcher": matcher, "hooks": [hook]}]})
+}
+
+async fn exists(path: &Path) {
+    let wait = async {
+        while !path.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let result = tokio::time::timeout(Duration::from_secs(20), wait).await;
+    result.unwrap_or_else(|_| panic!("{} does not appear", path.display()));
+}
+
+fn origins(session: &Session) -> Vec<Origin> {
+    let messages = session.context().messages.into_iter();
+    let origins = messages.filter_map(|message| match message {
+        Message::User { origin, .. } => Some(origin),
+        _ => None,
+    });
+    origins.collect()
+}
+
+fn prompts(session: &Session) -> Vec<String> {
+    session.prompts().into_iter().map(|(_, text)| text).collect()
+}
+
+#[tokio::test]
+async fn a_rewind_keeps_what_the_user_wrote_in_between() {
+    let world = World::new([
+        Reply::new([write_call("notes.md", "from the agent\n")]),
+        Reply::text("one done"),
+        Reply::new([bash("echo more >> notes.md")]),
+        Reply::text("two done"),
+    ])
+    .await;
+    world.write("notes.md", "original\n");
+    let agent = world.free_agent().await;
+    agent.prompt("one").await;
+    world.write("notes.md", "from the agent\nand from the user\n");
+    agent.prompt("two").await;
+    let end = agent.session().leaf().unwrap().to_owned();
+    let all = "from the agent\nand from the user\nmore\n";
+    assert_eq!(world.read("notes.md").unwrap(), all);
+
+    let (one, two) = (prompt_entry(&agent, "one"), prompt_entry(&agent, "two"));
+    let moved = agent.move_to(&one, true).unwrap();
+    assert!(moved.restored.is_empty());
+    assert!(moved.skipped[0].1.contains("someone else changed it"), "{:?}", moved.skipped);
+    assert_eq!(world.read("notes.md").unwrap(), all);
+    agent.move_to(&end, true).unwrap();
+
+    // What came after that can go.
+    let moved = agent.move_to(&two, true).unwrap();
+    assert_eq!((moved.restored.len(), moved.skipped.len()), (1, 0));
+    assert_eq!(world.read("notes.md").unwrap(), "from the agent\nand from the user\n");
+    world.check_history();
+}
+
+#[tokio::test]
+async fn a_rewind_also_undoes_what_a_hook_formatted() {
+    let world = World::new([
+        Reply::new([write_call("a.txt", "x  =  1")]),
+        Reply::new([call(
+            "edit",
+            json!({"path": "a.txt", "edits": [{"oldText": "1", "newText": " 2"}]}),
+        )]),
+        Reply::text("done"),
+    ])
+    .await;
+    let format = json!({"type": "command", "command": "sed -i 's/  */ /g' a.txt"});
+    let hooks = json!({"PostToolUse": [{"matcher": "Edit|Write", "hooks": [format]}]});
+    let world = world.set("hooks", hooks);
+    world.write("a.txt", "x = 0");
+    let agent = world.free_agent().await;
+    agent.prompt("go").await;
+    assert_eq!(world.read("a.txt").unwrap().trim_end(), "x = 2");
+    let moved = agent.move_to(&prompt_entry(&agent, "go"), true).unwrap();
+    assert_eq!((moved.restored.len(), moved.skipped.len()), (1, 0), "{:?}", moved.skipped);
+    assert_eq!(world.read("a.txt").unwrap(), "x = 0");
+}
+
+#[tokio::test]
+async fn a_prompt_during_a_switch_goes_to_the_new_session() {
+    let world = World::new([Reply::text("first answer"), Reply::text("second answer")]).await;
+    let world = world.set("hooks", gate("SessionEnd", ""));
+    let agent = world.free_agent().await;
+    agent.prompt("the first task").await;
+    let old = agent.session().path().unwrap().to_owned();
+    let switching = agent.clone();
+    let switch = tokio::spawn(async move { switching.new_session().await });
+    exists(&world.path("began")).await;
+
+    agent.send("the second task", When::Later);
+    assert!(agent.move_to("x", false).unwrap_err().to_string().contains("working"));
+    assert!(agent.new_session().await.unwrap_err().to_string().contains("working"));
+    world.write("go", "");
+    switch.await.unwrap().unwrap();
+    assert_eq!(agent.wait().await, Outcome::Done);
+    let new = agent.session().path().unwrap().to_owned();
+    assert_eq!(prompts(&agent.session()), ["the second task"]);
+    assert!(!world.api.calls()[1].transcript().contains("the first task"));
+    agent.close().await;
+    drop(agent);
+    assert_eq!(prompts(&Session::open(&old).unwrap()), ["the first task"]);
+    assert_eq!(prompts(&Session::open(&new).unwrap()), ["the second task"]);
+    world.check_history();
+}
+
+#[tokio::test]
+async fn a_session_catches_up_once_it_can_be_saved() {
+    let world = World::new([Reply::text("one"), Reply::text("two"), Reply::text("three")]).await;
+    // Something is in the way of the folder.
+    let folder = world.home.path().join("sessions");
+    std::fs::write(&folder, "").unwrap();
+    let agent = world.free_agent().await;
+    let mut events = agent.subscribe();
+    agent.prompt("first").await;
+    agent.prompt("second").await;
+    std::fs::remove_file(&folder).unwrap();
+    agent.prompt("third").await;
+    let mut notices = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let AgentEvent::Notice { level, text } = event {
+            notices.push((level, text));
+        }
+    }
+    let levels: Vec<Level> = notices.iter().map(|(level, _)| *level).collect();
+    assert_eq!(levels, [Level::Error, Level::Info], "{notices:?}");
+    assert!(notices[0].1.contains("cannot be saved: cannot create"), "{notices:?}");
+
+    let path = agent.session().path().unwrap().to_owned();
+    agent.close().await;
+    drop(agent);
+    let session = Session::open(&path).unwrap();
+    assert_eq!(prompts(&session), ["first", "second", "third"]);
+    assert!(session.context().prefix.is_some() && session.damaged_lines == 0);
+}
+
+#[tokio::test]
+async fn a_crash_during_a_compaction_loses_nothing() {
+    let world = World::new([
+        Reply::text("I looked at everything."),
+        Reply::text("SUMMARY of the work"),
+        Reply::text("on it"),
+    ])
+    .await;
+    let world = world.set("hooks", gate("SessionStart", "compact"));
+    let agent = world.free_agent().await;
+    agent.prompt("a long task").await;
+    let path = agent.session().path().unwrap().to_owned();
+    let compacting = agent.clone();
+    let compaction = tokio::spawn(async move { compacting.compact(None).await });
+    exists(&world.path("began")).await;
+
+    // If the program ended now, this is what would be left.
+    let copy = path.with_file_name("killed.jsonl");
+    std::fs::copy(&path, &copy).unwrap();
+    let left = Session::open(&copy).unwrap();
+    assert_eq!(prompts(&left), ["a long task"]);
+    assert_eq!(left.context().messages.last().unwrap().text(), "I looked at everything.");
+
+    world.write("go", "");
+    compaction.await.unwrap().unwrap();
+    agent.close().await;
+    drop(agent);
+    let session = Session::open(&path).unwrap();
+    assert_eq!(origins(&session), [Origin::Context, Origin::Summary]);
+    let agent = Agent::start(world.options(session)).await.unwrap();
+    agent.prompt("go on").await;
+    assert!(world.api.calls()[2].transcript().contains("SUMMARY of the work"));
+    world.check_history();
+}
+
+#[tokio::test]
+async fn the_output_of_a_command_waits_for_its_place() {
+    let world = World::new([
+        Reply::text("I see."),
+        Reply::text("SUMMARY"),
+        Reply::new([bash("touch began; sleep 60")]),
+        Reply::text("ok"),
+    ])
+    .await;
+    let world = world.set("hooks", gate("PreCompact", ""));
+    let agent = world.free_agent().await;
+    // Nothing is there yet that it could be added to.
+    agent.shell("echo before everything", false).await;
+    assert!(agent.session().entries().is_empty());
+    agent.prompt("look").await;
+    let expected = [Origin::Context, Origin::Shell, Origin::Prompt];
+    assert_eq!(origins(&agent.session()), expected);
+
+    // It does not make the agent work, also not after a compaction.
+    let compacting = agent.clone();
+    let compaction = tokio::spawn(async move { compacting.compact(None).await });
+    exists(&world.path("began")).await;
+    agent.shell("echo during the compaction", false).await;
+    world.write("go", "");
+    compaction.await.unwrap().unwrap();
+    agent.wait().await;
+    assert_eq!(world.api.calls().len(), 2);
+    assert_eq!(origins(&agent.session()), [Origin::Context, Origin::Summary, Origin::Shell]);
+
+    // Esc does not throw it away.
+    std::fs::remove_file(world.path("began")).unwrap();
+    let mut events = agent.subscribe();
+    agent.send("wait", When::Later);
+    exists(&world.path("began")).await;
+    agent.shell("echo while it worked", false).await;
+    agent.abort();
+    let end = until(&mut events, |event| matches!(event, AgentEvent::RunEnd { .. })).await;
+    let AgentEvent::RunEnd { outcome, unsent } = end else { unreachable!() };
+    assert_eq!((outcome, unsent), (Outcome::Aborted, vec![]));
+    agent.prompt("go on").await;
+    let seen = world.api.calls()[3].transcript();
+    assert!(seen.contains("during the compaction") && seen.contains("while it worked"), "{seen}");
+    world.check_history();
+}
+
+#[tokio::test]
+async fn esc_while_a_hook_decides_gives_waiting_messages_back() {
+    let world = World::new([Reply::text("done"), Reply::text("two")]).await;
+    let world = world.set("hooks", gate("Stop", ""));
+    let agent = world.free_agent().await;
+    let mut events = agent.subscribe();
+    agent.send("one", When::Later);
+    exists(&world.path("began")).await;
+    agent.send("two", When::Later);
+    agent.abort();
+    let end = until(&mut events, |event| matches!(event, AgentEvent::RunEnd { .. })).await;
+    let AgentEvent::RunEnd { outcome, unsent } = end else { unreachable!() };
+    assert_eq!(outcome, Outcome::Aborted);
+    assert_eq!(unsent.iter().map(|input| input.text()).collect::<Vec<_>>(), ["two"]);
+    assert_eq!(prompts(&agent.session()), ["one"]);
+    assert_eq!(world.api.calls().len(), 1);
+}

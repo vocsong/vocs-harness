@@ -113,9 +113,7 @@ impl Tool for Bash {
             return run_in_background(&args.command, process, cx);
         }
         let timeout = Duration::from_secs(args.timeout.unwrap_or(DEFAULT_TIMEOUT));
-        let run = run_in_foreground(process, timeout, cx).await;
-        cx.files.after_shell();
-        run
+        run_in_foreground(process, timeout, cx).await
     }
 }
 
@@ -202,8 +200,7 @@ fn run_in_background(command: &str, mut process: Merged, cx: &ToolContext) -> To
         Err(error) => return ToolOutput::error(format!("Cannot write {}: {error}", log.display())),
     };
     let job = cx.jobs.start(first_line(command, 200), output);
-    let (jobs, files) = (cx.jobs.clone(), cx.files.clone());
-    let running = job.clone();
+    let (jobs, running) = (cx.jobs.clone(), job.clone());
     tokio::spawn(async move {
         let mut sink = |chunk: &[u8]| running.push(chunk);
         let status = tokio::select! {
@@ -222,7 +219,6 @@ fn run_in_background(command: &str, mut process: Merged, cx: &ToolContext) -> To
                 (false, "stopped".into())
             }
         };
-        files.after_shell();
         jobs.end(&running, ok, how);
     });
     ToolOutput::text(format!(

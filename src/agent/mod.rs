@@ -17,7 +17,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, Weak,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -51,7 +51,7 @@ use crate::{
         Registry, RetryPolicy,
         catalog::{DEFAULT_MODEL, Model},
     },
-    session::{EntryKind, Session, is_prompt, short_id},
+    session::{Entry, EntryKind, Session, is_prompt, short_id},
     tools::{
         Tool, ToolBox, ToolContext,
         jobs::{Job, Jobs},
@@ -156,6 +156,9 @@ struct State {
     effort: Option<Effort>,
     steering: VecDeque<UserInput>,
     follow_ups: VecDeque<UserInput>,
+    /// What the user's own commands printed. It joins the conversation as soon as that has begun
+    /// and nothing else is being added.
+    outputs: Vec<UserInput>,
     /// Texts from the harness for the model, sent with the next request.
     notes: Vec<String>,
     /// What hooks want the model to know at the start.
@@ -168,7 +171,6 @@ struct State {
     run: Option<RunHandle>,
     /// Folders whose instruction files were looked for already.
     visited: HashSet<PathBuf>,
-    save_failed: bool,
     failed_compactions: u32,
     /// Whether the last request gave a reply that is part of the conversation.
     has_reply: bool,
@@ -179,6 +181,33 @@ struct State {
 struct RunHandle {
     cancel: CancellationToken,
     outcome: watch::Receiver<Option<Outcome>>,
+}
+
+/// Takes the place of a run while the session changes, so that nobody adds to it. Messages that
+/// arrive in the meantime are sent afterwards.
+struct Busy {
+    agent: Arc<Inner>,
+    cancel: CancellationToken,
+    outcome: watch::Sender<Option<Outcome>>,
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        let mut state = lock(&self.agent.state);
+        self.agent.add_outputs(&mut state);
+        let waiting = state.take_queue();
+        state.run = None;
+        let outcome = if self.cancel.is_cancelled() { Outcome::Aborted } else { Outcome::Done };
+        if !waiting.is_empty() {
+            self.agent.emit_queue(&state);
+            if outcome == Outcome::Done {
+                self.agent.start_run(&mut state, waiting);
+            } else {
+                self.agent.emit(AgentEvent::RunEnd { outcome: outcome.clone(), unsent: waiting });
+            }
+        }
+        self.outcome.send_replace(Some(outcome));
+    }
 }
 
 pub(crate) struct Inner {
@@ -196,6 +225,8 @@ pub(crate) struct Inner {
     /// Where long output goes. Every session has a folder of its own.
     logs: Mutex<PathBuf>,
     session: Mutex<Session>,
+    /// The user knows that the session cannot be saved right now.
+    save_failed: AtomicBool,
     state: Mutex<State>,
     listeners: Mutex<Vec<mpsc::UnboundedSender<AgentEvent>>>,
     system: String,
@@ -436,7 +467,7 @@ impl Agent {
             mcp.start(&on_problem);
         }
         let agent = Self { inner };
-        agent.inner.open_session(if is_new { "startup" } else { "resume" }).await?;
+        agent.inner.open_session(if is_new { "startup" } else { "resume" }).await;
         agent.inner.shared.extensions.attach(agent.downgrade());
         tokio::task::spawn_blocking({
             let home = agent.inner.shared.home.clone();
@@ -504,6 +535,18 @@ impl Agent {
 
     pub fn is_running(&self) -> bool {
         lock(&self.inner.state).run.is_some()
+    }
+
+    /// Keeps the agent from starting to work until the result is dropped.
+    fn occupy(&self) -> Result<Busy, String> {
+        let mut state = lock(&self.inner.state);
+        if state.run.is_some() {
+            return Err("the agent is working".into());
+        }
+        let cancel = CancellationToken::new();
+        let (sender, outcome) = watch::channel(None);
+        state.run = Some(RunHandle { cancel: cancel.clone(), outcome });
+        Ok(Busy { agent: self.inner.clone(), cancel, outcome: sender })
     }
 
     /// Stops the current run and the user's own commands. Messages that were waiting come back with
@@ -781,9 +824,7 @@ impl Agent {
         let bash = crate::tools::bash::Bash::new(&self.inner.shared.shell);
         let id = format!("shell_{}", random_id(6));
         let cancel = lock(&self.inner.state).user_commands.child_token();
-        let mut cx = self.inner.tool_context(&id, &cancel);
-        // What the user's command changes is not the agent's doing, so a rewind leaves it alone.
-        cx.files = Arc::new(Files::new(None));
+        let cx = self.inner.tool_context(&id, &cancel);
         self.inner.emit(AgentEvent::ToolStart {
             id: id.clone(),
             name: "shell".into(),
@@ -793,19 +834,10 @@ impl Agent {
         let output = bash.run(json!({"command": command, "timeout": 86_400}), &cx).await;
         let result = calls::result(&id, "shell", output.clone());
         if !private {
-            let input = history::shell_message(command, &result.text());
-            let waits = {
-                let mut state = lock(&self.inner.state);
-                let running = state.run.is_some();
-                if running {
-                    state.steering.push_back(input.clone());
-                }
-                running
-            };
-            if !waits {
-                self.inner.open_context().await;
-                self.inner
-                    .record_message(Message::User { content: input.content, origin: input.origin });
+            let mut state = lock(&self.inner.state);
+            state.outputs.push(history::shell_message(command, &result.text()));
+            if state.run.is_none() {
+                self.inner.add_outputs(&mut state);
             }
         }
         self.inner.emit(AgentEvent::ToolEnd { id, result });
@@ -815,9 +847,7 @@ impl Agent {
     /// Goes to another entry of the session. If a person wrote it, the conversation continues from
     /// just before it. With `files`, the agent's changes to files are undone or redone to match.
     pub fn move_to(&self, entry: &str, files: bool) -> anyhow::Result<Moved> {
-        if self.is_running() {
-            bail!("the agent is working");
-        }
+        let _busy = self.occupy().map_err(anyhow::Error::msg)?;
         let mut moved = Moved::default();
         {
             let mut session = self.session();
@@ -834,15 +864,17 @@ impl Agent {
                 let old = session.current_path();
                 let new = session.path_to(leaf.as_deref());
                 let shared = old.iter().zip(&new).take_while(|(a, b)| a.id == b.id).count();
-                let mut undo = changes(&old[shared..]);
+                let mut undo = changes(old[shared..].iter().copied());
                 undo.reverse();
-                let result = self.inner.files.switch(&undo, &changes(&new[shared..]));
+                let redo = changes(new[shared..].iter().copied());
+                let result = self.inner.files.switch(&undo, &redo, &changes(session.entries()));
                 moved.restored = result.restored;
                 moved.skipped = result.skipped;
             }
             session.checkout(leaf.as_deref())?;
-            session.close_open_calls()?;
+            session.close_open_calls();
         }
+        self.inner.report_saving();
         self.inner.new_context_state();
         self.inner.emit(AgentEvent::Moved {
             restored: moved.restored.clone(),
@@ -853,25 +885,23 @@ impl Agent {
 
     /// Undoes the changes to files since an entry, and keeps the conversation.
     pub fn restore_files(&self, entry: &str) -> anyhow::Result<Moved> {
-        if self.is_running() {
-            bail!("the agent is working");
-        }
-        let undo = {
+        let _busy = self.occupy().map_err(anyhow::Error::msg)?;
+        let (undo, all) = {
             let session = self.session();
             let path = session.current_path();
             let at = path.iter().position(|other| other.id == entry);
-            let mut undo = changes(&path[at.context("that entry is on another branch")?..]);
+            let at = at.context("that entry is on another branch")?;
+            let mut undo = changes(path[at..].iter().copied());
             undo.reverse();
-            undo
+            (undo, changes(session.entries()))
         };
-        let result = self.inner.files.switch(&undo, &[]);
-        for change in undo.iter().filter(|change| result.restored.contains(&change.path)) {
-            self.inner.record(EntryKind::FileChange {
-                path: change.path.clone(),
-                before: change.after.clone(),
-                after: change.before.clone(),
-            });
-        }
+        let result = self.inner.files.switch(&undo, &[], &all);
+        let is_undone = |change: &&Change| !result.skipped.iter().any(|(at, _)| *at == change.path);
+        self.inner.record_all(undo.iter().filter(is_undone).map(|change| EntryKind::FileChange {
+            path: change.path.clone(),
+            before: change.after.clone(),
+            after: change.before.clone(),
+        }));
         if !result.restored.is_empty() {
             let names: Vec<String> =
                 result.restored.iter().map(|path| paths::display(path, &self.inner.cwd)).collect();
@@ -902,7 +932,7 @@ impl Agent {
                 }
                 None => session.leaf().map(str::to_owned),
             };
-            session.fork(dir.as_deref(), at.as_deref())?
+            session.fork(dir.as_deref(), at.as_deref())
         };
         self.replace_session(fork, "fork").await
     }
@@ -919,9 +949,7 @@ impl Agent {
 
     /// `source` is what hooks get to know about it.
     async fn replace_session(&self, session: Session, source: &str) -> anyhow::Result<()> {
-        if self.is_running() {
-            bail!("the agent is working");
-        }
+        let _busy = self.occupy().map_err(anyhow::Error::msg)?;
         if paths::real_path(&session.header.cwd) != self.inner.cwd {
             bail!("that session belongs to {}", session.header.cwd.display());
         }
@@ -937,12 +965,13 @@ impl Agent {
                 state.effort = effort.and_then(|effort| model.clamp_effort(effort));
                 state.model = Some(model);
             }
+            state.outputs.clear();
             state.notes.clear();
             state.more_context.clear();
             state.is_urgent = false;
             state.ended_jobs.clear();
         }
-        self.inner.open_session(source).await?;
+        self.inner.open_session(source).await;
         self.inner.emit(AgentEvent::Moved { restored: Vec::new(), skipped: Vec::new() });
         self.inner.model_changed();
         Ok(())
@@ -951,9 +980,7 @@ impl Agent {
     /// Looks for instructions, skills, commands, agent types and extensions again. Problems arrive
     /// as notices.
     pub async fn reload(&self) -> Result<(), String> {
-        if self.is_running() {
-            return Err("the agent is working".into());
-        }
+        let _busy = self.occupy()?;
         let shared = &self.inner.shared;
         let resources = Resources::load(&shared.home, &self.inner.cwd, shared.sources);
         for skill in &resources.skills {
@@ -1000,8 +1027,8 @@ fn slash_command(text: &str) -> Option<(&str, &str)> {
 }
 
 /// The file changes among some entries, in order.
-fn changes(entries: &[&crate::session::Entry]) -> Vec<Change> {
-    let changes = entries.iter().filter_map(|entry| match &entry.kind {
+fn changes<'a>(entries: impl IntoIterator<Item = &'a Entry>) -> Vec<Change> {
+    let changes = entries.into_iter().filter_map(|entry| match &entry.kind {
         EntryKind::FileChange { path, before, after } => {
             Some(Change { path: path.clone(), before: before.clone(), after: after.clone() })
         }
@@ -1029,7 +1056,7 @@ fn clean_up(home: &Home) {
     checkpoints::prune(&home.join("checkpoints"), 60 * DAY);
 }
 
-/// The text of the last reply.
+/// What an agent is made of.
 struct Parts {
     shared: Arc<Shared>,
     cwd: PathBuf,
@@ -1074,6 +1101,7 @@ impl Inner {
                     ..State::default()
                 }),
                 session: Mutex::new(parts.session),
+                save_failed: AtomicBool::new(false),
                 listeners: Mutex::default(),
                 children: Mutex::default(),
                 next_child: AtomicUsize::new(1),
@@ -1183,25 +1211,49 @@ impl Inner {
         }
     }
 
-    /// Adds an entry to the session and returns its id. A full disk must not end the conversation,
-    /// so a failure is only reported, and only once.
+    /// Adds an entry to the session and returns its id.
     fn record(&self, kind: EntryKind) -> String {
-        let (result, id) = {
-            let mut session = lock(&self.session);
-            let result = session.append(kind);
-            let id = session.entries().last().map(|entry| entry.id.clone()).unwrap_or_default();
-            (result, id)
-        };
-        if let Err(error) = result
-            && !std::mem::replace(&mut lock(&self.state).save_failed, true)
-        {
-            self.notice(Level::Error, format!("The session cannot be saved: {error:#}"));
-        }
+        let id = lock(&self.session).append(kind);
+        self.report_saving();
         id
+    }
+
+    /// Adds entries that only make sense together.
+    fn record_all(&self, kinds: impl IntoIterator<Item = EntryKind>) {
+        lock(&self.session).append_all(kinds);
+        self.report_saving();
     }
 
     fn record_message(&self, message: Message) -> String {
         self.record(EntryKind::Message { message })
+    }
+
+    /// A full disk must not end the conversation, so the user only hears that saving fails, and
+    /// later that it works again.
+    fn report_saving(&self) {
+        let problem = lock(&self.session).problem().map(str::to_owned);
+        let was_known = self.save_failed.swap(problem.is_some(), Ordering::Relaxed);
+        match problem {
+            Some(problem) if !was_known => self.notice(
+                Level::Error,
+                format!("The session cannot be saved: {problem}. The next step tries it again."),
+            ),
+            None if was_known => {
+                self.notice(Level::Info, "The session is saved again, and nothing is missing.");
+            }
+            _ => {}
+        }
+    }
+
+    /// Adds what the user's own commands printed to the conversation, once that has begun.
+    fn add_outputs(&self, state: &mut State) {
+        if state.outputs.is_empty() || lock(&self.session).context().prefix.is_none() {
+            return;
+        }
+        let messages = state.outputs.drain(..).map(|output| EntryKind::Message {
+            message: Message::User { content: output.content, origin: output.origin },
+        });
+        self.record_all(messages);
     }
 
     /// Forgets what only made sense in the previous context.
@@ -1210,17 +1262,18 @@ impl Inner {
     }
 
     /// Prepares a session that was just created or opened.
-    async fn open_session(self: &Arc<Self>, source: &str) -> anyhow::Result<()> {
+    async fn open_session(self: &Arc<Self>, source: &str) {
         let damaged = {
             let mut session = lock(&self.session);
-            session.close_open_calls()?;
-            self.files.track(&changes(&session.current_path()));
+            session.close_open_calls();
+            self.files.track(&changes(session.current_path()));
             let agents = session.entries().iter();
             let agents =
                 agents.filter(|entry| matches!(entry.kind, EntryKind::Agent { .. })).count();
             self.next_child.store(agents + 1, Ordering::Relaxed);
             session.damaged_lines
         };
+        self.report_saving();
         if damaged > 0 {
             self.notice(
                 Level::Warning,
@@ -1228,12 +1281,10 @@ impl Inner {
             );
         }
         self.new_context_state();
-        if self.kind.is_some() {
-            return Ok(());
+        if self.kind.is_none() {
+            self.report_missing_tools();
+            self.session_started(source).await;
         }
-        self.report_missing_tools();
-        self.session_started(source).await;
-        Ok(())
     }
 
     /// Tells `SessionStart` hooks how a context begins, and keeps what they have to say about it.
@@ -1281,6 +1332,9 @@ impl Inner {
         lock(&self.children).clear();
         let payload = Map::from_iter([("reason".to_owned(), reason.into())]);
         self.hook(Event::SessionEnd, reason, payload).await;
+        // The last chance for what could not be saved before.
+        lock(&self.session).save();
+        self.report_saving();
     }
 
     /// The agent that the user talks to.
@@ -1330,7 +1384,10 @@ impl Inner {
         let effort = lock(&self.state).effort;
         payload.extend(effort.map(|level| ("effort".to_owned(), json!({"level": level}))));
         let occasion = Occasion { event, subject, payload, is_meant, later: self.hear_later() };
+        let watch = self.files.watch();
         let mut outcome = self.shared.hooks.run(occasion).await;
+        drop(watch);
+        self.record_changes();
         for message in outcome.messages.drain(..) {
             self.notice(Level::Warning, message);
         }

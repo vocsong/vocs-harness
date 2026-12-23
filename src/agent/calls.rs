@@ -53,6 +53,15 @@ struct Ready {
 }
 
 impl Ready {
+    /// Whether it can change files that it does not name.
+    fn is_command(&self) -> bool {
+        match &self.access {
+            Access::Shell { .. } => !self.access.is_read_only(),
+            Access::External { read_only, .. } => !read_only,
+            _ => false,
+        }
+    }
+
     fn new(tool: Arc<dyn Tool>, call: ToolCall, cwd: &Path) -> Result<Self, String> {
         Ok(Self {
             name: tool.permission_name(&call.input),
@@ -247,9 +256,7 @@ impl Inner {
         } else {
             batch.outcome = batch.outcome.or(end);
         }
-        for change in self.files.take_changes() {
-            self.record_change(change);
-        }
+        self.record_changes();
         batch.results = results
             .into_iter()
             .zip(calls)
@@ -263,6 +270,13 @@ impl Inner {
             })
             .collect();
         batch
+    }
+
+    /// Adds what happened to files to the session.
+    pub(super) fn record_changes(&self) {
+        for change in self.files.take_changes() {
+            self.record_change(change);
+        }
     }
 
     fn record_change(&self, change: Change) {
@@ -490,11 +504,11 @@ impl Inner {
         });
         let cx = self.tool_context(&call.id, cancel);
         let started = Instant::now();
+        let watch = ready.is_command().then(|| self.files.watch());
         let mut output = ready.tool.run(call.input.clone(), &cx).await;
+        drop(watch);
         let took = started.elapsed();
-        for change in self.files.take_changes() {
-            self.record_change(change);
-        }
+        self.record_changes();
         let mut end = output.ends_run.then_some(Outcome::Declined);
         if let Some(reason) = self.after_tool(&ready, &mut output, &cx, took).await {
             end.get_or_insert(Outcome::Stopped { reason });
@@ -513,9 +527,13 @@ impl Inner {
         cx: &ToolContext,
         took: Duration,
     ) -> Option<String> {
+        // An extension could format what the agent wrote, just as a hook.
+        let watch = (!self.shared.extensions.list().is_empty()).then(|| self.files.watch());
         for interceptor in &self.shared.interceptors {
             interceptor.after_tool(&ready.call, output, cx).await;
         }
+        drop(watch);
+        self.record_changes();
         let event = if output.is_error { Event::PostToolUseFailure } else { Event::PostToolUse };
         let mut outcome = hooks::Outcome::default();
         if self.shared.hooks.has(event) {

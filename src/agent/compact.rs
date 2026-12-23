@@ -119,12 +119,9 @@ impl Inner {
         let result = self.summarize(trigger == "overflow", &wishes, cancel).await;
         let error = match result {
             Ok((summary, usage)) => {
-                self.record(EntryKind::Compaction {
-                    trigger: trigger.to_owned(),
-                    tokens_before,
-                    usage,
-                });
-                self.start_over(&summary, &messages, trigger).await;
+                let trigger = trigger.to_owned();
+                let compaction = EntryKind::Compaction { trigger, tokens_before, usage };
+                self.start_over(compaction, &summary, &messages).await;
                 None
             }
             Err(error) => Some(error),
@@ -189,12 +186,13 @@ impl Inner {
     }
 
     /// Opens a new context with the summary, and repeats what is still true.
-    async fn start_over(self: &Arc<Self>, summary: &str, old: &[Message], trigger: &str) {
+    async fn start_over(self: &Arc<Self>, compaction: EntryKind, summary: &str, old: &[Message]) {
         self.new_context_state();
         if self.kind.is_none() {
             self.session_started("compact").await;
         }
-        self.open_context().await;
+        let mut entries = self.context_start().await;
+        entries.extend(self.hook_context(&[]));
         let mut text = format!(
             "This conversation goes on from an earlier part that was summarized to make room.\n\n<summary>\n{summary}\n</summary>"
         );
@@ -208,10 +206,12 @@ impl Inner {
                 ellipsize(&last, MAX_LAST_PROMPT)
             ));
         }
-        if trigger != "manual" {
+        if !matches!(&compaction, EntryKind::Compaction { trigger, .. } if trigger == "manual") {
             text.push_str("\n\nGo on with the work where it stopped.");
         }
-        self.record_message(Message::user_from(Origin::Summary, text));
+        entries.push(EntryKind::Message { message: Message::user_from(Origin::Summary, text) });
+        // All of it at once: if the program ends before this, the old conversation is still there.
+        self.record_all(std::iter::once(compaction).chain(entries));
 
         let running: Vec<String> = self
             .jobs

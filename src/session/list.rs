@@ -166,12 +166,12 @@ mod tests {
         let mut ids = Vec::new();
         for prompt in ["first task", "second task"] {
             let mut session = Session::create(Some(&home.sessions_for(&cwd)), &cwd, None);
-            session.append_message(Message::user_from(Origin::Context, "facts")).unwrap();
-            session.append_message(Message::user(prompt)).unwrap();
+            session.append_message(Message::user_from(Origin::Context, "facts"));
+            session.append_message(Message::user(prompt));
             ids.push(session.id().to_owned());
         }
         let mut session = Session::open(&find(&home, &cwd, &ids[0]).unwrap()).unwrap();
-        session.append(EntryKind::Name { name: "renamed".into() }).unwrap();
+        session.append(EntryKind::Name { name: "renamed".into() });
         drop(session);
 
         let sessions = in_dir(&home.sessions_for(&cwd));

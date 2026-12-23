@@ -971,22 +971,14 @@ impl App {
     /// Puts messages that were not sent back into the field.
     fn put_back(&mut self, messages: &[UserInput]) {
         for message in messages.iter().rev() {
-            // The output of the user's own commands waits there, too.
-            if message.origin.is_human() {
-                let (text, images) = draft(&message.content);
-                self.editor.put_back(&text, images);
-            }
+            let (text, images) = draft(&message.content);
+            self.editor.put_back(&text, images);
         }
     }
 
     fn unqueue(&mut self) {
         if let Some(agent) = self.agent.clone() {
-            let (own, other): (Vec<_>, Vec<_>) =
-                agent.take_queue().into_iter().partition(|message| message.origin.is_human());
-            self.put_back(&own);
-            for message in other {
-                agent.send(message, When::Steer);
-            }
+            self.put_back(&agent.take_queue());
         }
     }
 

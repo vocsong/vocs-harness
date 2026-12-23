@@ -407,7 +407,7 @@ mod tests {
     #[test]
     fn a_page_shows_the_conversation() {
         let mut session = Session::create(None, Path::new("/work"), None);
-        let mut say = |message: Message| session.append_message(message).unwrap();
+        let mut say = |message: Message| session.append_message(message);
         say(Message::user_from(Origin::Context, "secret instructions"));
         let picture = Block::Image { source: ImageSource::base64("image/png", "QUJD") };
         let file = Block::text("<file path=\"a.txt\">\nalpha <1>\n</file>");

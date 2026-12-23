@@ -10,6 +10,7 @@ use std::{
     collections::HashMap,
     fs::{File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
+    ops::Range,
     path::{Path, PathBuf},
 };
 
@@ -156,8 +157,14 @@ pub struct Session {
     /// `None` keeps the session in memory only.
     path: Option<PathBuf>,
     file: Option<File>,
-    /// Entries wait here until there is a message, so that an unused session leaves no file.
-    pending: Vec<String>,
+    /// How many bytes and entries the file has for certain. The other entries come in with the next
+    /// attempt to save them.
+    saved_len: u64,
+    saved: usize,
+    /// The file ends in the middle of a line, after a crash.
+    is_cut_off: bool,
+    /// Why the last attempt to save failed.
+    problem: Option<String>,
     _lock: Option<Lock>,
     /// Lines that could not be read, for example after a crash.
     pub damaged_lines: usize,
@@ -209,21 +216,29 @@ impl Session {
                 timestamp.chars().take(19).map(|c| if c == ':' { '-' } else { c }).collect();
             dir.join(format!("{stamp}_{}.jsonl", &id[..12]))
         });
+        let header = Header {
+            kind: "session".into(),
+            version: VERSION,
+            id,
+            timestamp,
+            cwd: cwd.to_owned(),
+            parent,
+        };
+        Self::new(header, path)
+    }
+
+    fn new(header: Header, path: Option<PathBuf>) -> Self {
         Self {
-            header: Header {
-                kind: "session".into(),
-                version: VERSION,
-                id,
-                timestamp,
-                cwd: cwd.to_owned(),
-                parent,
-            },
+            header,
             entries: Vec::new(),
             index: HashMap::new(),
             leaf: None,
             path,
             file: None,
-            pending: Vec::new(),
+            saved_len: 0,
+            saved: 0,
+            is_cut_off: false,
+            problem: None,
             _lock: None,
             damaged_lines: 0,
         }
@@ -238,16 +253,11 @@ impl Session {
             .append(true)
             .open(path)
             .with_context(|| format!("cannot open {}", path.display()))?;
-        // A crash can leave half a line at the end. A newline keeps the next entry readable.
-        let len = file.seek(SeekFrom::End(0))?;
-        if len > 0 {
-            let mut last = [0];
-            file.seek(SeekFrom::Start(len - 1))?;
-            file.read_exact(&mut last)?;
-            if last[0] != b'\n' {
-                file.write_all(b"\n")?;
-            }
-        }
+        let mut last = [0];
+        session.saved_len = file.seek(SeekFrom::End(-1))? + 1;
+        file.read_exact(&mut last)?;
+        session.is_cut_off = last[0] != b'\n';
+        session.saved = session.entries.len();
         session.file = Some(file);
         session._lock = Some(lock);
         Ok(session)
@@ -267,17 +277,7 @@ impl Session {
         if header.version > VERSION {
             bail!("{} was written by a newer version (format {})", path.display(), header.version);
         }
-        let mut session = Self {
-            header,
-            entries: Vec::new(),
-            index: HashMap::new(),
-            leaf: None,
-            path: Some(path.to_owned()),
-            file: None,
-            pending: Vec::new(),
-            _lock: None,
-            damaged_lines: 0,
-        };
+        let mut session = Self::new(header, Some(path.to_owned()));
         for line in lines.filter(|line| !line.trim().is_empty()) {
             match serde_json::from_str::<Entry>(line) {
                 Ok(entry) => session.insert(entry),
@@ -320,56 +320,83 @@ impl Session {
         self.index.get(id).map(|&at| &self.entries[at])
     }
 
-    /// Adds an entry after the current leaf and returns its id.
-    pub fn append(&mut self, kind: EntryKind) -> anyhow::Result<String> {
-        let mut id = random_id(8);
-        while self.index.contains_key(&id) {
-            id = random_id(8);
-        }
-        let is_message = matches!(kind, EntryKind::Message { .. });
-        let entry = Entry { id: id.clone(), parent_id: self.leaf.clone(), timestamp: now(), kind };
-        let line = serde_json::to_string(&entry)?;
-        self.insert(entry);
-        self.save(line, is_message)?;
-        Ok(id)
+    /// Adds an entry after the current leaf and returns its id. The conversation goes on even if
+    /// it cannot be saved: [`problem`](Self::problem) tells why, and the next call tries it again.
+    pub fn append(&mut self, kind: EntryKind) -> String {
+        self.append_all([kind]).pop().expect("one entry has one id")
     }
 
-    fn save(&mut self, line: String, is_message: bool) -> anyhow::Result<()> {
-        let Some(path) = &self.path else {
-            return Ok(());
-        };
-        if self.file.is_none() {
-            self.pending.push(line);
-            if !is_message {
-                return Ok(());
+    /// Adds entries that only make sense together. They reach the file at once.
+    pub fn append_all(&mut self, kinds: impl IntoIterator<Item = EntryKind>) -> Vec<String> {
+        let mut ids = Vec::new();
+        for kind in kinds {
+            let mut id = random_id(8);
+            while self.index.contains_key(&id) {
+                id = random_id(8);
             }
-            if let Some(dir) = path.parent() {
-                std::fs::create_dir_all(dir)?;
-            }
-            self._lock = Some(Lock::take(path)?);
-            let mut file = OpenOptions::new()
-                .create_new(true)
-                .append(true)
-                .open(path)
-                .with_context(|| format!("cannot create {}", path.display()))?;
-            let mut text = serde_json::to_string(&self.header)?;
-            text.push('\n');
-            for line in self.pending.drain(..) {
-                text.push_str(&line);
-                text.push('\n');
-            }
-            file.write_all(text.as_bytes())?;
-            self.file = Some(file);
-            return Ok(());
+            ids.push(id.clone());
+            self.insert(Entry { id, parent_id: self.leaf.clone(), timestamp: now(), kind });
         }
-        let file = self.file.as_mut().expect("checked above");
-        // One write per line, so that a crash cannot interleave or split entries.
-        file.write_all(format!("{line}\n").as_bytes())
-            .with_context(|| format!("cannot write {}", path.display()))
+        self.save();
+        ids
     }
 
-    pub fn append_message(&mut self, message: Message) -> anyhow::Result<String> {
+    pub fn append_message(&mut self, message: Message) -> String {
         self.append(EntryKind::Message { message })
+    }
+
+    /// Why the last entries are not in the file.
+    pub fn problem(&self) -> Option<&str> {
+        self.problem.as_deref()
+    }
+
+    /// Writes what is not in the file yet. An unused session leaves no file.
+    pub fn save(&mut self) {
+        let is_message = |entry: &Entry| matches!(entry.kind, EntryKind::Message { .. });
+        let is_unused = self.file.is_none() && !self.entries.iter().any(is_message);
+        if self.path.is_none() || is_unused || self.saved == self.entries.len() {
+            return;
+        }
+        self.problem = self.write(self.saved..self.entries.len()).err().map(|e| format!("{e:#}"));
+    }
+
+    fn write(&mut self, entries: Range<usize>) -> anyhow::Result<()> {
+        let path = self.path.as_deref().context("the session has no file")?;
+        if self.file.is_none() {
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir)
+                    .with_context(|| format!("cannot create {}", dir.display()))?;
+            }
+            if self._lock.is_none() {
+                self._lock = Some(Lock::take(path)?);
+            }
+            let file = OpenOptions::new().create_new(true).append(true).open(path);
+            self.file = Some(file.with_context(|| format!("cannot create {}", path.display()))?);
+        }
+        let mut text = String::new();
+        if self.saved_len == 0 {
+            text = serde_json::to_string(&self.header)? + "\n";
+        } else if self.is_cut_off {
+            text.push('\n');
+        }
+        let end = entries.end;
+        for entry in &self.entries[entries] {
+            text += &serde_json::to_string(entry)?;
+            text.push('\n');
+        }
+        let cannot_write = || format!("cannot write {}", path.display());
+        if self.problem.is_some() {
+            // What the attempt before this one left there could end in the middle of a line.
+            let file = OpenOptions::new().write(true).open(path).with_context(cannot_write)?;
+            file.set_len(self.saved_len).with_context(cannot_write)?;
+        }
+        // One write, so that a crash cannot interleave or split entries.
+        let file = self.file.as_mut().context("the file is not open")?;
+        file.write_all(text.as_bytes()).with_context(cannot_write)?;
+        self.saved_len += text.len() as u64;
+        self.saved = end;
+        self.is_cut_off = false;
+        Ok(())
     }
 
     /// Moves the leaf, so that the next entry starts a new branch there. `None` is the very start.
@@ -380,7 +407,7 @@ impl Session {
             bail!("no entry {id} in this session");
         }
         if self.leaf.as_deref() != target {
-            self.append(EntryKind::Head { target: target.map(str::to_owned) })?;
+            self.append(EntryKind::Head { target: target.map(str::to_owned) });
         }
         Ok(())
     }
@@ -427,30 +454,29 @@ impl Session {
     }
 
     /// Copies the path to `at` into a new session.
-    pub fn fork(&self, dir: Option<&Path>, at: Option<&str>) -> anyhow::Result<Self> {
+    pub fn fork(&self, dir: Option<&Path>, at: Option<&str>) -> Self {
         let mut fork = Self::create(dir, &self.header.cwd, Some(self.header.id.clone()));
         for entry in self.path_to(at) {
-            let line = serde_json::to_string(entry)?;
             fork.insert(entry.clone());
-            fork.save(line, matches!(entry.kind, EntryKind::Message { .. }))?;
         }
-        Ok(fork)
+        fork.save();
+        fork
     }
 
     /// Answers tool calls that never got a result, for example after a crash. The API rejects a
     /// conversation with an open tool call.
-    pub fn close_open_calls(&mut self) -> anyhow::Result<usize> {
+    pub fn close_open_calls(&mut self) -> usize {
         let messages = self.context().messages;
         let Some(Message::Assistant(last)) = messages
             .iter()
             .rev()
             .find(|message| !matches!(message, Message::Note { .. } | Message::Effort { .. }))
         else {
-            return Ok(0);
+            return 0;
         };
         let calls = last.tool_calls();
         if calls.is_empty() {
-            return Ok(0);
+            return 0;
         }
         let results = calls
             .iter()
@@ -462,8 +488,8 @@ impl Session {
                 details: None,
             })
             .collect();
-        self.append_message(Message::ToolResults { results })?;
-        Ok(calls.len())
+        self.append_message(Message::ToolResults { results });
+        calls.len()
     }
 
     /// The name that the user gave the session.
@@ -576,9 +602,9 @@ mod tests {
     fn an_unused_session_leaves_no_file() {
         let dir = tempfile::tempdir().unwrap();
         let mut session = Session::create(Some(dir.path()), dir.path(), None);
-        session.append(EntryKind::Effort { level: Effort::High }).unwrap();
+        session.append(EntryKind::Effort { level: Effort::High });
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
-        session.append_message(Message::user("hi")).unwrap();
+        session.append_message(Message::user("hi"));
         let path = session.path().unwrap().to_owned();
         drop(session);
         let session = Session::open(&path).unwrap();
@@ -590,12 +616,12 @@ mod tests {
     fn branches_share_a_file_and_keep_their_own_path() {
         let dir = tempfile::tempdir().unwrap();
         let mut session = Session::create(Some(dir.path()), dir.path(), None);
-        session.append_message(Message::user("a")).unwrap();
-        let fork_point = session.append_message(assistant("b")).unwrap();
-        session.append_message(Message::user("c")).unwrap();
-        let old_leaf = session.append_message(assistant("d")).unwrap();
+        session.append_message(Message::user("a"));
+        let fork_point = session.append_message(assistant("b"));
+        session.append_message(Message::user("c"));
+        let old_leaf = session.append_message(assistant("d"));
         session.checkout(Some(&fork_point)).unwrap();
-        session.append_message(Message::user("e")).unwrap();
+        session.append_message(Message::user("e"));
         assert_eq!(texts(&session), ["a", "b", "e"]);
 
         let path = session.path().unwrap().to_owned();
@@ -612,30 +638,24 @@ mod tests {
     #[test]
     fn a_compaction_starts_a_fresh_context() {
         let mut session = Session::create(None, Path::new("/w"), None);
-        session
-            .append(EntryKind::Prefix(Prefix { system: "old".into(), ..Default::default() }))
-            .unwrap();
-        session.append_message(Message::user("a")).unwrap();
-        session
-            .append(EntryKind::Compaction {
-                trigger: "manual".into(),
-                tokens_before: 10,
-                usage: Usage::default(),
-            })
-            .unwrap();
+        session.append(EntryKind::Prefix(Prefix { system: "old".into(), ..Default::default() }));
+        session.append_message(Message::user("a"));
+        session.append(EntryKind::Compaction {
+            trigger: "manual".into(),
+            tokens_before: 10,
+            usage: Usage::default(),
+        });
         assert!(session.context().prefix.is_none());
-        session.append_message(Message::user_from(Origin::Summary, "summary")).unwrap();
+        session.append_message(Message::user_from(Origin::Summary, "summary"));
         assert_eq!(texts(&session), ["summary"]);
     }
 
     #[test]
     fn labels_and_names_do_not_move_the_leaf() {
         let mut session = Session::create(None, Path::new("/w"), None);
-        let id = session.append_message(Message::user("a")).unwrap();
-        session
-            .append(EntryKind::Label { target: id.clone(), label: Some("start".into()) })
-            .unwrap();
-        session.append(EntryKind::Name { name: "work".into() }).unwrap();
+        let id = session.append_message(Message::user("a"));
+        session.append(EntryKind::Label { target: id.clone(), label: Some("start".into()) });
+        session.append(EntryKind::Name { name: "work".into() });
         assert_eq!(session.leaf(), Some(id.as_str()));
         assert_eq!(session.name(), Some("work"));
         assert_eq!(session.labels()[id.as_str()], "start");
@@ -644,10 +664,10 @@ mod tests {
     #[test]
     fn open_calls_get_a_result_once() {
         let mut session = Session::create(None, Path::new("/w"), None);
-        session.append_message(Message::user("a")).unwrap();
-        session.append_message(calls(&["1", "2"])).unwrap();
-        assert_eq!(session.close_open_calls().unwrap(), 2);
-        assert_eq!(session.close_open_calls().unwrap(), 0);
+        session.append_message(Message::user("a"));
+        session.append_message(calls(&["1", "2"]));
+        assert_eq!(session.close_open_calls(), 2);
+        assert_eq!(session.close_open_calls(), 0);
         let Some(Message::ToolResults { results }) = session.context().messages.pop() else {
             panic!("no results");
         };
@@ -658,7 +678,7 @@ mod tests {
     fn survives_a_line_cut_off_by_a_crash() {
         let dir = tempfile::tempdir().unwrap();
         let mut session = Session::create(Some(dir.path()), dir.path(), None);
-        session.append_message(Message::user("a")).unwrap();
+        session.append_message(Message::user("a"));
         let path = session.path().unwrap().to_owned();
         drop(session);
         let mut file = OpenOptions::new().append(true).open(&path).unwrap();
@@ -666,16 +686,47 @@ mod tests {
         drop(file);
         let mut session = Session::open(&path).unwrap();
         assert_eq!(session.damaged_lines, 1);
-        session.append_message(assistant("b")).unwrap();
+        session.append_message(assistant("b"));
         drop(session);
         assert_eq!(texts(&Session::open(&path).unwrap()), ["a", "b"]);
+    }
+
+    #[test]
+    fn a_failed_save_is_made_up_for() {
+        let dir = tempfile::tempdir().unwrap();
+        // Something is in the way of the folder.
+        let folder = dir.path().join("sessions");
+        std::fs::write(&folder, "").unwrap();
+        let mut session = Session::create(Some(&folder), dir.path(), None);
+        session.append_message(Message::user("a"));
+        assert!(session.problem().unwrap().contains("cannot create"), "{:?}", session.problem());
+        std::fs::remove_file(&folder).unwrap();
+        session.append_message(assistant("b"));
+        assert_eq!(session.problem(), None);
+
+        // The disk is full for a while, and part of a line gets through.
+        let path = session.path().unwrap().to_owned();
+        let working = session.file.replace(File::open(&path).unwrap());
+        session.append_message(Message::user("c"));
+        session.append_message(assistant("d"));
+        assert!(session.problem().unwrap().contains("cannot write"), "{:?}", session.problem());
+        assert_eq!(texts(&session), ["a", "b", "c", "d"]);
+        let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(br#"{"id":"#).unwrap();
+        session.file = working;
+        session.append_message(Message::user("e"));
+        assert_eq!(session.problem(), None);
+        drop(session);
+        let session = Session::open(&path).unwrap();
+        assert_eq!(texts(&session), ["a", "b", "c", "d", "e"]);
+        assert_eq!((session.damaged_lines, session.entries().len()), (0, 5));
     }
 
     #[test]
     fn a_session_opens_only_once() {
         let dir = tempfile::tempdir().unwrap();
         let mut session = Session::create(Some(dir.path()), dir.path(), None);
-        session.append_message(Message::user("a")).unwrap();
+        session.append_message(Message::user("a"));
         let path = session.path().unwrap().to_owned();
         let error = Session::open(&path).unwrap_err().to_string();
         assert!(error.contains("another process"), "{error}");
@@ -688,9 +739,9 @@ mod tests {
     fn forks_copy_the_path() {
         let dir = tempfile::tempdir().unwrap();
         let mut session = Session::create(Some(dir.path()), dir.path(), None);
-        let first = session.append_message(Message::user("a")).unwrap();
-        session.append_message(assistant("b")).unwrap();
-        let fork = session.fork(Some(dir.path()), Some(&first)).unwrap();
+        let first = session.append_message(Message::user("a"));
+        session.append_message(assistant("b"));
+        let fork = session.fork(Some(dir.path()), Some(&first));
         assert_eq!(texts(&fork), ["a"]);
         assert_eq!(fork.header.parent.as_deref(), Some(session.id()));
         assert_ne!(fork.path(), session.path());

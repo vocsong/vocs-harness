@@ -70,9 +70,13 @@ impl Inner {
             let mut incoming = first;
             let outcome = loop {
                 let work = AssertUnwindSafe(inner.work(incoming, &cancel)).catch_unwind();
-                let outcome = work.await.unwrap_or_else(|_| Outcome::Failed {
+                let mut outcome = work.await.unwrap_or_else(|_| Outcome::Failed {
                     error: "internal error; the session is saved and can be resumed".into(),
                 });
+                if outcome == Outcome::Done && cancel.is_cancelled() {
+                    // It was done just then. Messages that wait must not be sent any more.
+                    outcome = Outcome::Aborted;
+                }
                 if outcome == Outcome::Aborted {
                     lock(&inner.state).notes.push(STOPPED.into());
                 }
@@ -91,6 +95,7 @@ impl Inner {
     /// Ends the run, or returns what to go on with.
     pub(super) fn finish(&self, outcome: Outcome) -> Option<Vec<UserInput>> {
         let mut state = lock(&self.state);
+        self.add_outputs(&mut state);
         if outcome == Outcome::Done {
             let steering: Vec<UserInput> = state.steering.drain(..).collect();
             let next = if steering.is_empty() {
@@ -118,6 +123,7 @@ impl Inner {
         cancel: &CancellationToken,
     ) -> Outcome {
         self.open_context().await;
+        self.add_outputs(&mut lock(&self.state));
         if !incoming.is_empty() {
             match self.admit_all(incoming).await {
                 Admitted::Sent => {}
@@ -257,7 +263,11 @@ impl Inner {
             if self.steer().await {
                 continue;
             }
-            let reasons = match self.stop_hook(stop_active).await {
+            let answer = tokio::select! {
+                answer = self.stop_hook(stop_active) => answer,
+                () = cancel.cancelled() => return Outcome::Aborted,
+            };
+            let reasons = match answer {
                 Ok(reasons) => reasons,
                 Err(reason) => return Outcome::Stopped { reason },
             };
@@ -279,34 +289,19 @@ impl Inner {
     }
 
     /// Makes sure that the context has its system prompt, tools and facts.
-    pub(super) async fn open_context(self: &Arc<Self>) {
+    async fn open_context(self: &Arc<Self>) {
         if self.kind.is_none() {
             self.shared.extensions.settle().await;
         }
         let context = lock(&self.session).context();
-        if context.prefix.is_some() {
-            self.add_start_context(&context.messages);
-            return;
-        }
-        let (model, effort) = (self.model(), lock(&self.state).effort);
-        let names = Some((model.provider.clone(), model.id.clone()));
-        if context.model != names {
-            self.record(EntryKind::Model {
-                provider: model.provider.clone(),
-                model: model.id.clone(),
-            });
-        }
-        if let Some(level) = effort.filter(|_| effort != context.effort) {
-            self.record(EntryKind::Effort { level });
-        }
+        let start = if context.prefix.is_none() { self.context_start().await } else { Vec::new() };
+        self.record_all(start.into_iter().chain(self.hook_context(&context.messages)));
+    }
+
+    /// What a new context begins with.
+    pub(super) async fn context_start(&self) -> Vec<EntryKind> {
         let tools = self.tools();
         let has = |tool: &str| tools.get(tool).is_some();
-        self.record(EntryKind::Prefix(Prefix {
-            system: self.system.clone(),
-            tools: tools.specs(),
-            web_search: self.shared.settings.web_search != Some(false) && has("web_fetch"),
-            effort,
-        }));
         let resources = lock(&self.shared.resources).clone();
         let mut more = self.shared.extensions.context();
         if let Some(mcp) = self.shared.mcp.as_ref().filter(|_| has("mcp")) {
@@ -326,22 +321,40 @@ impl Inner {
             more,
         };
         let text = prompt::context_message(&facts).await;
-        self.record_message(Message::user_from(Origin::Context, text));
-        self.add_start_context(&[]);
+
+        let context = lock(&self.session).context();
+        let (model, effort) = (self.model(), lock(&self.state).effort);
+        let (provider, model) = (model.provider.clone(), model.id.clone());
+        let mut start = Vec::new();
+        if context.model != Some((provider.clone(), model.clone())) {
+            start.push(EntryKind::Model { provider, model });
+        }
+        if let Some(level) = effort.filter(|_| effort != context.effort) {
+            start.push(EntryKind::Effort { level });
+        }
+        start.push(EntryKind::Prefix(Prefix {
+            system: self.system.clone(),
+            tools: tools.specs(),
+            web_search: self.shared.settings.web_search != Some(false) && has("web_fetch"),
+            effort,
+        }));
+        start.push(EntryKind::Message { message: Message::user_from(Origin::Context, text) });
+        start
     }
 
-    /// Adds what hooks said at the start of the session, unless the model has heard it before.
-    fn add_start_context(&self, known: &[Message]) {
-        let from_hooks = std::mem::take(&mut lock(&self.state).start_context);
-        for text in from_hooks {
-            let is_known = |message: &Message| {
+    /// What hooks said at the start of the session, unless the model has heard it before.
+    pub(super) fn hook_context(&self, known: &[Message]) -> Vec<EntryKind> {
+        let mut texts = std::mem::take(&mut lock(&self.state).start_context);
+        texts.retain(|text| {
+            !known.iter().any(|message| {
                 matches!(message, Message::User { origin: Origin::System, .. })
-                    && message.text() == text
-            };
-            if !known.iter().any(is_known) {
-                self.record_message(Message::user_from(Origin::System, text));
-            }
-        }
+                    && message.text() == *text
+            })
+        });
+        let messages = texts
+            .into_iter()
+            .map(|text| EntryKind::Message { message: Message::user_from(Origin::System, text) });
+        messages.collect()
     }
 
     /// Adds messages from the user. Returns whether at least one got through.
@@ -392,10 +405,7 @@ impl Inner {
         self.announce_model();
         let origin = input.origin;
         let entry = self.record_message(Message::User { content: content.clone(), origin });
-        // A command of the user has been shown while it ran.
-        if origin != Origin::Shell {
-            self.emit(AgentEvent::UserMessage { entry, origin, content });
-        }
+        self.emit(AgentEvent::UserMessage { entry, origin, content });
         for text in context {
             self.record_message(Message::user_from(Origin::System, text));
         }
@@ -423,6 +433,7 @@ impl Inner {
     async fn steer(self: &Arc<Self>) -> bool {
         let messages: Vec<UserInput> = {
             let mut state = lock(&self.state);
+            self.add_outputs(&mut state);
             let messages = state.steering.drain(..).collect();
             self.emit_queue(&state);
             messages
