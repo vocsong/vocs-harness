@@ -12,7 +12,7 @@ You need [Rust](https://rustup.rs) 1.94.1 or newer, and git. On Windows, install
 [Git for Windows](https://gitforwindows.org): the agent works with its bash.
 
 ```sh
-cargo install --path .
+cargo install --locked --path .
 ```
 
 That puts `vh` into `~/.cargo/bin`. Sign in to Claude, and start it in a project:

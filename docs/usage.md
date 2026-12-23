@@ -116,7 +116,7 @@ see [Compaction](models.md#compaction).
 | Ctrl+W, Alt+Backspace, Ctrl+Backspace; Alt+D, Alt+Delete, Ctrl+Delete | `deleteWordBack`, `deleteWord` | delete a word |
 | Ctrl+U; Ctrl+K | `deleteToStart`, `deleteToEnd` | delete to the start or end of the line |
 | Ctrl+Y; Alt+Y | `yank`, `yankOlder` | insert what was deleted last; then: what was deleted before that |
-| Ctrl+-, on Windows also Ctrl+Z | `undo` | undo |
+| Ctrl+-; on Windows also Ctrl+Z, elsewhere also Ctrl+/, Ctrl+_ and Ctrl+7 | `undo` | undo |
 
 The names are for the settings. A key, several, or none:
 
