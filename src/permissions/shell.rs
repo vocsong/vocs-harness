@@ -31,6 +31,8 @@ pub struct Command {
     pub piped: bool,
     /// It uses a variable that this line sets, so its words can be anything.
     pub rigged: bool,
+    /// The variables that it uses, also behind `<<<`.
+    pub variables: Vec<String>,
 }
 
 /// How a command follows on the one before it.
@@ -652,6 +654,7 @@ impl<'a> Parser<'a> {
         let assigns = std::mem::take(&mut self.assigns);
         self.has_word = false;
         self.depth = 0;
+        self.command.variables.extend(word.variables.iter().cloned());
         if let Some(redirect) = self.redirect.take() {
             // The file behind `>` can come from braces and patterns as well.
             word.open |= word.braces || word.pattern;

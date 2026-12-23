@@ -116,6 +116,7 @@ such files out, and tell it so.
 asks. It also asks if
 
 - its words are only known when it runs, as in `cat $FILE`,
+- it could show a variable whose name sounds like a secret, as in `echo $API_KEY`,
 - it sets a variable that could change which program runs, or what that does,
 - a pattern could stand for an option, as in `sort *` in a folder with a file called `-o`,
 - it follows links, as `grep -R`, `find -L` and `diff -r` do, and one of them leads out of the project,

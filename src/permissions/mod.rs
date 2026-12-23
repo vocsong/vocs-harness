@@ -526,6 +526,9 @@ impl Engine {
         if is_unclear && !reads.versions.is_empty() {
             return Some("can start another program than it says".into());
         }
+        if let Some(name) = &reads.secret {
+            return Some(format!("can show ${name}, which could be a secret"));
+        }
         let mut dirs = folders.known.iter().flat_map(|folder| folder.ancestors());
         let file =
             dirs.find_map(|dir| reads.versions.iter().find(|name| dir.join(name).exists()))?;
@@ -946,6 +949,9 @@ mod tests {
         assert!(asks(&f.shell("cargo test")));
         assert!(asks(&f.shell("cat ../secret")));
         assert!(asks(&f.shell("cat $SECRET_FILE")));
+        assert_eq!(f.shell("echo $HOME"), Decision::Allow);
+        let Decision::Ask(ask) = f.shell("echo $OPENAI_API_KEY") else { panic!("it is shown") };
+        assert_eq!(ask.reason, "can show $OPENAI_API_KEY, which could be a secret");
         assert!(asks(&f.shell("ls > out.txt")));
         assert!(asks(&f.engine.check("web_fetch", &Access::Fetch { host: "x.org".into() })));
         assert_eq!(f.engine.check("ask_user", &Access::None), Decision::Allow);

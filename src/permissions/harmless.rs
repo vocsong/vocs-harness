@@ -23,6 +23,8 @@ pub struct Reads {
     pub follows_links: bool,
     /// If the project has one of these files, it starts another version of the program.
     pub versions: &'static [&'static str],
+    /// A variable that it can show, if that probably is a secret.
+    pub secret: Option<String>,
 }
 
 /// What the arguments of a program are, apart from its options.
@@ -537,7 +539,48 @@ pub fn check(command: &Command) -> Option<Reads> {
     let mut could_be_options = args.iter().take_while(|word| &***word != "--");
     reads.takes_options = !PRINTERS.contains(&&**program)
         && could_be_options.any(|word| word.pattern && word.starts_with(['*', '?', '[']));
+    reads.secret = secret(program, args, &command);
     Some(reads)
+}
+
+/// A variable that a command can show and whose name sounds like a secret. In an error, a command
+/// also shows what it only wanted to use.
+fn secret(program: &str, args: &[Word], command: &Command) -> Option<String> {
+    let mut names: Vec<&String> = match program {
+        // These only say whether there is one.
+        "test" | "[" => args
+            .iter()
+            .enumerate()
+            .filter(|(at, _)| *at == 0 || !matches!(&*args[at - 1], "-n" | "-z"))
+            .flat_map(|(_, word)| &word.variables)
+            .collect(),
+        _ => command.variables.iter().collect(),
+    };
+    if program == "printenv" {
+        names.extend(args.iter().map(|word| &word.text));
+    }
+    names.into_iter().find(|name| sounds_secret(name)).cloned()
+}
+
+fn sounds_secret(name: &str) -> bool {
+    const ANYWHERE: &[&str] = &[
+        "ACCESS_KEY",
+        "APIKEY",
+        "API_KEY",
+        "CREDENTIAL",
+        "PASSPHRASE",
+        "PASSW",
+        "SECRET",
+        "TOKEN",
+    ];
+    const AT_THE_END: &[&str] = &["AUTH", "COOKIE", "DSN", "KEY", "KEYS", "PASS", "PAT", "_PWD"];
+    let name = name.to_ascii_uppercase();
+    let ends_with = |end: &str| {
+        name.strip_suffix(end).is_some_and(|before| {
+            before.is_empty() || before.ends_with('_') || end.starts_with('_')
+        })
+    };
+    ANYWHERE.iter().any(|word| name.contains(word)) || AT_THE_END.iter().any(|end| ends_with(end))
 }
 
 /// Whether there are harmless ways to use the program, so that others are worth a closer look.
@@ -567,6 +610,15 @@ impl Reads {
     }
 }
 
+/// What an option got that is no file.
+#[derive(Debug, Clone, Copy)]
+struct Text<'a> {
+    option: &'a str,
+    /// The word that it is in.
+    word: &'a Word,
+    text: &'a str,
+}
+
 /// The arguments of a command, by what they are.
 #[derive(Debug, Default)]
 struct Args<'a> {
@@ -575,7 +627,7 @@ struct Args<'a> {
     /// Files behind options, and the words that they are in.
     files: Vec<(&'a Word, &'a str)>,
     /// Other values of options.
-    texts: Vec<(&'a Word, &'a str)>,
+    texts: Vec<Text<'a>>,
     /// The options as they are listed.
     options: Vec<&'a str>,
     /// One of the operands starts with a variable, so it could also be an option.
@@ -663,7 +715,8 @@ impl<'a> Args<'a> {
                     continue;
                 }
                 '?' => {
-                    self.texts.extend(value.take().map(|value| (word, value)));
+                    let text = value.take().map(|text| Text { option: name, word, text });
+                    self.texts.extend(text);
                     continue;
                 }
                 sign => sign == '@',
@@ -682,7 +735,7 @@ impl<'a> Args<'a> {
             if is_file {
                 self.files.push((word, value));
             } else {
-                self.texts.push((word, value));
+                self.texts.push(Text { option: name, word, text: value });
             }
         }
         // What is left belongs to an option that takes none.
@@ -755,7 +808,7 @@ fn listed(program: &str, args: &[Word]) -> Option<Reads> {
     let is_fine = match program {
         "command" => args.has(&["v", "V"]),
         "hostname" => args.operands.is_empty(),
-        "printenv" => !args.operands.is_empty(),
+        "printenv" => !args.operands.is_empty() && args.operands.iter().all(|word| word.is_fixed()),
         // Without a `+`, it sets the clock.
         "date" => {
             args.operands.len() <= 1 && args.operands.iter().all(|word| word.starts_with('+'))
@@ -778,11 +831,31 @@ fn listed(program: &str, args: &[Word]) -> Option<Reads> {
     Some(reads)
 }
 
-/// The variables of all processes can have secrets. In the old style, without a dash, `e` prints
-/// them, and a format can name them.
+/// The variables of all processes can have secrets. A format can name them, and in the old style,
+/// without a dash, `e` prints them. The `ps` of Linux reads a line again in that style if anything
+/// on it does not make sense otherwise. So `-e` for all processes may only stand with options that
+/// always fit: `-ex` prints the variables, and so does `-u lee` if there is no such user.
 fn ps_is_harmless(args: &Args) -> bool {
     let is_format =
         |word: &Word, text: &str| word.is_fixed() && !text.to_ascii_lowercase().contains("env");
+    if !args.texts.iter().all(|value| is_format(value.word, value.text)) {
+        return false;
+    }
+    let (formats, names): (Vec<&Text>, Vec<&Text>) =
+        args.texts.iter().partition(|value| matches!(value.option, "o" | "O" | "--format"));
+    if args.has(&["e"]) {
+        let fitting = if formats.is_empty() { "AacdeFfHjLlwy" } else { "AadeHLowy" };
+        let fits = |option: &&str| option.starts_with("--") || fitting.contains(*option);
+        return args.operands.is_empty() && args.options.iter().all(fits);
+    }
+    // `node` is no such name, because its `o` ends in an error first.
+    let is_old_e = |text: &str| {
+        let flags = text.trim_start_matches(|c: char| "aACcfghHjlLmnrsSTuvVwWxXZ".contains(c));
+        flags.starts_with('e')
+    };
+    if names.iter().any(|value| !value.option.starts_with("--") && is_old_e(value.text)) {
+        return false;
+    }
     let mut operands = args.operands.iter();
     while let Some(word) = operands.next() {
         let is_old = word.chars().all(|c| c.is_ascii_digit() || "acfgjlmrSTuvwxXo".contains(c));
@@ -792,7 +865,7 @@ fn ps_is_harmless(args: &Args) -> bool {
             return false;
         }
     }
-    args.texts.iter().all(|(word, text)| is_format(word, text))
+    true
 }
 
 /// A filter can load more files, and it can print all variables.
@@ -872,11 +945,11 @@ fn sed(args: &[Word]) -> Option<Reads> {
     let options = "-Enrsz -e= --expression= --help --null-data --quiet --regexp-extended --separate \
                    --silent --version";
     let args = Args::sort(args, SCRIPT, &[options], Style::Letters)?;
-    let first = args.operands.first().map(|word| (*word, &***word));
+    let first = args.operands.first().map(|word| Text { option: "", word, text: word });
     let scripts = if args.texts.is_empty() { first.as_slice() } else { &args.texts };
-    let is_fine = scripts
-        .iter()
-        .all(|(word, script)| word.is_fixed() && script.split([';', '\n']).all(sed_only_prints));
+    let is_fine = scripts.iter().all(|script| {
+        script.word.is_fixed() && script.text.split([';', '\n']).all(sed_only_prints)
+    });
     args.reads(SCRIPT).filter(|_| is_fine)
 }
 
@@ -1016,6 +1089,7 @@ mod tests {
             "wc -l *.md",
             "sort -t, -k2,2n a | uniq -c | sort -rn",
             "sort *.txt",
+            "sort -u a",
             "cut -d: -f1 a",
             "diff -u a b",
             "diff -r --brief a b",
@@ -1050,6 +1124,10 @@ mod tests {
             "date +%Y; date -u +%s; date -d yesterday +%F",
             "ps aux",
             "ps -ef",
+            "ps -efww --forest",
+            "ps -eo pid,etime,args --sort=-etime",
+            "ps -axo pid,command",
+            "ps -u root -o pid,etime; ps -C node; ps -f -p 1,2",
             "ps -o pid,args -p 1",
             "timeout 5 ls",
             "time -p ls",
@@ -1071,9 +1149,37 @@ mod tests {
     }
 
     #[test]
+    fn notices_secrets_in_variables() {
+        let secret = |text: &str| all(text).unwrap().into_iter().find_map(|reads| reads.secret);
+        for (text, name) in [
+            ("echo $OPENAI_API_KEY", "OPENAI_API_KEY"),
+            ("echo \"key: ${ANTHROPIC_API_KEY}\" | head -c 9", "ANTHROPIC_API_KEY"),
+            ("printf '%s' \"$GITHUB_TOKEN\"", "GITHUB_TOKEN"),
+            ("printenv PATH AWS_SECRET_ACCESS_KEY", "AWS_SECRET_ACCESS_KEY"),
+            ("cat <<< \"$PGPASSWORD\"", "PGPASSWORD"),
+            ("[ \"$MYSQL_PWD\" -gt 1 ]", "MYSQL_PWD"),
+            ("ls -la; grep -c x a || echo $npm_config__authToken", "npm_config__authToken"),
+            ("git log --author=\"$DEPLOY_KEY\"", "DEPLOY_KEY"),
+            ("timeout 5 echo $SENTRY_DSN", "SENTRY_DSN"),
+        ] {
+            assert_eq!(secret(text).as_deref(), Some(name), "{text}");
+        }
+        for text in [
+            "echo $HOME $PWD $OLDPWD ${USER} $PATH",
+            "[ -n \"$OPENAI_API_KEY\" ] && echo yes",
+            "test -z \"$GITHUB_TOKEN\" || echo no",
+            "echo '$OPENAI_API_KEY' $KEYBOARD $GIT_AUTHOR_NAME $SSH_AUTH_SOCK $COMPASS",
+            "printenv HOME",
+        ] {
+            assert_eq!(secret(text), None, "{text}");
+        }
+    }
+
+    #[test]
     fn looking_at_a_repository_is_harmless() {
         for text in [
             "git status --short --branch",
+            "git log --oneline -5",
             "git --no-pager log --oneline -5",
             "git log -SFOO --oneline --graph --all --since=yesterday",
             "git log --format='%h %s' -n 3 -- src",
@@ -1084,6 +1190,8 @@ mod tests {
             "git diff --cached --name-only -U0 -M",
             "git show HEAD:src/a.rs",
             "git show --stat stash@{0}",
+            "git stash show stash@{0} 2>/dev/null; git stash list",
+            "git diff --text",
             "git blame -L 1,20 a.rs",
             "git branch",
             "git branch -a -vv",
@@ -1183,9 +1291,22 @@ mod tests {
             "hostname evil",
             "hostname -F x",
             "ps auxe",
+            "ps aux -e",
             "ps aux -E",
+            "ps -axe",
+            "ps -auxe",
+            "ps -e -x",
+            "ps -e x",
+            "ps -efo pid",
+            "ps -ef -o pid",
+            "ps -e -u x",
+            "ps -u lee",
+            "ps -glee -f",
+            "ps -g oenviron",
             "ps -o environ",
             "printenv",
+            "printenv $X",
+            "printenv *",
             "command ls",
             "sed -i s/a/b/ x",
             "sed s/a/b/ x",
