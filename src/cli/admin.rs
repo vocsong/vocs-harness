@@ -377,12 +377,10 @@ pub fn doctor() -> anyhow::Result<u8> {
     );
     let query = settings.model.as_deref().unwrap_or(DEFAULT_MODEL);
     match registry.resolve(query) {
-        Ok((model, _)) if registry.is_ready(&model.provider) => {
-            line(true, "model", format!("{} ({})", model.full_name(), model.name));
-        }
-        Ok((model, _)) => {
-            line(false, "model", format!("{} has no credentials", model.full_name()));
-        }
+        Ok((model, _)) => match registry.missing(&model.provider) {
+            None => line(true, "model", format!("{} ({})", model.full_name(), model.name)),
+            Some(missing) => line(false, "model", format!("{}. {missing}", model.full_name())),
+        },
         Err(error) => line(false, "model", error),
     }
 

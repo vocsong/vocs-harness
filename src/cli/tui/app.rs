@@ -41,7 +41,6 @@ use crate::{
     git,
     paths::{self, Home},
     permissions::Mode,
-    provider::anthropic::LOGIN_HELP,
     types::{Block, ImageSource, Origin},
     util::{first_line, plural},
 };
@@ -539,14 +538,8 @@ impl App {
             lines.push(Line::new(tidy(&parts.join(" · ")), DIM));
         }
         self.transcript.lines(lines);
-        if !agent.registry().is_ready(&model.provider) {
-            let help = if model.provider == "anthropic" {
-                LOGIN_HELP.to_owned()
-            } else {
-                "`vh doctor` shows which providers have some.".to_owned()
-            };
-            let text = format!("There are no credentials for {}. {help}", model.provider);
-            self.begin.notes.push((Level::Warning, text));
+        if let Some(missing) = agent.registry().missing(&model.provider) {
+            self.begin.notes.push((Level::Warning, missing));
         }
     }
 
@@ -739,11 +732,13 @@ impl App {
         let Some(popup) = self.popup.take() else { return };
         let mut text = popup.current().text.clone();
         let is_file = popup.kind == complete::Kind::File;
+        // Then there is nothing to complete.
+        let is_whole = self.editor.text()[popup.range.clone()] == *text.trim_end();
         if popup.kind == complete::Kind::Command && !runs {
             text.push(' ');
         }
         self.editor.replace(popup.range, &text);
-        if runs && !is_file {
+        if runs && (is_whole || !is_file) {
             self.enter(When::Steer);
         } else {
             self.complete();

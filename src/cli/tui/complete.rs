@@ -7,7 +7,7 @@ use std::{
 };
 
 use super::text::{ACCENT, DIM, Line, PLAIN, tidy, width as width_of};
-use crate::paths;
+use crate::{paths, provider::catalog::ends_with_words};
 
 /// How many entries are visible at once, and how many there can be.
 const ROWS: usize = 8;
@@ -132,10 +132,12 @@ fn rank_name(name: &str, query: &str) -> Option<u8> {
         || name.split(['-', '_', ':', '.', '/']).skip(1).any(|word| word.starts_with(query));
     match () {
         () if name == query => Some(0),
-        () if name.starts_with(query) => Some(1),
-        () if starts_a_word() => Some(2),
-        () if name.contains(query) => Some(3),
-        () if is_part(name, query) => Some(4),
+        // `claude-opus-5` in `anthropic/claude-opus-5` is more than in `anthropic/claude-opus-5-6`.
+        () if ends_with_words(name, query) => Some(1),
+        () if name.starts_with(query) => Some(2),
+        () if starts_a_word() => Some(3),
+        () if name.contains(query) => Some(4),
+        () if is_part(name, query) => Some(5),
         () => None,
     }
 }
@@ -154,9 +156,12 @@ pub fn argument(text: &str, cursor: usize, values: Vec<Item>) -> Option<Popup> {
         .iter()
         .enumerate()
         .filter_map(|(index, item)| {
+            let detail = item.detail.to_lowercase();
             let rank = rank_name(&item.label.to_lowercase(), &query);
-            let mentioned = item.detail.to_lowercase().contains(query.as_str());
-            rank.or(mentioned.then_some(9)).map(|rank| (rank, index))
+            let is_other_name = !query.is_empty() && detail == query;
+            let mentioned = detail.contains(query.as_str()).then_some(9);
+            let rank = if is_other_name { Some(0) } else { rank.or(mentioned) };
+            rank.map(|rank| (rank, index))
         })
         .collect();
     found.sort_unstable();
@@ -390,6 +395,20 @@ mod tests {
         let popup = argument("/model op", 9, values()).unwrap();
         assert_eq!((popup.range.clone(), popup.items.len()), (7..9, 1));
         assert_eq!(names(argument("/model ", 7, values())).len(), 2);
+        // A whole name stays what it is.
+        let versions = || {
+            let item = |id: &str, name: &str| Item::new(format!("anthropic/claude-{id}"), name);
+            vec![item("opus-5-6", "Claude Opus 5.6"), item("opus-5", "Claude Opus 5")]
+        };
+        for query in ["claude-opus-5", "opus-5", "Claude Opus 5", "anthropic/claude-opus-5"] {
+            let text = format!("/model {query}");
+            let popup = argument(&text, text.len(), versions()).unwrap();
+            assert_eq!(popup.current().text, "anthropic/claude-opus-5", "{query}");
+        }
+        assert_eq!(
+            argument("/model opus", 11, versions()).unwrap().current().text,
+            "anthropic/claude-opus-5-6"
+        );
         assert!(argument("/model", 6, values()).is_none());
         assert!(argument("/model zz", 9, values()).is_none());
     }

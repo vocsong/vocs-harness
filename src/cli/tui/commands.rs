@@ -116,10 +116,6 @@ impl App {
             "keys" => self.show_keys(),
             "model" if arguments.is_empty() => self.pick_model(),
             "model" => match agent.set_model(arguments) {
-                Ok(model) if !agent.registry().is_ready(&model.provider) => {
-                    let text = format!("{} has no credentials, so it cannot answer.", model.name);
-                    self.note(Level::Warning, text);
-                }
                 Ok(model) => self.note(Level::Info, format!("The model is {}.", model.name)),
                 Err(error) => self.note(Level::Error, sentence(&error)),
             },
@@ -167,7 +163,15 @@ impl App {
             "rewind" => self.pick_prompt(),
             "tree" => self.pick_entry(),
             "fork" => {
-                let old = agent.session().id().to_owned();
+                let old = {
+                    let session = agent.session();
+                    let is_kept = session.path().is_some() && !session.prompts().is_empty();
+                    is_kept.then(|| session.id().to_owned())
+                };
+                let Some(old) = old else {
+                    // There would be no way back to the original.
+                    return self.note(Level::Info, "There is no saved conversation to copy.");
+                };
                 let agent = agent.clone();
                 let work = async move { agent.fork(None).await };
                 self.spawn("Copying the session", true, work, move |app, result| {

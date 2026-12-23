@@ -18,7 +18,7 @@ use crate::{
     provider::{Delta, ErrorKind, ProviderError, Request, StreamEvent, stream_with_retries},
     session::{EntryKind, Prefix},
     types::{self, AssistantMessage, Block, Message, Origin, StopReason, ToolCall},
-    util::{ellipsize, lock},
+    util::{ellipsize, first_line, lock},
 };
 
 const PLAN_ON: &str = "Plan mode is on. Look around and think, but change nothing: edits, and commands that could change something, are refused. Work out what to do and how you will check it.";
@@ -295,7 +295,10 @@ impl Inner {
             }
             stop_blocks += 1;
             stop_active = true;
-            let text = format!("A hook wants you to go on: {}", reasons.join("\n"));
+            let reasons = reasons.join("\n");
+            let shown = first_line(&reasons, 300);
+            self.notice(Level::Info, format!("A hook wants the agent to go on: {shown}"));
+            let text = format!("A hook wants you to go on: {reasons}");
             self.record_message(Message::user_from(Origin::System, text));
         }
     }

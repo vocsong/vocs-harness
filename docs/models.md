@@ -42,13 +42,13 @@ take:
 | `claude-sonnet-5-5` | an exact model |
 | `openai/gpt-5.5` | a model of a certain provider, also one that is not in the list |
 | `sonnet:high` | any of these with an [effort](#effort) |
-| `gemini` | part of a name. If it fits several models, you see which ones |
+| `gpt-5.5-pro`, `gemini` | an id or a part of a name, if it fits one model only. Otherwise you see which ones it fits |
 
 `vh models` lists the models that you can use, `vh models gpt` also those of providers without a key.
 Prices and limits come with `vh`; the cost that it shows is calculated with them.
 
-You can switch at any time. The conversation goes on, and the next request sends it to the new model
-in full, because a prompt cache belongs to one model.
+You can switch at any time, to every model whose provider has credentials. The conversation goes on,
+and the next request sends it to the new model in full, because a prompt cache belongs to one model.
 
 > [!NOTE]
 > Claude Opus 5.6 and Claude Fable 5.2 are only available to organizations that let Anthropic keep

@@ -399,14 +399,12 @@ impl Catalog {
         if let Some((provider, id)) = name.split_once('/')
             && is_provider(provider)
         {
-            let model = self
-                .find(provider, id)
-                .or_else(|| self.newest_claude(provider, id))
-                .or_else(|| self.search(id, |model| model.provider == provider).ok())
-                .unwrap_or_else(|| self.get(provider, id));
-            return Ok((model, effort));
+            // It can be a model that is not in the list.
+            let model = self.find(provider, id).or_else(|| self.newest_claude(provider, id));
+            return Ok((model.unwrap_or_else(|| self.get(provider, id)), effort));
         }
-        let mut same_id: Vec<_> = self.models.iter().filter(|model| model.id == name).collect();
+        let mut same_id: Vec<_> =
+            self.models.iter().filter(|model| model.id.eq_ignore_ascii_case(name)).collect();
         same_id.sort_by_key(|model| !is_ready(&model.provider));
         if let Some(model) = same_id.first() {
             return Ok(((*model).clone(), effort));
@@ -417,44 +415,64 @@ impl Catalog {
         if name.starts_with("claude-") {
             return Ok((self.get("anthropic", name), effort));
         }
-        self.search(name, |model| is_ready(&model.provider))
-            .or_else(|_| self.search(name, |_| true))
-            .map(|model| (model, effort))
-    }
-
-    /// `opus` means the newest one, which is listed first.
-    fn newest_claude(&self, provider: &str, name: &str) -> Option<Arc<Model>> {
-        let start = format!("claude-{}", name.to_lowercase());
-        self.models
-            .iter()
-            .filter(|model| model.provider == provider && !name.is_empty())
-            .find(|model| model.id.starts_with(&start))
-            .cloned()
-    }
-
-    fn search(&self, text: &str, include: impl Fn(&Model) -> bool) -> Result<Arc<Model>, String> {
-        let text = text.to_lowercase();
-        let mut found: Vec<&Arc<Model>> = self
-            .models
-            .iter()
-            .filter(|model| include(model))
-            .filter(|model| {
-                model.id.to_lowercase().contains(&text) || model.name.to_lowercase().contains(&text)
-            })
-            .collect();
-        // The closest match has the least text around what was typed.
-        found.sort_by_key(|model| model.id.len());
+        let mut found = self.search(name, |model| is_ready(&model.provider));
+        if found.is_empty() {
+            found = self.search(name, |_| true);
+        }
         match found.as_slice() {
-            [] => Err(format!("no model matches \"{text}\"; `vh models` lists them")),
-            [model] => Ok((*model).clone()),
-            [model, next, ..] if model.id.len() < next.id.len() => Ok((*model).clone()),
+            [] => Err(format!("no model matches \"{name}\"; `vh models` lists them")),
+            [model] => Ok(((*model).clone(), effort)),
             several => {
-                let names: Vec<String> =
-                    several.iter().take(5).map(|model| model.full_name()).collect();
-                Err(format!("\"{text}\" matches several models: {}", names.join(", ")))
+                const SHOWN: usize = 5;
+                let names = several.iter().take(SHOWN).map(|model| model.full_name());
+                let mut names = names.collect::<Vec<_>>().join(", ");
+                if several.len() > SHOWN {
+                    names.push_str(&format!(" and {} more", several.len() - SHOWN));
+                }
+                Err(format!("\"{name}\" fits several models: {names}"))
             }
         }
     }
+
+    /// `opus` means the newest one, which is listed first. `opus-5` is a model of its own.
+    fn newest_claude(&self, provider: &str, name: &str) -> Option<Arc<Model>> {
+        let name = name.to_lowercase();
+        // `claude-opus` is no model, but `claude-opus-7` can be one that is not in the list.
+        let family = name.strip_prefix("claude-").filter(|rest| !rest.contains(char::is_numeric));
+        let start = format!("claude-{}", family.unwrap_or(&name));
+        let mut own = self.models.iter().filter(|model| model.provider == provider);
+        let is_newest = |model: &&Arc<Model>| {
+            model.id.strip_prefix(&start).is_some_and(|rest| rest.starts_with('-'))
+        };
+        own.clone().find(|model| model.id == start).or_else(|| own.find(is_newest)).cloned()
+    }
+
+    /// The models whose names have a certain part. If it is the end of some, only those are meant.
+    fn search(&self, part: &str, include: impl Fn(&Model) -> bool) -> Vec<&Arc<Model>> {
+        let part = part.to_lowercase();
+        let mut found: Vec<(bool, &Arc<Model>)> = self
+            .models
+            .iter()
+            .filter(|model| include(model))
+            .filter_map(|model| {
+                let (id, name) = (model.id.to_lowercase(), model.name.to_lowercase());
+                let is_whole = name == part || ends_with_words(&id, &part);
+                (is_whole || id.contains(&part) || name.contains(&part))
+                    .then_some((is_whole, model))
+            })
+            .collect();
+        if found.iter().any(|(is_whole, _)| *is_whole) {
+            found.retain(|(is_whole, _)| *is_whole);
+        }
+        found.sort_by_key(|(_, model)| model.id.len());
+        found.into_iter().map(|(_, model)| model).collect()
+    }
+}
+
+/// Whether `end` is the end of a name, without beginning in the middle of a word.
+pub fn ends_with_words(name: &str, end: &str) -> bool {
+    let start = name.strip_suffix(end).filter(|_| !end.is_empty());
+    start.is_some_and(|start| !start.ends_with(char::is_alphanumeric))
 }
 
 #[cfg(test)]
@@ -481,15 +499,38 @@ mod tests {
         assert_eq!(name("haiku"), "anthropic/claude-haiku-5-5");
         assert_eq!(name("fable"), "anthropic/claude-fable-5-2");
         assert_eq!(name("opus-4-8"), "anthropic/claude-opus-4-8");
+        assert_eq!(name("opus-4"), "anthropic/claude-opus-4-8");
+        assert_eq!(name("opus-5"), "anthropic/claude-opus-5");
+        assert_eq!(name("Claude Opus 5"), "anthropic/claude-opus-5");
+        assert_eq!(name("claude-opus"), "anthropic/claude-opus-5-6");
+        assert_eq!(name("claude-opus-5"), "anthropic/claude-opus-5");
         assert_eq!(name("claude-opus-9"), "anthropic/claude-opus-9");
         assert_eq!(name("anthropic/sonnet"), "anthropic/claude-sonnet-5-6");
         assert_eq!(name("openai/gpt-5.5"), "openai/gpt-5.5");
         assert_eq!(name("gpt-5.5"), "openai/gpt-5.5");
+        assert_eq!(name("GPT-5.5"), "openai/gpt-5.5");
         assert_eq!(name("ollama/llama3:8b"), "ollama/llama3:8b");
         assert_eq!(name("openrouter/new/thing"), "openrouter/new/thing");
         assert_eq!(resolve("opus:high").unwrap().1, Some(Effort::High));
         assert!(resolve("nothing-like-this").is_err());
         assert!(resolve("").is_err());
+    }
+
+    #[test]
+    fn a_name_that_fits_several_models_stands_for_none() {
+        let error = resolve("gpt").unwrap_err();
+        assert!(error.starts_with("\"gpt\" fits several models: openai/gpt-"), "{error}");
+        assert!(error.contains(" and ") && error.ends_with(" more"), "{error}");
+        // Only the models of a provider with credentials count, if there are any.
+        let error = resolve("son").unwrap_err();
+        assert!(error.contains("anthropic/claude-sonnet-5-6, "), "{error}");
+        assert!(!error.contains("openrouter"), "{error}");
+        // Nobody can know whether this is a part of a name, or a model that is new.
+        assert_eq!(resolve("openai/gpt").unwrap().0, "openai/gpt");
+
+        assert!(ends_with_words("gpt-5-mini", "mini") && ends_with_words("mini", "mini"));
+        assert!(ends_with_words("claude-opus-5", "opus-5"));
+        assert!(!ends_with_words("gemini", "mini") && !ends_with_words("gpt-5.5", ""));
     }
 
     #[test]

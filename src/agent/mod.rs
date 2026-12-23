@@ -586,7 +586,11 @@ impl Agent {
 
     /// Switches to another model, given as `provider/model:effort` or a part of it.
     pub fn set_model(&self, query: &str) -> Result<Arc<Model>, String> {
-        let (model, effort) = self.inner.shared.registry.resolve(query)?;
+        let registry = &self.inner.shared.registry;
+        let (model, effort) = registry.resolve(query)?;
+        if let Some(missing) = registry.missing(&model.provider) {
+            return Err(format!("{} cannot answer. {missing}", model.name));
+        }
         {
             let mut state = lock(&self.inner.state);
             let effort = effort.or(state.effort).or(model.default_effort);
@@ -1405,6 +1409,10 @@ impl Inner {
             }
             for message in outcome.messages {
                 agent.notice(Level::Warning, message);
+            }
+            if let Some(reason) = &outcome.block {
+                let shown = first_line(reason, 300);
+                agent.notice(Level::Info, format!("A hook has news for the agent: {shown}"));
             }
             let mut state = lock(&agent.state);
             state.more_context.extend(outcome.context);

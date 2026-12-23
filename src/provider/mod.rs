@@ -192,6 +192,14 @@ pub async fn stream_with_retries(
                 let wait = format_duration(wait);
                 error.message.push_str(&format!(" The provider asks to wait {wait}."));
             }
+            if error.kind == ErrorKind::NotFound {
+                let Model { provider, .. } = &*request.model;
+                let hint = format!(
+                    " (asked for {}; `vh models {provider}` lists the models that vh knows)",
+                    request.model.full_name()
+                );
+                error.message.push_str(&hint);
+            }
             return Err(error);
         };
         attempt += 1;
@@ -404,6 +412,20 @@ impl Registry {
             Some(endpoint) => endpoint.is_ready(),
             None => false,
         }
+    }
+
+    /// What a provider lacks and how to get it, or nothing if it is ready.
+    pub fn missing(&self, name: &str) -> Option<String> {
+        if self.is_ready(name) {
+            return None;
+        }
+        let help = match self.endpoints.get(name).map(|endpoint| endpoint.key_env) {
+            _ if name == "anthropic" => anthropic::LOGIN_HELP.to_owned(),
+            Some(Some(variable)) => format!("Set {variable}."),
+            Some(None) => format!("The setting `providers.{name}.apiKey` is empty."),
+            None => "The settings do not describe it.".to_owned(),
+        };
+        Some(format!("There are no credentials for {name}. {help}"))
     }
 
     pub fn resolve(&self, query: &str) -> Result<(Arc<Model>, Option<Effort>), String> {

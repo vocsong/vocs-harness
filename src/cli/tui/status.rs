@@ -97,14 +97,18 @@ impl Activity {
             Doing::Calling { name, json } => (arriving(name, json, cwd), PLAIN),
             Doing::Searching => ("Searching the web".to_owned(), PLAIN),
             Doing::Summarizing => ("Summarizing the conversation".to_owned(), PLAIN),
-            Doing::Retrying { until, attempt, max, error } => {
+            Doing::Retrying { until, attempt, max, .. } => {
                 let wait = until.saturating_duration_since(Instant::now());
                 let wait = clock(wait + Duration::from_millis(999));
-                let error = error.trim_end_matches('.');
-                (format!("{error}. Trying again in {wait} ({attempt} of {max})"), WARNING)
+                (format!("Trying again in {wait} ({attempt} of {max})"), WARNING)
             }
         };
-        pulse(self.began, &text, style, key)
+        let mut line = pulse(self.began, &text, style, key);
+        if let Doing::Retrying { error, .. } = &self.doing {
+            // At the end, because it can be longer than the line.
+            line.push(format!(" · {error}"), DIM);
+        }
+        line
     }
 }
 
@@ -216,7 +220,8 @@ mod tests {
             error: "The API is overloaded.\nmore".into(),
         };
         let shown = text(&[retry]);
-        assert!(shown.contains("The API is overloaded. Trying again in 3s (2 of 10)"), "{shown}");
+        let end = "Trying again in 3s (2 of 10)… 0s · esc to stop · The API is overloaded.";
+        assert!(shown.ends_with(end), "{shown}");
         let start = |id: &str| AgentEvent::ToolStart {
             id: id.into(),
             name: "bash".into(),

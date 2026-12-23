@@ -284,6 +284,21 @@ async fn a_project_has_to_be_trusted_first() {
 }
 
 #[tokio::test]
+async fn the_model_is_the_one_that_was_written() {
+    let world = World::new([]).await;
+    let vh = start(&world, &[]).await;
+    vh.send("/fork").await;
+    vh.wait_for("There is no saved conversation to copy.").await;
+    // Newer ones begin like this, too, and are offered.
+    vh.send("/model claude-opus-5").await;
+    vh.wait_for("The model is Claude Opus 5.\n").await;
+    vh.send("/model openai/gpt-5.5").await;
+    vh.wait_for("There are no credentials for openai. Set OPENAI_API_KEY.").await;
+    let screen = vh.screen();
+    assert!(screen.contains("(shift+tab) · Claude Opus 5 medium"), "it stays:\n{screen}");
+}
+
+#[tokio::test]
 async fn pasted_text_and_shell_commands_are_not_sent_by_accident() {
     let world = World::new([Reply::text("I see.")]).await;
     let vh = start(&world, &[]).await;

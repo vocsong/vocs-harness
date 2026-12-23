@@ -66,7 +66,11 @@ async fn claude_code_hooks_can_block_and_add() {
         }),
     );
     let agent = world.free_agent().await;
+    let mut events = agent.subscribe();
     assert_eq!(agent.prompt("clean up").await, Outcome::Done);
+    let is_told = "A hook wants the agent to go on: run the tests";
+    until(&mut events, |event| matches!(event, AgentEvent::Notice { text, .. } if text == is_told))
+        .await;
     assert!(world.api.calls()[0].transcript().contains("It is Monday."));
     assert!(world.input(1).contains("A hook blocked this call: No deleting here"));
     assert!(world.input(2).contains("A hook wants you to go on: run the tests"));
@@ -335,6 +339,9 @@ async fn a_hook_in_the_background_can_wake_the_agent() {
     world.write("go", "");
     until(&mut events, |event| matches!(event, AgentEvent::RunEnd { .. })).await;
     // Nobody types anything: what the hook found starts the next run.
+    let is_told = "A hook has news for the agent: the build is broken";
+    until(&mut events, |event| matches!(event, AgentEvent::Notice { text, .. } if text == is_told))
+        .await;
     until(&mut events, |event| matches!(event, AgentEvent::RunEnd { .. })).await;
     assert_eq!(answer(&agent), "I will fix it.");
     let heard = || world.api.calls().last().unwrap().transcript();
