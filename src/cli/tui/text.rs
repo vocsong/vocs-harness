@@ -115,9 +115,24 @@ pub struct Line {
     pub whole: bool,
 }
 
+/// The narrowest line that a text is broken into, and the widest thing that has to fit there.
+const NARROW: usize = 4;
+
+/// The characters as the user sees them, with their widths. In some scripts, one of them can
+/// consist of any number of letters. Terminals show those next to each other, so they are apart
+/// here, too.
+fn clusters(text: &str) -> impl Iterator<Item = (&str, usize)> {
+    text.graphemes(true).flat_map(|cluster| {
+        let fits = cluster.width() <= NARROW;
+        let letters = cluster.split_inclusive(|_| true).filter(move |_| !fits);
+        let parts = fits.then_some(cluster).into_iter().chain(letters);
+        parts.map(|part| (part, part.width()))
+    })
+}
+
 /// How many columns a text takes.
 pub fn width(text: &str) -> usize {
-    text.graphemes(true).map(UnicodeWidthStr::width).sum()
+    clusters(text).map(|(_, width)| width).sum()
 }
 
 /// Makes text from outside safe to show: no escape sequences, and tabs as spaces.
@@ -219,11 +234,7 @@ impl Line {
 
     fn cells(&self) -> impl Iterator<Item = Cell<'_>> {
         self.spans.iter().flat_map(|span| {
-            span.text.graphemes(true).map(|text| Cell {
-                text,
-                width: UnicodeWidthStr::width(text),
-                style: span.style,
-            })
+            clusters(&span.text).map(|(text, width)| Cell { text, width, style: span.style })
         })
     }
 
@@ -266,7 +277,7 @@ impl Line {
 
     /// Breaks the line between words. All lines after the first begin with `indent`.
     pub fn wrap(&self, max: usize, indent: &Self) -> Vec<Self> {
-        let room = max.saturating_sub(indent.width()).max(4);
+        let room = max.saturating_sub(indent.width()).max(NARROW);
         let mut lines: Vec<Self> = Vec::new();
         let mut row: Vec<Cell<'_>> = Vec::new();
         let mut used = 0;
@@ -290,7 +301,7 @@ impl Line {
                 stop = Some(row.len());
             }
             // The word that moves to the next line can be too long for that one, too.
-            while used + cell.width > if lines.is_empty() { max.max(4) } else { room } {
+            while used + cell.width > if lines.is_empty() { max.max(NARROW) } else { room } {
                 if cell.is_space() {
                     break;
                 }
@@ -381,6 +392,22 @@ mod tests {
         assert_eq!(texts(&Line::from("日本語").split(5)), ["日本", "語"]);
         assert_eq!(Line::from("日本語").cut(5).text(), "日本…");
         assert_eq!(Line::from("short").cut(5).text(), "short");
+    }
+
+    #[test]
+    fn letters_that_belong_together_can_be_wider_than_the_line() {
+        // One character of 60 letters, as far as Unicode is concerned.
+        let text = "\u{1100}".repeat(60);
+        assert_eq!(text.graphemes(true).count(), 1);
+        assert_eq!(width(&text), 120);
+        for max in [1, 5, 80] {
+            let rows = Line::from(text.as_str()).wrap(max, &Line::default());
+            assert_eq!(texts(&rows).concat(), text);
+            assert!(rows.iter().all(|row| row.width() <= max.max(NARROW)));
+            let rows = Line::from(text.as_str()).split(max);
+            assert_eq!(texts(&rows).concat(), text);
+        }
+        assert_eq!(width("\u{1112}\u{1161}\u{11ab}"), 2);
     }
 
     #[test]
