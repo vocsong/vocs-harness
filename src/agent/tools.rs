@@ -232,7 +232,7 @@ impl Inner {
             extra_dirs: self.extra_dirs.clone(),
             frontend: self.frontend.clone(),
             engine: self.engine.child(kind.read_only),
-            logs: self.logs.clone(),
+            logs: lock(&self.logs).clone(),
             session,
             system: format!("{}\n\n{SUBAGENT_RULES}", kind.prompt),
             max_turns: None,
@@ -327,7 +327,8 @@ impl Inner {
         self.record(EntryKind::Spend { source: format!("subagent {id}"), usage });
         self.emit_usage();
 
-        let answer = shorten(last_reply(&child.session()).trim(), &self.logs, "answer");
+        let logs = lock(&self.logs).clone();
+        let answer = shorten(last_reply(&child.session()).trim(), &logs, "answer");
         let problem = match outcome {
             Outcome::Done => None,
             Outcome::Aborted => Some("The user stopped it before it was finished.".to_owned()),

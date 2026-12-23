@@ -90,7 +90,7 @@ This example shows every setting. None of them is needed.
 | `fallbacks` | let another Claude model answer when the first one declines; see [Refusals](models.md#refusals) | on |
 | `webSearch` | let Claude search the web with Anthropic's own tool, which is billed by Anthropic | on |
 | `maxRetries` | how often a request is repeated when the provider is overloaded or cannot be reached | 8 |
-| `shell` | the bash to use, if `vh` does not find it. PowerShell works as well | bash; on Windows Git Bash, else PowerShell |
+| `shell` | the bash to use, if `vh` does not find it. PowerShell, zsh and others that know `-c` work as well, but with them [every command asks](permissions.md#commands) | bash; on Windows Git Bash, else PowerShell |
 | `tools` | the [tools](customizing.md#tools) to offer: names, `default` or `minimal` | all |
 | `env` | environment variables for commands | |
 | `compat.claude` | read skills, commands, agent types and CLAUDE.md from `.claude` folders | on |

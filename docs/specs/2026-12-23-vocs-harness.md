@@ -17,8 +17,9 @@ native binary called `vh`.
    bytes. Current Claude models reject edited histories, and prompt caching depends on it too.
 3. **The system prompt holds no per-session facts.** Folder, date, git branch, instruction files and
    skill lists go in one context message at the start of a context.
-4. **Compaction starts a fresh context** from one summary. No turns are kept verbatim.
-5. **Providers.** Anthropic through the official `anthropic` SDK, pinned to `=0.4.0`. It handles
+4. **Compaction starts a fresh context** from one summary. Only the last message of the user is kept
+   as it is, so that a task that is under way does not get lost.
+5. **Providers.** Anthropic through the official `anthropic` SDK, pinned to `=0.5.0`. It handles
    credentials (including `ant auth login`), transport and errors; the request body is built here so
    that history is replayed exactly. Everything else goes through one OpenAI-compatible provider that
    speaks Chat Completions and, for OpenAI and xAI, the Responses API, because their newer models
@@ -46,10 +47,13 @@ native binary called `vh`.
     where they are, so it can answer questions about itself and set itself up. Tests compare the pages
     with the code: every setting, command, key, option and event has to be described.
 17. **A harmless command is one that is understood.** The check follows `cd` through a line, knows
-    what the shell makes of words, and asks when it cannot tell which file or program is meant.
+    what the shell makes of words, and asks when it cannot tell which file or program is meant. What is
+    harmless is listed, down to the single option: a forgotten entry costs a question, not a file.
+    Rules that forbid something work the other way round and apply in doubt.
 18. **Git settings need trust, too.** A repository can name programs that run on `git status`. The
-    harness reads those settings without git, and neither it nor a harmless command runs git there
-    until the user agrees. Instruction files of such a project cannot include files from outside.
+    harness reads those settings without git, also those of submodules, and neither it nor a harmless
+    command runs git there until the user agrees, for the project or with a rule `Git(folder)` for that
+    repository. Instruction files of such a project cannot include files from outside.
 
 ## Behaviour
 

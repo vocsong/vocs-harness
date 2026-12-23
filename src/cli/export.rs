@@ -23,7 +23,7 @@ use super::{
 use crate::{
     agent::{self, AgentEvent},
     paths::{self, Home},
-    session::{EntryKind, Session, list},
+    session::{EntryKind, Session, list, short_id},
     tools::text_arg,
     types::{Block, ImageSource, Message, ResultContent, ToolResult},
     util::{first_line, format_tokens, plural},
@@ -64,7 +64,7 @@ pub fn write(
     to: Option<&Path>,
     cwd: &Path,
 ) -> anyhow::Result<PathBuf> {
-    let name = PathBuf::from(format!("vh-session-{}.html", session.short_id()));
+    let name = PathBuf::from(format!("vh-session-{}.html", short_id(session.id())));
     let path = paths::resolve(cwd, &to.unwrap_or(&name).to_string_lossy());
     std::fs::write(&path, page(session, events))
         .with_context(|| format!("cannot write {}", path.display()))?;

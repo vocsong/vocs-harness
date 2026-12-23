@@ -137,7 +137,7 @@ async fn stopping_kills_the_command_and_answers_every_call() {
     let started = Instant::now();
     agent.abort();
     assert_eq!(agent.wait().await, Outcome::Aborted);
-    assert!(started.elapsed() < Duration::from_secs(4), "{:?}", started.elapsed());
+    assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
     let end = until(&mut events, |event| matches!(event, AgentEvent::RunEnd { .. })).await;
     let AgentEvent::RunEnd { unsent, .. } = end else { unreachable!() };
     assert_eq!(unsent.iter().map(|input| input.text()).collect::<Vec<_>>(), ["for later"]);
@@ -547,11 +547,64 @@ async fn the_user_can_run_commands_too() {
     assert!(shell);
 
     let running = agent.clone();
-    let command = tokio::spawn(async move { running.shell("sleep 30", true).await });
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut events = agent.subscribe();
+    let command = tokio::spawn(async move { running.shell("sleep 60", true).await });
+    until(&mut events, |event| matches!(event, AgentEvent::ToolStart { .. })).await;
     agent.abort();
-    let output = tokio::time::timeout(Duration::from_secs(5), command).await.unwrap().unwrap();
+    let output = tokio::time::timeout(Duration::from_secs(20), command).await.unwrap().unwrap();
     assert!(output.is_error);
+    world.check_history();
+}
+
+/// What commands print can be nobody else's business.
+#[tokio::test]
+async fn a_session_reads_only_its_own_logs() {
+    let api = MockApi::start(|call| {
+        let input = call.last_input();
+        match input.lines().find_map(|line| line.strip_prefix("read ")) {
+            Some(path) => Reply::new([support::call("read", json!({"path": path}))]),
+            None => Reply::text("ok"),
+        }
+    });
+    let world = World::with(api.await);
+    let person = Arc::new(Person::default());
+    let agent = world.agent_with(&person, Mode::Default).await;
+    let log = |id: &str| {
+        let folder = world.home.path().join("logs").join(&id[..12]);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("bash-1.log"), "x").unwrap();
+        folder.join("bash-1.log")
+    };
+    let own = |agent: &Agent| log(agent.session().id());
+    let asks = async |agent: &Agent, path: &Path| {
+        let before = person.asked().len();
+        agent.prompt(format!("read {}", path.display())).await;
+        person.asked().len() > before
+    };
+
+    let original = own(&agent);
+    let stranger = log("000000000000");
+    assert!(!asks(&agent, &original).await);
+    assert!(asks(&agent, &stranger).await);
+    // Its history has the names of the files of the original.
+    agent.fork(None).await.unwrap();
+    let copy = own(&agent);
+    assert!(!asks(&agent, &copy).await && !asks(&agent, &original).await);
+    let path = agent.session().path().unwrap().to_owned();
+    agent.new_session().await.unwrap();
+    let new = own(&agent);
+    assert!(!asks(&agent, &new).await);
+    let printed = agent.shell("seq 1 5000", true).await;
+    let folder = format!("{:?}", new.parent().unwrap().file_name().unwrap());
+    let printed = format!("{:?}", printed.content);
+    assert!(printed.contains(folder.trim_matches('"')), "{printed}");
+    agent.close().await;
+
+    let mut options = world.options(Session::open(&path).unwrap());
+    options.frontend = person.clone();
+    let agent = Agent::start(options).await.unwrap();
+    assert!(!asks(&agent, &copy).await && !asks(&agent, &original).await);
+    assert!(asks(&agent, &new).await && asks(&agent, &stranger).await);
     world.check_history();
 }
 

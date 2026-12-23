@@ -51,7 +51,7 @@ use crate::{
         Registry, RetryPolicy,
         catalog::{DEFAULT_MODEL, Model},
     },
-    session::{EntryKind, Session, is_prompt},
+    session::{EntryKind, Session, is_prompt, short_id},
     tools::{
         Tool, ToolBox, ToolContext,
         jobs::{Job, Jobs},
@@ -191,7 +191,8 @@ pub(crate) struct Inner {
     tools: Mutex<Arc<ToolBox>>,
     files: Arc<Files>,
     jobs: Arc<Jobs>,
-    logs: PathBuf,
+    /// Where long output goes. Every session has a folder of its own.
+    logs: Mutex<PathBuf>,
     session: Mutex<Session>,
     state: Mutex<State>,
     listeners: Mutex<Vec<mpsc::UnboundedSender<AgentEvent>>>,
@@ -344,7 +345,6 @@ impl Agent {
         let mode = options.mode.or(old_mode).or(settings.permission_mode).unwrap_or_default();
 
         let engine = Engine::new(base, &extra_dirs, rules, mode, trusted);
-        let logs = options.home.join("logs").join(options.session.short_id());
         let sources = Sources {
             claude: settings.compat.claude != Some(false),
             instructions: !options.no_instructions,
@@ -352,7 +352,7 @@ impl Agent {
         };
         let resources = Resources::load(&options.home, &cwd, sources);
         warnings.extend(resources.warnings.iter().cloned());
-        engine.add_readable(&options.home.join("logs"));
+        let logs = open_logs(&options.home, &options.session, &engine);
         engine.add_readable(&docs::folder(&options.home));
         for skill in &resources.skills {
             engine.add_readable(skill.path.parent().unwrap_or(&skill.path));
@@ -910,6 +910,7 @@ impl Agent {
             bail!("that session belongs to {}", session.header.cwd.display());
         }
         self.inner.end_session(if source == "clear" { "clear" } else { "resume" }).await;
+        *lock(&self.inner.logs) = open_logs(self.home(), &session, &self.inner.engine);
         let context = session.context();
         *self.session() = session;
         {
@@ -993,6 +994,18 @@ fn changes(entries: &[&crate::session::Entry]) -> Vec<Change> {
     changes.collect()
 }
 
+/// The folder for the long output of a session. The agent may read what is there, and also what the
+/// session refers to if it is a copy of another one.
+fn open_logs(home: &Home, session: &Session, engine: &Engine) -> PathBuf {
+    let folder = |id: &str| home.join("logs").join(short_id(id));
+    if let Some(original) = &session.header.parent {
+        engine.add_readable(&folder(original));
+    }
+    let own = folder(session.id());
+    engine.add_readable(&own);
+    own
+}
+
 /// Deletes logs and old file versions that are no longer useful.
 fn clean_up(home: &Home) {
     const DAY: Duration = Duration::from_secs(24 * 60 * 60);
@@ -1065,7 +1078,7 @@ impl Inner {
                 wanted_tools: parts.wanted_tools,
                 excluded_tools: parts.excluded_tools,
                 tools: Mutex::default(),
-                logs: parts.logs,
+                logs: Mutex::new(parts.logs),
                 system: parts.system,
                 max_turns: parts.max_turns,
                 kind: parts.kind,
@@ -1382,10 +1395,10 @@ impl Inner {
             cwd: self.cwd.clone(),
             shell: self.shared.shell.clone(),
             env: self.shared.env.clone(),
-            logs: self.logs.clone(),
+            logs: lock(&self.logs).clone(),
             images: self.model().images,
             files: self.files.clone(),
-            hidden: Arc::new(move |path| hidden.engine.forbids_reading(path)),
+            hidden: Arc::new(move |path, root| hidden.engine.hides(path, root)),
             jobs: self.jobs.clone(),
             cancel: cancel.clone(),
             progress: Arc::new(move |text| {

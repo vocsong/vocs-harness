@@ -5,8 +5,6 @@ use std::{
     path::{Component, Path, PathBuf, Prefix},
 };
 
-use globset::GlobBuilder;
-
 /// The folder with the user's settings, sessions and extensions.
 #[derive(Debug, Clone)]
 pub struct Home(pub PathBuf);
@@ -55,11 +53,14 @@ pub fn encode_path(path: &Path) -> String {
     name.to_owned()
 }
 
-/// Resolves a path that a model, a user or a shell wrote.
+/// More files than this for one pattern are not looked at.
+const MAX_MATCHES: usize = 1000;
+
+/// Resolves a path that a model or a user wrote.
 ///
-/// Expands `~`, drops a leading `@`, and on Windows also accepts Git Bash paths such as `/c/dir`.
+/// Expands `~`, and on Windows also accepts Git Bash paths such as `/c/dir`.
 pub fn resolve(cwd: &Path, path: &str) -> PathBuf {
-    normalize(&cwd.join(expand(path)))
+    normalize(&cwd.join(expand(path.trim())))
 }
 
 /// Whether the folder that a path is used in decides where it leads.
@@ -67,66 +68,199 @@ pub fn is_relative(path: &str) -> bool {
     !expand(path).has_root()
 }
 
+/// Whether only the shell knows where a path leads. On Windows, bash has folders of its own, such as
+/// `/etc` and `/proc`.
+pub fn is_only_for_shells(path: &str) -> bool {
+    cfg!(windows) && path.starts_with('/') && !path.starts_with("//") && from_msys(path).is_none()
+}
+
+/// Where a path in a command can lead.
+#[derive(Debug, Default, PartialEq)]
+pub struct Targets {
+    pub paths: Vec<PathBuf>,
+    /// There are more than these.
+    pub is_cut: bool,
+}
+
 /// Everywhere that a path in a command can lead: usually one place. But `link/..` is another folder
 /// for the system than for a shell, which only looks at the names, and `*` stands for many files.
-pub fn targets(dir: &Path, path: &str) -> Vec<PathBuf> {
+/// Other computers than that of `home` are not contacted.
+pub fn targets(dir: &Path, path: &str, home: &Path) -> Targets {
     let full = dir.join(expand(path));
-    let mut found = vec![normalize(&full)];
-    if is_foreign(&full, dir) {
+    let mut found = Targets { paths: vec![normalize(&full)], is_cut: false };
+    if is_foreign(&full, home) {
         return found;
     }
     if full.components().any(|part| part == Component::ParentDir) {
         let mut place = PathBuf::new();
         for part in full.components() {
-            match part {
-                Component::ParentDir => {
-                    place = real_path(&place);
-                    place.pop();
-                }
-                part => place.push(part),
-            }
+            step(&mut place, part);
         }
-        found.push(place);
+        if !found.paths.contains(&place) {
+            found.paths.push(place);
+        }
     }
     if path.contains(['*', '?', '[']) {
-        let matches: Vec<PathBuf> = found.iter().flat_map(|path| expand_pattern(path)).collect();
-        found.extend(matches);
+        expand_pattern(&full, &mut found);
     }
-    found.dedup();
     found
 }
 
-/// The files that match a path with `*`, `?` or `[…]` in it, as a shell sees it. Not more than a
-/// thousand.
-fn expand_pattern(path: &Path) -> Vec<PathBuf> {
-    let mut found = vec![PathBuf::new()];
+/// Goes on to the next part of a path, the way the system does: `..` is the folder above the one
+/// that a link leads to.
+fn step(place: &mut PathBuf, part: Component) {
+    if part == Component::ParentDir {
+        *place = real_path(place);
+        place.pop();
+    } else {
+        place.push(part);
+    }
+}
+
+/// Adds the files that match a path with `*`, `?` or `[…]` in it, as a shell sees it.
+fn expand_pattern(path: &Path, found: &mut Targets) {
+    let mut places = vec![PathBuf::new()];
     for part in path.components() {
         let name = part.as_os_str().to_string_lossy();
-        let is_pattern = matches!(part, Component::Normal(_)) && name.contains(['*', '?', '[']);
-        let glob = GlobBuilder::new(&name).case_insensitive(cfg!(windows)).build();
-        let Some(glob) = glob.ok().filter(|_| is_pattern).map(|glob| glob.compile_matcher()) else {
-            found.iter_mut().for_each(|path| path.push(part));
+        if !matches!(part, Component::Normal(_)) || !name.contains(['*', '?', '[']) {
+            places.iter_mut().for_each(|place| step(place, part));
             continue;
-        };
-        found = found
-            .iter()
-            .flat_map(|dir| std::fs::read_dir(dir).into_iter().flatten().flatten())
-            .filter(|entry| {
+        }
+        let mut next = Vec::new();
+        for place in &places {
+            // Patterns leave hidden files out, unless they start with a dot themselves. Then they can
+            // even stand for the folder above.
+            if name.starts_with('.') && fits(&name, "..") {
+                let mut above = place.clone();
+                step(&mut above, Component::ParentDir);
+                next.push(above);
+            }
+            for entry in std::fs::read_dir(place).into_iter().flatten().flatten() {
                 let file = entry.file_name();
-                // Patterns leave hidden files out, unless they start with a dot themselves.
-                let is_hidden = file.to_string_lossy().starts_with('.');
-                (!is_hidden || name.starts_with('.')) && glob.is_match(&file)
-            })
-            .map(|entry| entry.path())
-            .take(1000)
-            .collect();
+                let file = file.to_string_lossy();
+                if (!file.starts_with('.') || name.starts_with('.')) && fits(&name, &file) {
+                    next.push(entry.path());
+                }
+                if next.len() > MAX_MATCHES {
+                    found.is_cut = true;
+                    break;
+                }
+            }
+        }
+        places = next;
     }
-    found
+    found.paths.append(&mut places);
+}
+
+/// Whether a file name fits a pattern of a shell. In doubt it does: how `[a-z]` works depends on the
+/// language, and whether case matters on the system.
+pub fn fits(pattern: &str, name: &str) -> bool {
+    let (pattern, name): (Vec<char>, Vec<char>) =
+        (pattern.chars().collect(), name.chars().collect());
+    let (mut at, mut to) = (0, 0);
+    // Where the last `*` was, and how much of the name it stands for so far.
+    let mut star = None;
+    while to < name.len() {
+        let length = match pattern.get(at) {
+            Some('*') => {
+                star = Some((at, to));
+                at += 1;
+                continue;
+            }
+            Some('?') => Some(1),
+            Some('[') => match brackets(&pattern[at..]) {
+                Some((length, set)) => set.has(name[to]).then_some(length),
+                None => (name[to] == '[').then_some(1),
+            },
+            Some(c) => is_same(*c, name[to]).then_some(1),
+            None => None,
+        };
+        match (length, star) {
+            (Some(length), _) => {
+                at += length;
+                to += 1;
+            }
+            (None, Some((place, end))) => {
+                star = Some((place, end + 1));
+                at = place + 1;
+                to = end + 1;
+            }
+            (None, None) => return false,
+        }
+    }
+    pattern[at..].iter().all(|c| *c == '*')
+}
+
+fn is_same(a: char, b: char) -> bool {
+    a == b || (!cfg!(target_os = "linux") && a.to_lowercase().eq(b.to_lowercase()))
+}
+
+/// The characters in `[…]`.
+#[derive(Default)]
+struct Set {
+    ranges: Vec<(char, char)>,
+    is_not: bool,
+    /// It has a class such as `[:alpha:]`, so it can be any.
+    is_open: bool,
+}
+
+impl Set {
+    fn has(&self, c: char) -> bool {
+        let has = |c: char| self.ranges.iter().any(|(from, to)| (*from..=*to).contains(&c));
+        if self.is_open {
+            return true;
+        }
+        if self.is_not {
+            return !has(c);
+        }
+        let is_range = self.ranges.iter().any(|(from, to)| from != to);
+        has(c)
+            || (is_range && !c.is_ascii())
+            || ((is_range || !cfg!(target_os = "linux"))
+                && (has(c.to_ascii_lowercase()) || has(c.to_ascii_uppercase())))
+    }
+}
+
+/// How long `[…]` at the start of a pattern is, in bytes.
+pub fn brackets_length(pattern: &str) -> Option<usize> {
+    let chars: Vec<char> = pattern.chars().collect();
+    let (length, _) = brackets(&chars)?;
+    Some(chars[..length].iter().map(|c| c.len_utf8()).sum())
+}
+
+/// Reads `[…]` at the start of a pattern, and says how long it is.
+fn brackets(pattern: &[char]) -> Option<(usize, Set)> {
+    let mut set = Set::default();
+    let mut at = 1;
+    if matches!(pattern.get(at), Some('!' | '^')) {
+        set.is_not = true;
+        at += 1;
+    }
+    let first = at;
+    loop {
+        match *pattern.get(at)? {
+            ']' if at > first => return Some((at + 1, set)),
+            '[' if matches!(pattern.get(at + 1), Some(':' | '=' | '.')) => {
+                let kind = pattern[at + 1];
+                let end = pattern[at + 2..].windows(2).position(|end| end == [kind, ']'])?;
+                set.is_open = true;
+                at += end + 4;
+            }
+            from => match (pattern.get(at + 1), pattern.get(at + 2)) {
+                (Some('-'), Some(to)) if *to != ']' => {
+                    set.ranges.push((from, *to));
+                    at += 3;
+                }
+                _ => {
+                    set.ranges.push((from, from));
+                    at += 1;
+                }
+            },
+        }
+    }
 }
 
 fn expand(path: &str) -> PathBuf {
-    let path = path.trim();
-    let path = path.strip_prefix('@').unwrap_or(path);
     if path == "~" {
         return user_home();
     }
@@ -142,20 +276,25 @@ fn expand(path: &str) -> PathBuf {
     from_msys(path).unwrap_or_else(|| PathBuf::from(path))
 }
 
-/// Converts `/c/dir` to `C:\dir` on Windows.
+/// Converts `/c/dir` to `C:\dir` on Windows. `/tmp` is the folder that Git Bash uses for it.
 fn from_msys(path: &str) -> Option<PathBuf> {
     if !cfg!(windows) {
         return None;
     }
     let rest = path.strip_prefix('/')?;
-    let mut chars = rest.chars();
-    let drive = chars.next().filter(char::is_ascii_alphabetic)?;
-    let tail = chars.as_str();
-    if !(tail.is_empty() || tail.starts_with('/')) {
-        return None;
-    }
+    let (first, tail) = rest.split_once('/').unwrap_or((rest, ""));
     let tail = tail.trim_start_matches('/').replace('/', r"\");
-    Some(PathBuf::from(format!(r"{}:\{tail}", drive.to_ascii_uppercase())))
+    let mut root = match first.as_bytes() {
+        b"tmp" => std::env::temp_dir(),
+        [drive] if drive.is_ascii_alphabetic() => {
+            PathBuf::from(format!(r"{}:\", char::from(drive.to_ascii_uppercase())))
+        }
+        _ => return None,
+    };
+    if !tail.is_empty() {
+        root.push(tail);
+    }
+    Some(root)
 }
 
 /// Removes `.` and `..` without touching the file system, and what Windows ignores in names.
@@ -304,10 +443,12 @@ mod tests {
     }
 
     #[test]
-    fn resolves_home_and_at_paths() {
+    fn resolves_paths_as_they_are_written() {
         let cwd = std::env::temp_dir();
         assert_eq!(resolve(&cwd, "~/x"), user_home().join("x"));
-        assert_eq!(resolve(&cwd, "@src/a.rs"), normalize(&cwd.join("src/a.rs")));
+        // This is another file than `src/a.rs`.
+        assert_eq!(resolve(&cwd, "@src/a.rs"), normalize(&cwd.join("@src/a.rs")));
+        assert_eq!(resolve(&cwd, " a.rs\n"), normalize(&cwd.join("a.rs")));
     }
 
     #[cfg(windows)]
@@ -317,6 +458,12 @@ mod tests {
         assert_eq!(resolve(cwd, "/c/Users/me"), Path::new(r"C:\Users\me"));
         assert_eq!(resolve(cwd, "/c"), Path::new(r"C:\"));
         assert_eq!(resolve(cwd, "/cat/x"), Path::new(r"D:\cat\x"));
+        assert_eq!(resolve(cwd, "/tmp/a/x"), normalize(&std::env::temp_dir().join(r"a\x")));
+        for (path, expected) in
+            [("/etc/hosts", true), ("/", true), ("/c/x", false), ("/tmp", false), ("//s/x", false)]
+        {
+            assert_eq!(is_only_for_shells(path), expected, "{path}");
+        }
         assert!(is_inside(Path::new(r"c:\Users\Me\a"), Path::new(r"C:\users\me")));
     }
 
@@ -348,7 +495,6 @@ mod tests {
             r"\??\UNC\server\share\x",
             r"\\.\pipe\x",
             r"\\?\GLOBALROOT\x",
-            "@//server/share",
         ] {
             assert!(is_foreign(&resolve(cwd, path), cwd), "{path}");
         }
@@ -369,21 +515,67 @@ mod tests {
     fn a_pattern_stands_for_the_files_that_match() {
         let dir = tempfile::tempdir().unwrap();
         let root = real_path(dir.path());
-        for name in ["a/x.rs", "a/y.rs", "b/x.rs", "b/.env"] {
+        for name in ["w/a/x.rs", "w/a/y.rs", "w/b/x.rs", "w/b/.env", "w/{c}/z"] {
             std::fs::create_dir_all(root.join(name).parent().unwrap()).unwrap();
             std::fs::write(root.join(name), "").unwrap();
         }
+        let root = root.join("w");
         let names = |path: &str| {
+            let found = targets(&root, path, &root);
+            assert!(!found.is_cut);
             let mut found: Vec<String> =
-                targets(&root, path)[1..].iter().map(|path| display(path, &root)).collect();
+                found.paths[1..].iter().map(|path| display(path, &root)).collect();
             found.sort();
             found
         };
-        assert_eq!(names("*/x.rs"), ["a/x.rs", "b/x.rs"]);
-        assert_eq!(names("[!b]/*"), ["a/x.rs", "a/y.rs"]);
+        assert_eq!(names("*/x.rs"), ["a/x.rs", "b/x.rs", "{c}/x.rs"]);
+        assert_eq!(names("[!b{]/*"), ["a/x.rs", "a/y.rs"]);
+        assert_eq!(names("[[:alpha:]]/*.rs"), ["a/x.rs", "a/y.rs", "b/x.rs"]);
         assert_eq!(names("b/*"), ["b/x.rs"]);
-        assert_eq!(names("b/.e*"), ["b/.env"]);
+        assert_eq!(names("b/.e[[:lower:]]*"), ["b/.env"]);
+        assert_eq!(names("{c}*/*"), ["{c}/z"]);
         assert_eq!(names("a/x.rs"), Vec::<String>::new());
+        // Some shells take this for `..` as well.
+        let above = targets(&root, ".*/secret", &root).paths;
+        assert!(above.contains(&root.parent().unwrap().join("secret")), "{above:?}");
+        for n in 0..=MAX_MATCHES {
+            std::fs::write(root.join(format!("a/{n}")), "").unwrap();
+        }
+        assert!(targets(&root, "a/*", &root).is_cut);
+    }
+
+    #[test]
+    fn names_fit_patterns_as_in_a_shell() {
+        for (pattern, name) in [
+            ("*", "a"),
+            ("a*c*e", "abcde"),
+            ("*.rs", "a.b.rs"),
+            ("?b", "ab"),
+            ("[ab]x", "bx"),
+            ("[]a]", "]"),
+            ("[!a]", "b"),
+            ("[^a-c]", "d"),
+            ("[a-", "[a-"),
+            ("[[:alpha:]]n", "1n"),
+            ("[[=e=]]", "é"),
+            ("[[.hyphen.]]", "-"),
+            ("[a-z]", "B"),
+            ("{a,b}*", "{a,b}c"),
+        ] {
+            assert!(fits(pattern, name), "{pattern} {name}");
+        }
+        for (pattern, name) in [
+            ("a", "b"),
+            ("a*c", "ab"),
+            ("?", ""),
+            ("?", "ab"),
+            ("[!a]", "a"),
+            ("{a}*", "a"),
+            ("", "a"),
+        ] {
+            assert!(!fits(pattern, name), "{pattern} {name}");
+        }
+        assert_eq!(fits("A*", "ab"), !cfg!(target_os = "linux"));
     }
 
     #[cfg(unix)]
@@ -394,9 +586,11 @@ mod tests {
         std::fs::create_dir_all(root.join("elsewhere/deep")).unwrap();
         std::fs::create_dir(root.join("work")).unwrap();
         std::os::unix::fs::symlink(root.join("elsewhere/deep"), root.join("work/link")).unwrap();
-        let found = targets(&root.join("work"), "link/../x");
-        assert_eq!(found, [root.join("work/x"), root.join("elsewhere/x")]);
-        assert_eq!(targets(&root.join("work"), "a/../x"), [root.join("work/x")]);
+        let work = root.join("work");
+        let found = |path: &str| targets(&work, path, &work).paths;
+        assert_eq!(found("link/../x"), [root.join("work/x"), root.join("elsewhere/x")]);
+        assert_eq!(found("a/../x"), [root.join("work/x")]);
+        assert!(found("li*/../x").contains(&root.join("elsewhere/x")));
     }
 
     #[test]

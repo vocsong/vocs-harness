@@ -36,7 +36,7 @@ const MAX_LINE: usize = 500;
 /// Stops a search that finds far more than anyone could use.
 const ENOUGH: usize = 20_000;
 
-type Hidden = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
+type Hidden = Arc<dyn Fn(&Path, &Path) -> bool + Send + Sync>;
 
 /// The folder to search and the pattern below it. A pattern can start with a path of its own.
 fn split_glob(cwd: &Path, path: Option<&str>, pattern: &str) -> (PathBuf, String) {
@@ -127,6 +127,18 @@ fn finish(lines: Vec<String>, shown: usize, found: usize, unit: &str, advice: &s
         return format!("{}\n\n[Showing {shown} of {count}. {advice}]", part.text);
     }
     part.text
+}
+
+/// Says that there is more, but not where.
+fn left_out_note(count: usize) -> String {
+    match count {
+        0 => String::new(),
+        count => format!(
+            "\n\n[{} left out, because the user's permission rules cover {}.]",
+            plural(count, "more file"),
+            if count == 1 { "it" } else { "them" }
+        ),
+    }
 }
 
 // grep -------------------------------------------------------------------------------------------
@@ -241,6 +253,7 @@ fn grep(
     let hits: Mutex<Vec<FileHits>> = Mutex::default();
     let total = AtomicUsize::new(0);
     let unreadable = AtomicUsize::new(0);
+    let left_out = AtomicUsize::new(0);
     walk(root, args.glob.as_deref(), cancel, |path| {
         let mut searcher = SearcherBuilder::new()
             .binary_detection(BinaryDetection::quit(b'\0'))
@@ -261,7 +274,11 @@ fn grep(
         if searcher.search_path(&matcher, path, &mut found).is_err() {
             unreadable.fetch_add(1, Ordering::Relaxed);
         }
-        if found.matches == 0 || hidden(path) {
+        if found.matches == 0 {
+            return true;
+        }
+        if hidden(path, root) {
+            left_out.fetch_add(1, Ordering::Relaxed);
             return true;
         }
         let count = if args.files_only { 1 } else { found.matches };
@@ -269,11 +286,13 @@ fn grep(
         total.fetch_add(count, Ordering::Relaxed) + count < ENOUGH
     })?;
     let mut hits = hits.into_inner().unwrap_or_default();
+    let note = left_out_note(left_out.into_inner());
     if hits.is_empty() {
-        let text = match unreadable.into_inner() {
+        let mut text = match unreadable.into_inner() {
             0 => "No matches.".into(),
             count => format!("No matches. {} could not be read.", plural(count, "file")),
         };
+        text.push_str(&note);
         return Ok(Hits { text, summary: "no matches".into() });
     }
     hits.sort_by(|a, b| a.path.cmp(&b.path));
@@ -283,7 +302,7 @@ fn grep(
             hits.iter().take(limit).map(|hit| paths::display(&hit.path, cwd)).collect();
         let shown = lines.len();
         let text = finish(lines, shown, found, "file", "Narrow the search or raise limit.");
-        return Ok(Hits { text, summary: count(found, "file") });
+        return Ok(Hits { text: text + &note, summary: count(found, "file") });
     }
     let summary = format!("{} in {}", count(found, "match"), plural(hits.len(), "file"));
     let chunks: Vec<Vec<String>> =
@@ -293,7 +312,7 @@ fn grep(
     let text: Vec<String> = chunks.into_iter().map(|chunk| chunk.join("\n")).collect();
     let text = vec![text.join(separator)];
     let text = finish(text, shown, found, "match", "Narrow the search or raise limit.");
-    Ok(Hits { text, summary })
+    Ok(Hits { text: text + &note, summary })
 }
 
 /// Collects the matches in one file.
@@ -428,9 +447,12 @@ impl Tool for Glob {
                 files.len() < ENOUGH
             })?;
             let mut files = files.into_inner().unwrap_or_default();
-            files.retain(|(_, path)| !hidden(path));
+            let all = files.len();
+            files.retain(|(_, path)| !hidden(path, &root));
+            let note = left_out_note(all - files.len());
             if files.is_empty() {
-                return Ok(Hits { text: "No files match.".into(), summary: "no files".into() });
+                let text = format!("No files match.{note}");
+                return Ok(Hits { text, summary: "no files".into() });
             }
             files.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
             let lines: Vec<String> =
@@ -438,7 +460,7 @@ impl Tool for Glob {
             let (shown, found) = (lines.len(), files.len());
             let advice = "Use a narrower pattern or raise limit.";
             let text = finish(lines, shown, found, "file", advice);
-            Ok(Hits { text, summary: count(found, "file") })
+            Ok(Hits { text: text + &note, summary: count(found, "file") })
         })
         .await
     }
@@ -513,11 +535,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn forbidden_files_do_not_show_up() {
+    async fn files_that_a_rule_covers_are_left_out() {
         let mut f = project();
-        f.cx.hidden = Arc::new(|path| path.ends_with("notes.md"));
-        assert!(!f.run(&Grep, json!({"pattern": "one"})).await.plain().contains("notes.md"));
-        assert_eq!(f.run(&Glob, json!({"pattern": "*.md"})).await.plain(), "No files match.");
+        let cwd = f.cx.cwd.clone();
+        f.cx.hidden = Arc::new(move |path, root| root == cwd && path.ends_with("notes.md"));
+        let note = "[1 more file left out, because the user's permission rules cover it.]";
+        let output = f.run(&Grep, json!({"pattern": "one"})).await.plain();
+        assert!(!output.contains("notes.md") && output.ends_with(note), "{output}");
+        let output = f.run(&Glob, json!({"pattern": "*.md"})).await.plain();
+        assert_eq!(output, format!("No files match.\n\n{note}"));
+        // Nothing is said about files that do not match.
+        let output = f.run(&Grep, json!({"pattern": "two"})).await.plain();
+        assert_eq!(output, "src/a.rs:2: fn two() {}");
+        let output = f.run(&Grep, json!({"pattern": "one", "path": "notes.md"})).await.plain();
+        assert_eq!(output, "notes.md:1: one");
     }
 
     #[tokio::test]

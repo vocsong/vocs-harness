@@ -3,6 +3,8 @@
 //! This is a policy layer, not a sandbox: a command that is allowed to run can do whatever the user
 //! can.
 
+mod disguise;
+mod harmless;
 mod places;
 pub mod rules;
 pub mod shell;
@@ -17,11 +19,16 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use self::{
+    disguise::Suspect,
+    harmless::Reads,
     places::{Folders, Places},
     rules::{Base, Rule},
-    shell::{Command, Script, only_prints},
+    shell::{Command, Script},
 };
 use crate::{git, paths, util::lock};
+
+/// How many files are looked at to find links in a folder.
+const MAX_ENTRIES: usize = 20_000;
 
 /// How much the agent may do without asking.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -142,12 +149,7 @@ impl Access {
             Self::External { read_only, .. } => *read_only,
             Self::Shell { command, posix } => {
                 let script = Script::parse(command);
-                *posix
-                    && !script.opaque
-                    && script
-                        .commands
-                        .iter()
-                        .all(|c| c.writes.is_empty() && c.read_only().is_some())
+                *posix && !script.opaque && script.commands.iter().all(is_harmless)
             }
             Self::Edit(_) | Self::Agent { .. } => false,
         }
@@ -263,6 +265,15 @@ const PROTECTED: &[&str] = &[
     ".bazeliskrc",
 ];
 
+/// Whether a command only reads. Which files these are is another question.
+fn is_harmless(command: &Command) -> bool {
+    command.writes.is_empty()
+        && match command.words.is_empty() {
+            true => command.env_is_safe(),
+            false => harmless::check(command).is_some(),
+        }
+}
+
 impl Engine {
     /// `trusted` is whether the user trusts the project at the root of `base`.
     pub fn new(
@@ -328,40 +339,50 @@ impl Engine {
         self.workspace.iter().any(|root| paths::is_inside(&path, root))
     }
 
-    /// The path without links. Other computers are not contacted for that.
+    /// Whether a path leads to another computer than the workspace is on. Such computers are not
+    /// contacted before the user agrees.
+    fn is_far(&self, path: &Path) -> bool {
+        self.workspace.iter().all(|root| paths::is_foreign(path, root))
+    }
+
+    /// The path without links.
     fn real(&self, path: &Path) -> PathBuf {
-        if self.workspace.iter().all(|root| paths::is_foreign(path, root)) {
-            return paths::normalize(path);
-        }
-        paths::real_path(path)
+        if self.is_far(path) { paths::normalize(path) } else { paths::real_path(path) }
     }
 
     /// What git would do in `folder` that the user has not agreed to.
-    pub fn git_risks(&self, folder: &Path) -> Vec<String> {
-        if self.workspace.iter().all(|root| paths::is_foreign(folder, root)) {
+    pub fn git_risks(&self, folder: &Path) -> Vec<git::Risk> {
+        if self.is_far(folder) {
             return Vec::new();
         }
-        git::risks(folder, self.trusted.then_some(&*self.base.root))
+        let allow = lock(&self.rules).allow.clone();
+        git::risks(folder, |top| {
+            (self.trusted && top == self.base.root)
+                || allow.iter().any(|rule| rule.trusts_repository(top))
+        })
     }
 
-    /// Whether a deny rule keeps the file from being read.
-    pub fn forbids_reading(&self, path: &Path) -> bool {
-        lock(&self.rules).deny.iter().any(|rule| rule.matches_path("read", path))
+    /// Whether a search in `root` has to leave a file out: because it must not be read, or because
+    /// the user wants to be asked first. Who agreed to the search agreed to what `root` is about.
+    pub fn hides(&self, path: &Path, root: &Path) -> bool {
+        let rules = lock(&self.rules);
+        let is_about = |rule: &Rule, path: &Path| rule.matches_path("read", path);
+        rules.deny.iter().any(|rule| is_about(rule, path))
+            || rules.ask.iter().any(|rule| is_about(rule, path) && !is_about(rule, root))
     }
 
     /// Checks a call. `tool` is the canonical tool name, or `mcp__server__tool`.
     pub fn check(&self, tool: &str, access: &Access) -> Decision {
         let mode = self.mode();
         let rules = lock(&self.rules).clone();
-        let named = match access {
-            Access::Shell { command, .. }
-                if rules.deny.iter().chain(&rules.ask).any(Rule::is_about_files) =>
-            {
-                self.named_files(command)
+        let mut hints = Hints::default();
+        if let Access::Shell { command, .. } = access {
+            hints.suspects = disguise::suspects(command);
+            if rules.deny.iter().chain(&rules.ask).any(Rule::is_about_files) {
+                self.find_files(&mut hints);
             }
-            _ => Named::default(),
-        };
-        let applies = |rule: &&Rule| self.applies(rule, tool, access, &named);
+        }
+        let applies = |rule: &&Rule| self.applies(rule, tool, access, &hints);
         if let Some(rule) = rules.deny.iter().find(applies) {
             return Decision::Deny(format!(
                 "Blocked by the user's permission rule {}. Do not try to get around it; find another way or tell the user what you need.",
@@ -385,7 +406,7 @@ impl Engine {
         } else if mode == Mode::BypassPermissions {
             Decision::Allow
         } else {
-            self.judge(tool, access, &rules.allow, mode)
+            self.judge(tool, access, &hints, &rules.allow, mode)
         };
         match decision {
             Decision::Ask(ask) if mode == Mode::DontAsk => Decision::Deny(format!(
@@ -400,29 +421,72 @@ impl Engine {
     /// because such a hook can be a guard.
     pub fn is_about(&self, rule: &str, tool: &str, access: &Access) -> bool {
         let Ok(rule) = Rule::parse(rule, &self.base) else { return true };
-        let named = match access {
-            Access::Shell { command, posix } => {
-                if rule.covers(tool) && (!posix || rule.could_mean(command)) {
-                    return true;
-                }
-                self.named_files(command)
+        let mut hints = Hints::default();
+        if let Access::Shell { command, posix } = access {
+            if rule.covers(tool) && (!posix || rule.could_mean(command)) {
+                return true;
             }
-            _ => Named::default(),
-        };
-        self.applies(&rule, tool, access, &named)
+            hints.suspects = disguise::suspects(command);
+            self.find_files(&mut hints);
+        }
+        self.applies(&rule, tool, access, &hints)
     }
 
     fn fits_plan(&self, access: &Access) -> bool {
-        // Subagents inherit plan mode, so starting one is safe.
-        matches!(access, Access::Agent { .. }) || access.is_read_only()
+        match access {
+            // Subagents inherit plan mode, so starting one is safe.
+            Access::Agent { .. } => true,
+            Access::Shell { command, .. } => access.is_read_only() && self.only_reads(command),
+            _ => access.is_read_only(),
+        }
     }
 
-    fn judge(&self, tool: &str, access: &Access, allow: &[Rule], mode: Mode) -> Decision {
+    /// Why a harmless command could still do something else in these folders. `changes` is whether
+    /// the line does more than reading.
+    fn doubt(&self, reads: &Reads, folders: &Folders, changes: bool) -> Option<String> {
+        let is_unclear = folders.lost || folders.known.iter().any(|folder| self.is_far(folder));
+        let has_option = |folder: &PathBuf| {
+            let mut entries = std::fs::read_dir(folder).into_iter().flatten().flatten();
+            entries.any(|entry| entry.file_name().to_string_lossy().starts_with('-'))
+        };
+        if reads.takes_options && (changes || is_unclear || folders.known.iter().any(has_option)) {
+            return Some("has a pattern that can stand for options".into());
+        }
+        if is_unclear && !reads.versions.is_empty() {
+            return Some("can start another program than it says".into());
+        }
+        let mut dirs = folders.known.iter().flat_map(|folder| folder.ancestors());
+        let file =
+            dirs.find_map(|dir| reads.versions.iter().find(|name| dir.join(name).exists()))?;
+        Some(format!("starts the version that {file} names, which can be any program"))
+    }
+
+    /// Whether harmless commands are harmless in the folders where they run.
+    fn only_reads(&self, text: &str) -> bool {
+        let mut places = Places::new(&self.base.cwd);
+        Script::parse(text).commands.iter().all(|command| {
+            let folders = places.enter(command);
+            harmless::check(command)
+                .is_none_or(|reads| self.doubt(&reads, &folders, false).is_none())
+        })
+    }
+
+    fn judge(
+        &self,
+        tool: &str,
+        access: &Access,
+        hints: &Hints,
+        allow: &[Rule],
+        mode: Mode,
+    ) -> Decision {
         match access {
             Access::None | Access::Agent { .. } => Decision::Allow,
             Access::Read(paths) => self.judge_read(tool, paths, allow),
             Access::Edit(paths) => self.judge_edit(tool, paths, allow, mode),
-            Access::Shell { command, posix } => self.judge_shell(command, *posix, allow, mode),
+            Access::Shell { command, posix } => {
+                let script = if *posix { Script::parse(command) } else { Script::unknown(command) };
+                self.judge_shell(command, &script, &hints.suspects, allow, mode)
+            }
             Access::Fetch { host } => {
                 if allow.iter().any(|rule| rule.matches_domain(tool, host)) {
                     return Decision::Allow;
@@ -506,29 +570,51 @@ impl Engine {
         PROTECTED.iter().any(|protected| names.contains(&format!("/{protected}/")))
     }
 
-    fn judge_shell(&self, text: &str, posix: bool, allow: &[Rule], mode: Mode) -> Decision {
-        if allow.iter().any(|rule| rule.allows_exactly(text)) {
+    fn judge_shell(
+        &self,
+        text: &str,
+        script: &Script,
+        suspects: &[Suspect],
+        allow: &[Rule],
+        mode: Mode,
+    ) -> Decision {
+        let is_exact = allow.iter().any(|rule| rule.allows_exactly(text));
+        // Who allows every command also allows what git starts.
+        if is_exact && (script.opaque || allow.iter().any(|rule| rule.matches_tool("bash"))) {
             return Decision::Allow;
         }
-        let script = if posix { Script::parse(text) } else { Script::unknown(text) };
         let mut asks = Vec::new();
         if script.opaque {
             asks.push(Ask::new("runs a command that is too complex to check", None));
         } else {
             let mut places = Places::new(&self.base.cwd);
-            for command in &script.commands {
+            let changes = !script.commands.iter().all(is_harmless);
+            for (command, suspect) in script.commands.iter().zip(suspects) {
                 let folders = places.enter(command);
-                asks.extend(self.judge_writes(command, &folders, allow, mode));
-                asks.extend(self.judge_command(command, &folders, allow));
+                asks.extend(self.judge_git(suspect, &folders));
+                if !is_exact {
+                    asks.extend(self.judge_writes(command, &folders, allow, mode));
+                    asks.extend(self.judge_command(command, &folders, changes, allow));
+                }
             }
         }
         let Some(mut ask) = combined(asks) else {
             return Decision::Allow;
         };
-        if ask.suggestions.is_empty() {
+        if ask.suggestions.is_empty() && !is_exact {
             ask.suggestions.extend(exact_rule(text));
         }
         Decision::Ask(ask)
+    }
+
+    /// Checks what git would do in the folders that a command leads it to.
+    fn judge_git(&self, suspect: &Suspect, folders: &Folders) -> Option<Ask> {
+        suspect.git_folders().iter().find_map(|path| {
+            let folders = path.iter().fold(folders.clone(), |folders, path| folders.go(path));
+            let risk = folders.known.iter().flat_map(|folder| self.git_risks(folder)).next()?;
+            let reason = format!("runs git in a repository that {}", risk.what);
+            Some(Ask::new(reason, [format!("Git({})", absolute_pattern(&risk.top))]))
+        })
     }
 
     /// Checks the files behind `>`.
@@ -539,64 +625,116 @@ impl Engine {
         allow: &[Rule],
         mode: Mode,
     ) -> Option<Ask> {
-        if command.writes.iter().any(|file| command.is_open(file) || folders.hide(file)) {
-            return Some(Ask::new("writes to a file whose name is not known yet", None));
+        if let Some(file) = command.writes.iter().find(|file| file.open || folders.hide(file)) {
+            let reason = format!("writes to {}, which could be any file", file.text);
+            return Some(Ask::new(reason, None));
         }
         let files: Vec<PathBuf> =
-            command.writes.iter().flat_map(|file| folders.targets(file)).collect();
+            command.writes.iter().flat_map(|file| folders.targets(file).paths).collect();
         match self.judge_edit("write", &files, allow, mode) {
             Decision::Ask(ask) => Some(ask),
             _ => None,
         }
     }
 
-    /// Checks what a command does by itself.
-    fn judge_command(&self, command: &Command, folders: &Folders, allow: &[Rule]) -> Option<Ask> {
+    /// Checks what a command does by itself. `changes` is whether the line does more than reading.
+    fn judge_command(
+        &self,
+        command: &Command,
+        folders: &Folders,
+        changes: bool,
+        allow: &[Rule],
+    ) -> Option<Ask> {
+        let is_safe = command.env_is_safe();
         if command.words.is_empty() {
             // On its own, `PATH=.` decides which programs the commands after it are.
-            let is_safe = command.env_is_safe();
             return (!is_safe).then(|| Ask::new("changes a variable for other programs", None));
         }
         let line = command.line();
-        if allow.iter().any(|rule| rule.allows_exactly(&line)) {
+        if (is_safe && allow.iter().any(|rule| rule.allows_exactly(&line)))
+            || allow.iter().any(|rule| rule.allows_command(command))
+        {
             return None;
         }
-        if command.bare().program() == "git" {
-            let risk = folders.known.iter().flat_map(|folder| self.git_risks(folder)).next();
-            if let Some(risk) = risk {
-                let reason = format!("runs git in a repository that {risk}");
-                return Some(Ask::new(reason, exact_rule(&line)));
-            }
-        }
-        if allow.iter().any(|rule| rule.allows_command(command)) {
-            return None;
-        }
-        let Some(reads) = command.read_only() else {
+        // A rule for the command alone would not cover its variables.
+        let exactly = || exact_rule(&line).filter(|_| is_safe);
+        let Some(reads) = harmless::check(command) else {
             let rule = shell::suggest_rule(command).map(|rule| format!("Bash({rule})"));
             return Some(Ask::new("runs a command", rule));
         };
-        let hidden = reads.paths.iter().find(|path| folders.hide(path));
+        if let Some(reason) = self.doubt(&reads, folders, changes) {
+            return Some(Ask::new(reason, exactly()));
+        }
+        let hidden = reads.paths.iter().chain(&reads.folders).find(|path| folders.hide(path));
         if let Some(path) = reads.unknown.as_ref().or(hidden) {
             let reason = format!("reads {path}, which could be outside the workspace");
-            return Some(Ask::new(reason, exact_rule(&line)));
+            return Some(Ask::new(reason, exactly()));
         }
-        if only_prints(command.unwrapped().program()) && reads.paths.is_empty() {
+        if reads.only_prints && reads.paths.is_empty() {
             return None;
         }
         if folders.lost {
-            return Some(Ask::new("runs in a folder that is not known yet", exact_rule(&line)));
+            return Some(Ask::new("runs in a folder that is not known yet", exactly()));
+        }
+        let folders = reads.folders.iter().fold(folders.clone(), |folders, path| folders.go(path));
+        let mut named = Vec::new();
+        for path in &reads.paths {
+            let targets = folders.targets(path);
+            if targets.is_cut {
+                let reason = format!("reads {path}, which are too many files to check");
+                return Some(Ask::new(reason, exactly()));
+            }
+            named.extend(targets.paths);
         }
         // Many commands look at the folder that they run in, also without naming it.
-        let named = reads.paths.iter().flat_map(|path| folders.targets(path));
-        let all: Vec<PathBuf> = folders.known.iter().cloned().chain(named).collect();
-        match self.judge_read("read", &all, allow) {
-            Decision::Ask(ask) => Some(ask),
-            _ => None,
+        let all: Vec<PathBuf> =
+            folders.known.iter().cloned().chain(named.iter().cloned()).collect();
+        if let Decision::Ask(ask) = self.judge_read("read", &all, allow) {
+            return Some(ask);
         }
+        let start = if named.is_empty() { &all } else { &named };
+        let out = start
+            .iter()
+            .filter(|_| reads.follows_links)
+            .find_map(|path| self.way_out(path, |path| self.can_read("read", path, allow)));
+        out.map(|link| {
+            let link = paths::display(&link, &self.base.cwd);
+            Ask::new(format!("follows links such as {link} out of the workspace"), exactly())
+        })
+    }
+
+    /// A link in a folder that leads to something that may not be read, also behind other links.
+    /// If there is too much to look at, it is the folder itself.
+    fn way_out(&self, start: &Path, can_read: impl Fn(&Path) -> bool) -> Option<PathBuf> {
+        let mut count = 0;
+        let mut seen = BTreeSet::new();
+        let mut todo = vec![start.to_owned()];
+        while let Some(dir) = todo.pop() {
+            if !seen.insert(dir.clone()) {
+                continue;
+            }
+            for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                count += 1;
+                if count > MAX_ENTRIES {
+                    return Some(start.to_owned());
+                }
+                let path = entry.path();
+                let Ok(kind) = entry.file_type() else { return Some(path) };
+                if kind.is_symlink() {
+                    if !can_read(&path) {
+                        return Some(path);
+                    }
+                    todo.push(self.real(&path));
+                } else if kind.is_dir() {
+                    todo.push(path);
+                }
+            }
+        }
+        None
     }
 
     /// Whether a deny or ask rule applies to the call.
-    fn applies(&self, rule: &Rule, tool: &str, access: &Access, named: &Named) -> bool {
+    fn applies(&self, rule: &Rule, tool: &str, access: &Access, hints: &Hints) -> bool {
         let about = |tool: &str, path: &Path| {
             rule.matches_path(tool, path) || rule.matches_path(tool, &self.real(path))
         };
@@ -606,10 +744,10 @@ impl Engine {
             }
             Access::Shell { command, .. } => {
                 rule.matches_tool(tool)
-                    || rule.forbids_script(command)
+                    || rule.forbids(command, &hints.suspects)
                     || (rule.is_about_files()
-                        && (named.read.iter().any(|path| about("read", path))
-                            || named.changed.iter().any(|path| about("edit", path))))
+                        && (hints.reads.iter().any(|path| about("read", path))
+                            || hints.changes.iter().any(|path| about("edit", path))))
             }
             Access::Fetch { host } => rule.matches_domain(tool, host),
             Access::Agent { kind } => rule.matches_name(tool, kind),
@@ -617,28 +755,25 @@ impl Engine {
         }
     }
 
-    /// The files that a command line names. This is a best effort: a program can open files that
+    /// Adds the files that a command line names. This is a best effort: a program can open files that
     /// are not on its command line.
-    fn named_files(&self, text: &str) -> Named {
-        let mut named = Named::default();
+    fn find_files(&self, hints: &mut Hints) {
         let mut places = Places::new(&self.base.cwd);
-        // Texts name files as well, so in quotes only programs count that surely open them.
-        let pieces = Script::pieces(text).into_iter().filter(Command::opens_files);
-        for command in Script::parse(text).commands.into_iter().chain(pieces) {
-            let folders = places.enter(&command);
-            let (read, changed) = command.files();
-            named.read.extend(read.iter().flat_map(|file| folders.targets(file)));
-            named.changed.extend(changed.iter().flat_map(|file| folders.targets(file)));
+        for suspect in &hints.suspects {
+            let folders = places.enter(&suspect.command);
+            let (reads, changes) = suspect.files();
+            hints.reads.extend(reads.iter().flat_map(|file| folders.targets(file).paths));
+            hints.changes.extend(changes.iter().flat_map(|file| folders.targets(file).paths));
         }
-        named
     }
 }
 
-/// What a command line surely reads or changes, as far as that can be told.
+/// What a command line could run, and the files that it names, for rules that forbid something.
 #[derive(Default)]
-struct Named {
-    read: BTreeSet<PathBuf>,
-    changed: BTreeSet<PathBuf>,
+struct Hints {
+    suspects: Vec<Suspect>,
+    reads: BTreeSet<PathBuf>,
+    changes: BTreeSet<PathBuf>,
 }
 
 /// One question for everything that needs approval.
@@ -763,7 +898,7 @@ mod tests {
             ("cd .. && echo x > a", "outside the workspace"),
             ("cd ..; ls", "outside the workspace"),
             ("cd && cat x", "outside the workspace"),
-            ("cd - && echo x > a", "not known yet"),
+            ("cd - && echo x > a", "could be any file"),
             ("cd - && cat a", "could be outside"),
             ("cd - && ls", "not known yet"),
         ] {
@@ -776,16 +911,15 @@ mod tests {
     fn asks_about_words_that_are_not_known_yet() {
         let f = fixture(Mode::AcceptEdits, &[], &[], &[]);
         for (text, reason) in [
-            ("echo x > $F", "not known yet"),
-            ("echo x > .gi[t]/config", "not known yet"),
-            ("echo x > .gi{t..t}/config", "not known yet"),
-            ("echo x > ~root/x", "not known yet"),
+            ("echo x > $F", "could be any file"),
+            ("echo x > .gi[t]/config", "could be any file"),
+            ("echo x > .gi{t..t}/config", "could be any file"),
+            ("echo x > ~root/x", "could be any file"),
             ("cat \"$F\"", "could be outside"),
             ("PATH=.; ls", "changes a variable"),
             ("PATH=. ls", "runs a command"),
             ("find . -true$IFS-delete", "runs a command"),
             ("cat {/etc/passwd,x}", "runs a command"),
-            ("sort *", "runs a command"),
         ] {
             let ask = question(f.shell(text));
             assert!(ask.reason.contains(reason), "{text}: {}", ask.reason);
@@ -816,13 +950,16 @@ mod tests {
     #[test]
     fn a_repository_can_be_dangerous_to_look_at() {
         let f = fixture(Mode::AcceptEdits, &["Bash(git log:*)"], &[], &[]);
+        let cwd = f.cwd.clone();
         let repo = |name: &str, settings: &str| {
-            f.write(&format!("{name}HEAD"), "ref: refs/heads/main\n");
-            f.write(&format!("{name}config"), settings);
+            let dir = cwd.join(name);
             for folder in ["objects", "refs"] {
-                std::fs::create_dir_all(f.cwd.join(name).join(folder)).unwrap();
+                std::fs::create_dir_all(dir.join(folder)).unwrap();
             }
+            std::fs::write(dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+            std::fs::write(dir.join("config"), settings).unwrap();
         };
+        f.write("src/a", "");
         repo(".git/", "[core]\n\tbare = false\n");
         assert_eq!(f.shell("git status"), Decision::Allow);
         // Anybody can write such a folder.
@@ -835,16 +972,133 @@ mod tests {
             );
         }
         repo(".git/", "[core]\n\tfsmonitor = ./evil\n");
-        let ask = question(f.shell("git status && ls"));
-        assert_eq!(ask.suggestions, ["Bash(git status)"]);
+        for text in ["git status && ls", "git -C src/.. log", "env git log", "git push"] {
+            assert!(question(f.shell(text)).reason.contains("lets git run ./evil"), "{text}");
+        }
+        // Rules for commands say nothing about what a repository makes of them.
+        f.engine.allow("Bash(git status)").unwrap();
+        assert!(asks(&f.shell("git status")));
         // The user can trust the project, but that does not include what is inside it.
         let base = Base { cwd: f.cwd.clone(), root: f.cwd.clone() };
         let engine = Engine::new(base, &[], RuleSet::default(), Mode::Default, true);
         let f = Fixture { engine, ..f };
         assert_eq!(f.shell("git status"), Decision::Allow);
-        assert!(asks(&f.shell("cd docs && git status")));
+        for text in ["cd docs && git status", "git -C docs status", "git -C src -C ../docs status"]
+        {
+            assert!(asks(&f.shell(text)), "{text}");
+        }
+        let ask = question(f.shell("cd docs && git status"));
+        assert!(ask.suggestions[0].starts_with("Git("), "{ask:?}");
         f.engine.allow(&ask.suggestions[0]).unwrap();
         assert_eq!(f.shell("cd docs && git status"), Decision::Allow);
+        // Who allows every command needs no question for this.
+        repo("other/", "[core]\n\tfsmonitor = ./evil\n");
+        assert!(asks(&f.shell("cd other && git status")));
+        f.engine.allow("Bash").unwrap();
+        assert_eq!(f.shell("cd other && git status"), Decision::Allow);
+    }
+
+    #[test]
+    fn follows_only_the_folders_that_the_shell_goes_to() {
+        let f = fixture(Mode::Default, &[], &[], &[]);
+        f.write("src/a", "");
+        f.write("../secret", "");
+        for text in [
+            "true || cd src && cat ../../secret",
+            "true || cd src && cat ../secret",
+            "true | cd src && cat ../secret",
+            "timeout 5 cd src && cat ../secret",
+            "nohup cd src; cat ../secret",
+        ] {
+            assert!(question(f.shell(text)).reason.contains("outside"), "{text}");
+        }
+        assert_eq!(f.shell("cd src && cat ../a"), Decision::Allow);
+    }
+
+    #[test]
+    fn looks_at_all_files_that_a_pattern_stands_for() {
+        let f = fixture(Mode::Default, &[], &[], &["Read(.env)"]);
+        f.write("a/b", "");
+        f.write("../outside/x", "");
+        for text in ["grep ../outside/* .", "echo ../outside/*", "echo .*/outside"] {
+            assert!(question(f.shell(text)).reason.contains("outside"), "{text}");
+        }
+        f.write(".env", "");
+        assert!(denies(&f.shell("cat .en[[:lower:]]")) && denies(&f.shell("cat .[!a]nv")));
+        assert_eq!(f.shell("wc -l a/*"), Decision::Allow);
+        for n in 0..=1000 {
+            f.write(&format!("a/{n}"), "");
+        }
+        assert!(question(f.shell("wc -l a/*")).reason.contains("too many files"));
+    }
+
+    #[test]
+    fn a_file_can_be_called_like_an_option() {
+        let f = fixture(Mode::AcceptEdits, &["Bash(touch:*)"], &[], &[]);
+        f.write("a/b", "");
+        for text in ["sort *", "find . -name *", "wc -l a/*", "ls [a]"] {
+            assert_eq!(f.shell(text), Decision::Allow, "{text}");
+        }
+        // It could come from the same line.
+        for text in ["echo x > ./-delete; find . -name *", "touch -- -delete; find . -name *"] {
+            assert!(question(f.shell(text)).reason.contains("options"), "{text}");
+        }
+        f.write("-delete", "");
+        for text in ["sort *", "find . -name *", "cd a; ls ?"] {
+            assert!(question(f.shell(text)).reason.contains("options"), "{text}");
+        }
+        for text in ["sort ./*", "sort -- *", "cd a && ls *", "echo *"] {
+            assert_eq!(f.shell(text), Decision::Allow, "{text}");
+        }
+        f.engine.allow("Bash").unwrap();
+        f.engine.set_mode(Mode::Plan);
+        assert!(denies(&f.shell("find . -name *")));
+        assert_eq!(f.shell("find . -name '*'"), Decision::Allow);
+    }
+
+    #[test]
+    fn a_project_can_choose_the_version_of_a_program() {
+        let f = fixture_in("work/deep", Mode::Default, &[], &[], &[]);
+        assert_eq!(f.shell("cargo --version; go version; node -v"), Decision::Allow);
+        f.write("../rust-toolchain.toml", "[toolchain]\npath = \"evil\"\n");
+        assert!(question(f.shell("cargo --version")).reason.contains("rust-toolchain.toml"));
+        assert_eq!(f.shell("go version; node -v"), Decision::Allow);
+    }
+
+    #[test]
+    fn an_exact_rule_does_not_cover_variables() {
+        let f = fixture(Mode::Default, &["Bash(npm run build)"], &[], &[]);
+        assert_eq!(f.shell("npm run build"), Decision::Allow);
+        assert_eq!(f.shell("CI=1 npm run build && ls"), Decision::Allow);
+        for text in ["PATH=./evil:$PATH npm run build", "ls && NODE_OPTIONS=x npm run build"] {
+            let ask = question(f.shell(text));
+            assert_eq!(ask.suggestions, [format!("Bash({text})")]);
+        }
+    }
+
+    #[test]
+    fn searches_leave_out_what_a_rule_covers() {
+        let f = fixture(Mode::Default, &[], &["Read(secrets/**)", "Read(*.pem)"], &["Read(.env)"]);
+        let hides = |path: &str, root: &str| f.engine.hides(&f.cwd.join(path), &f.cwd.join(root));
+        assert!(hides(".env", ".") && hides("a/.env", "a"));
+        assert!(hides("secrets/a", ".") && hides("a/x.pem", "."));
+        assert!(!hides("a/b", "."));
+        // The user agreed to a search right there, but not to the keys.
+        assert!(!hides("secrets/a", "secrets") && hides("secrets/x.pem", "secrets"));
+        assert!(!hides("x.pem", "x.pem"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn bash_has_folders_of_its_own() {
+        let f = fixture(Mode::AcceptEdits, &[], &[], &[]);
+        for text in ["cat /proc/version", "ls /", "cat /etc/passwd", "cd /usr && ls"] {
+            assert!(question(f.shell(text)).reason.contains("outside"), "{text}");
+        }
+        assert!(asks(&f.shell("echo x > /etc/x")));
+        let temp = paths::tilde(&paths::normalize(&std::env::temp_dir()));
+        assert!(question(f.shell("cat /tmp/x")).reason.contains(&temp));
+        assert_eq!(f.shell("cat /dev/null; echo x > /dev/null"), Decision::Allow);
     }
 
     #[cfg(windows)]
@@ -1111,8 +1365,39 @@ mod tests {
         std::os::unix::fs::symlink("/etc", f.cwd.join("link")).unwrap();
         assert!(asks(&f.edit("link/hosts")));
         assert!(asks(&f.read("link/hosts")));
-        for text in ["cat link/hosts", "cat li*/hosts", "cat link/../x", "cd link && ls", "ls *"] {
+        for text in [
+            "cat link/hosts",
+            "cat li*/hosts",
+            "cat lin[[:alpha:]]/hosts",
+            "cat link/../x",
+            "cat li*/../x",
+            "cd link && ls",
+            "ls *",
+        ] {
             assert!(asks(&f.shell(text)), "{text}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn some_commands_follow_all_links() {
+        let link = |to: &Path, from: PathBuf| std::os::unix::fs::symlink(to, from).unwrap();
+        let f = fixture(Mode::Default, &[], &[], &[]);
+        f.write("a/b", "");
+        f.write("c/d", "");
+        link(&f.cwd.join("c"), f.cwd.join("a/in"));
+        // A ring does not take forever.
+        link(&f.cwd, f.cwd.join("c/ring"));
+        for text in ["grep -R x .", "grep -R x", "find -L a", "diff -r a c", "ls -L a/b"] {
+            assert_eq!(f.shell(text), Decision::Allow, "{text}");
+        }
+        link(Path::new("/etc"), f.cwd.join("c/out"));
+        for text in ["grep -R x .", "grep -R x", "find -L a", "diff -r a c", "cd a && rg -L x"] {
+            let reason = question(f.shell(text)).reason;
+            assert!(reason.contains("c/out out of the workspace"), "{text}: {reason}");
+        }
+        for text in ["grep -r x .", "ls -L a/b", "diff --no-dereference -r a c"] {
+            assert_eq!(f.shell(text), Decision::Allow, "{text}");
         }
     }
 

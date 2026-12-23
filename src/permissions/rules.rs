@@ -5,7 +5,10 @@ use std::path::{Path, PathBuf};
 
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 
-use super::shell::{Command, Script};
+use super::{
+    disguise::Suspect,
+    shell::{Command, Script, Word},
+};
 use crate::paths;
 
 /// Maps the tool names of Claude Code and pi to the names used here.
@@ -76,7 +79,9 @@ impl Rule {
         }
         let tool = canonical_tool(tool);
         let paths = match spec {
-            Some(spec) if is_file_tool(&tool) => Some(path_globs(spec, base)?),
+            Some(spec) if is_file_tool(&tool) => Some(path_globs(spec, base, true)?),
+            // A repository can have others in it.
+            Some(spec) if tool == "git" => Some(path_globs(spec, base, false)?),
             _ => None,
         };
         Ok(Self { text: text.to_owned(), tool, spec: spec.map(str::to_owned), paths })
@@ -140,23 +145,14 @@ impl Rule {
                 || matches_line(spec, &command.unwrapped().line()))
     }
 
-    /// Whether the rule forbids something in this command line. Broad: it also looks behind
-    /// wrappers, assignments and substitutions.
-    pub fn forbids_script(&self, text: &str) -> bool {
-        if self.tool != "bash" {
-            return false;
-        }
-        let Some(spec) = self.spec.as_deref() else {
-            return true;
-        };
-        let is_meant = |command: &Command| {
-            [command.line(), command.innermost().line(), command.bare().line()]
-                .iter()
-                .any(|line| matches_line(spec, line))
-        };
-        matches_line(spec, text.trim())
-            || Script::parse(text).commands.iter().any(is_meant)
-            || Script::pieces(text).iter().any(is_meant)
+    /// Whether the rule forbids something in this command line. Broad: it is enough that a part of it
+    /// could be what the rule is about.
+    pub fn forbids(&self, text: &str, suspects: &[Suspect]) -> bool {
+        self.tool == "bash"
+            && self.spec.as_deref().is_none_or(|spec| {
+                matches_line(spec, text.trim())
+                    || suspects.iter().any(|suspect| suspect.could_be(spec))
+            })
     }
 
     /// Whether the rule could be about a command line that shows its commands only when it runs.
@@ -167,13 +163,18 @@ impl Rule {
             spec.trim_end_matches([':', ' ']).contains(' ')
         });
         let script = Script::parse(text);
-        let is_open = |command: &Command| command.expands.variable || !command.open.is_empty();
+        let is_open = |command: &Command| command.words.iter().any(|word: &Word| word.open);
         self.tool == "bash" && is_specific && (script.opaque || script.commands.iter().any(is_open))
     }
 
     /// Whether the rule allows a command line that is exactly what it says.
     pub fn allows_exactly(&self, text: &str) -> bool {
         self.tool == "bash" && self.spec.as_deref().is_none_or(|spec| spec == text.trim())
+    }
+
+    /// Whether the rule lets git do what the settings of the repository in `top` say.
+    pub fn trusts_repository(&self, top: &Path) -> bool {
+        self.tool == "git" && self.paths.as_ref().is_some_and(|globs| globs.is_match(slashes(top)))
     }
 }
 
@@ -187,7 +188,7 @@ fn is_file_tool(tool: &str) -> bool {
 }
 
 /// `npm test:*` and `npm test *` match the command with or without arguments.
-fn matches_line(spec: &str, line: &str) -> bool {
+pub(super) fn matches_line(spec: &str, line: &str) -> bool {
     if let Some(prefix) = spec.strip_suffix(":*").or_else(|| spec.strip_suffix(" *"))
         && !prefix.contains('*')
     {
@@ -225,7 +226,8 @@ fn slashes(path: &Path) -> String {
 /// Builds the globs for a path pattern, following Claude Code's rules:
 /// `//x` is absolute, `~/x` is in the home folder, `/x` starts at the settings' project, and
 /// anything else starts at the working folder. A name without a slash matches at any depth.
-fn path_globs(spec: &str, base: &Base) -> Result<GlobSet, String> {
+/// `is_deep` is whether what is inside a folder counts as well.
+fn path_globs(spec: &str, base: &Base, is_deep: bool) -> Result<GlobSet, String> {
     let spec = spec.replace('\\', "/");
     let (root, pattern) = if let Some(rest) = spec.strip_prefix("//") {
         let absolute = paths::resolve(Path::new("/"), &format!("/{}", literal_prefix(rest)));
@@ -252,7 +254,8 @@ fn path_globs(spec: &str, base: &Base) -> Result<GlobSet, String> {
     let mut globs = GlobSetBuilder::new();
     // A rule for a folder covers what is inside it, and one for all of that covers the folder.
     let folder = full.strip_suffix("/**").or_else(|| full.strip_suffix("/*")).unwrap_or(&full);
-    for glob in [folder, &full, &format!("{full}/**")] {
+    let deep = [folder, &format!("{full}/**")];
+    for glob in std::iter::once(&*full).chain(deep.into_iter().filter(|_| is_deep)) {
         let glob = GlobBuilder::new(glob)
             .literal_separator(true)
             .case_insensitive(cfg!(windows))
@@ -318,25 +321,17 @@ mod tests {
     }
 
     #[test]
-    fn deny_rules_look_everywhere() {
-        let deny = rule("Bash(rm:*)");
-        for text in [
-            "rm x",
-            "ls && rm x",
-            "sudo rm x",
-            "A=b rm x",
-            "echo $(rm x)",
-            "bash -c 'rm x'",
-            "find . | xargs rm",
-            "if true; then rm x; fi",
-            "/bin/rm x",
-            "{rm,-rf,x}",
-            "rm$IFS-rf${IFS}x",
-        ] {
-            assert!(deny.forbids_script(text), "{text}");
-        }
-        assert!(!deny.forbids_script("ls && echo warm"));
-        assert!(rule("Bash(git push:*)").forbids_script("git -C . push"));
+    fn rules_can_trust_a_repository() {
+        let (text, top) = if cfg!(windows) {
+            ("Git(C:/work/app)", r"C:\work\app")
+        } else {
+            ("Git(//work/app)", "/work/app")
+        };
+        assert!(rule(text).trusts_repository(Path::new(top)));
+        assert!(!rule(text).trusts_repository(&Path::new(top).join("docs")));
+        assert!(rule("Git(./docs)").trusts_repository(&base().cwd.join("docs")));
+        assert!(!rule("Git").trusts_repository(Path::new(top)));
+        assert!(!rule("Read").trusts_repository(Path::new(top)));
     }
 
     #[test]

@@ -52,6 +52,31 @@ pub(super) fn io_error(action: &str, path: &str, error: &std::io::Error) -> Tool
     ToolOutput::error(format!("Cannot {action} {path}: {reason}."))
 }
 
+/// Like [`io_error`], but if there is no such file, it names the one that the model may have meant.
+pub(super) fn cannot_open(
+    action: &str,
+    shown: &str,
+    cwd: &Path,
+    error: &std::io::Error,
+) -> ToolOutput {
+    let mut output = io_error(action, shown, error);
+    if error.kind() == std::io::ErrorKind::NotFound
+        && let Some(other) =
+            without_mark(shown, cwd).or_else(|| similar_name(&paths::resolve(cwd, shown)))
+        && let Some(ResultContent::Text { text }) = output.content.first_mut()
+    {
+        text.push_str(&format!(" There is {}.", paths::display(&other, cwd)));
+    }
+    output
+}
+
+/// In a message, `@src/a.rs` stands for the file `src/a.rs`, and a model may copy the sign.
+fn without_mark(shown: &str, cwd: &Path) -> Option<PathBuf> {
+    let path = paths::resolve(cwd, shown.trim_start().strip_prefix('@')?);
+    // Nobody has agreed to contact another computer.
+    (!paths::is_foreign(&path, cwd) && path.is_file()).then_some(path)
+}
+
 /// A diff for people. Very long ones are cut, because they are stored with the session.
 pub(crate) fn diff(before: &str, after: &str) -> Value {
     use similar::{ChangeTag, TextDiff};
@@ -133,16 +158,7 @@ impl Tool for Read {
         }
         let bytes = match cx.files.read(&path) {
             Ok(bytes) => bytes,
-            Err(error) => {
-                let mut output = io_error("read", &args.path, &error);
-                if error.kind() == std::io::ErrorKind::NotFound
-                    && let Some(similar) = similar_name(&path)
-                    && let Some(ResultContent::Text { text }) = output.content.first_mut()
-                {
-                    text.push_str(&format!(" There is {}.", paths::display(&similar, &cx.cwd)));
-                }
-                return output;
-            }
+            Err(error) => return cannot_open("read", &args.path, &cx.cwd, &error),
         };
         if let Some(kind) = image_type(&bytes) {
             return read_image(&bytes, kind, &args.path, cx.images);
@@ -441,7 +457,11 @@ impl Tool for Write {
         let lines = plural(count_lines(&args.content), "line");
         let old = before.as_deref().map(String::from_utf8_lossy);
         let text = match &old {
-            None => format!("Created {} ({lines}).", args.path),
+            None => {
+                let other = without_mark(&args.path, &cx.cwd)
+                    .map(|other| format!(" There is also {}.", paths::display(&other, &cx.cwd)));
+                format!("Created {} ({lines}).{}", args.path, other.unwrap_or_default())
+            }
             Some(old) => {
                 format!("Replaced {} ({lines}, before that {}).", args.path, count_lines(old))
             }
@@ -486,6 +506,26 @@ mod tests {
         );
         let beyond = f.run(&Read, json!({"path": "a.txt", "offset": 9999})).await;
         assert!(beyond.is_error && beyond.plain().contains("has 2500 lines"));
+    }
+
+    /// Packages like `@types/node` have such names, so the sign is a part of the path.
+    #[tokio::test]
+    async fn a_sign_in_front_of_a_path_belongs_to_it() {
+        let f = fixture();
+        f.write("types/a.ts", "plain");
+        let missing = f.run(&Read, json!({"path": "@types/a.ts"})).await.plain();
+        assert_eq!(missing, "Cannot read @types/a.ts: it does not exist. There is types/a.ts.");
+        let edits = json!([{"oldText": "plain", "newText": "x"}]);
+        let edit = json!({"path": "@types/a.ts", "edits": edits});
+        let missing = f.run(&crate::tools::edit::EditTool, edit).await.plain();
+        assert_eq!(missing, "Cannot edit @types/a.ts: it does not exist. There is types/a.ts.");
+        let created = f.run(&Write, json!({"path": "@types/a.ts", "content": "new"})).await;
+        assert_eq!(created.plain(), "Created @types/a.ts (1 line). There is also types/a.ts.");
+        assert_eq!((f.read("types/a.ts"), f.read("@types/a.ts")), ("plain".into(), "new".into()));
+        let read = f.run(&Read, json!({"path": "@types/a.ts"})).await.plain();
+        assert_eq!(read, "new");
+        let missing = f.run(&Read, json!({"path": "@//server/share/x"})).await.plain();
+        assert_eq!(missing, "Cannot read @//server/share/x: it does not exist.");
     }
 
     #[tokio::test]

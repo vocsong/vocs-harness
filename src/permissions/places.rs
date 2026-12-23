@@ -3,8 +3,8 @@
 
 use std::path::{Path, PathBuf};
 
-use super::shell::{Command, Move};
-use crate::paths;
+use super::shell::{Command, Link, Move};
+use crate::paths::{self, Targets};
 
 /// More folders than this mean that somebody is playing tricks.
 const MAX_FOLDERS: usize = 32;
@@ -15,17 +15,34 @@ pub struct Folders {
     pub known: Vec<PathBuf>,
     /// It could also be any other folder.
     pub lost: bool,
+    /// Where the line starts. Folders on other computers are not looked into from there.
+    home: PathBuf,
 }
 
 impl Folders {
     /// Whether nobody can say which file `path` is.
     pub fn hide(&self, path: &str) -> bool {
-        self.lost && paths::is_relative(path)
+        (self.lost && paths::is_relative(path)) || paths::is_only_for_shells(path)
     }
 
     /// Everywhere that `path` can lead.
-    pub fn targets(&self, path: &str) -> Vec<PathBuf> {
-        self.known.iter().flat_map(|dir| paths::targets(dir, path)).collect()
+    pub fn targets(&self, path: &str) -> Targets {
+        let mut all = Targets::default();
+        for dir in &self.known {
+            let mut found = paths::targets(dir, path, &self.home);
+            all.paths.append(&mut found.paths);
+            all.is_cut |= found.is_cut;
+        }
+        all
+    }
+
+    /// The folders after going to `path`.
+    pub fn go(&self, path: &str) -> Self {
+        let targets = self.targets(path);
+        let lost = self.hide(path) || targets.is_cut;
+        let mut folders = Self { known: Vec::new(), lost, home: self.home.clone() };
+        folders.add(&Self { known: targets.paths, ..folders.clone() });
+        folders
     }
 
     fn add(&mut self, other: &Self) {
@@ -50,24 +67,26 @@ pub struct Places {
 
 impl Places {
     pub fn new(cwd: &Path) -> Self {
-        let start = Folders { known: vec![cwd.to_owned()], lost: false };
+        let start = Folders { known: vec![cwd.to_owned()], lost: false, home: cwd.to_owned() };
         Self { now: start.clone(), all: start }
     }
 
     /// Goes on to the next command and returns where it runs.
     pub fn enter(&mut self, command: &Command) -> Folders {
-        if !command.chained {
+        if command.link != Link::And {
             self.now = self.all.clone();
         }
         let here = self.now.clone();
-        match command.moves() {
+        let there = match command.moves() {
             Move::Stays => return here,
-            Move::To(path) => {
-                let lost = here.hide(&path);
-                self.now = Folders { known: Vec::new(), lost };
-                self.now.add(&Folders { known: here.targets(&path), lost });
-            }
-            Move::Unknown => self.now.lost = true,
+            Move::To(path) => here.go(&path),
+            Move::Unknown => Folders { lost: true, ..here.clone() },
+        };
+        // In `true || cd a && ls`, nobody goes to `a`, and in a pipeline only that part does.
+        if matches!(command.link, Link::Then | Link::And) && !command.piped {
+            self.now = there;
+        } else {
+            self.now.add(&there);
         }
         self.all.add(&self.now);
         here
@@ -104,6 +123,12 @@ mod tests {
             ("cd \"$X\" && ls", &[".", "?"]),
             ("cd - && cd a && ls", &["a", "?"]),
             ("eval x; ls", &[".", "?"]),
+            ("true || cd a && ls", &[".", "a"]),
+            ("true | cd a && ls", &[".", "a"]),
+            ("cd a | true && ls", &[".", "a"]),
+            ("true && cd a && ls", &["a"]),
+            ("timeout 5 cd a && ls", &["."]),
+            ("time cd a && ls", &["a"]),
         ] {
             assert_eq!(last(text), folders, "{text}");
         }

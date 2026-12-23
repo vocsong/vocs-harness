@@ -25,6 +25,14 @@ use crate::{
 
 pub const VERSION: u32 = 1;
 
+/// The beginning of the id of a session, for names of files. A session that comes from elsewhere can
+/// have any id, also `../..`.
+pub fn short_id(id: &str) -> String {
+    let is_plain = |c: &char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
+    let short: String = id.chars().filter(is_plain).take(12).collect();
+    if short.is_empty() { "unnamed".into() } else { short }
+}
+
 /// What a tool call gets as its result when the harness stopped before the tool finished.
 pub const INTERRUPTED: &str = "The harness stopped before this call finished. It may have run in full, in part or not at all.";
 
@@ -294,12 +302,6 @@ impl Session {
 
     pub fn id(&self) -> &str {
         &self.header.id
-    }
-
-    /// The beginning of the id, for names of files.
-    pub fn short_id(&self) -> &str {
-        let id = self.id();
-        id.get(..12).unwrap_or(id)
     }
 
     pub fn path(&self) -> Option<&Path> {
@@ -696,10 +698,13 @@ mod tests {
 
     #[test]
     fn a_file_from_elsewhere_can_have_a_short_id() {
-        let mut session = Session::create(None, Path::new("/work"), None);
-        assert_eq!(session.short_id().len(), 12);
-        session.header.id = "abc".into();
-        assert_eq!(session.short_id(), "abc");
+        let session = Session::create(None, Path::new("/work"), None);
+        assert_eq!(short_id(session.id()).len(), 12);
+        for (id, short) in
+            [("abc", "abc"), ("../../..", "unnamed"), ("../a/b", "ab"), ("", "unnamed")]
+        {
+            assert_eq!(short_id(id), short);
+        }
     }
 
     #[test]

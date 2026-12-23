@@ -58,6 +58,9 @@ pub trait Tool: Send + Sync {
     async fn run(&self, input: Value, cx: &ToolContext) -> ToolOutput;
 }
 
+/// Says whether a search has to leave out a file. The second path is where the search starts.
+pub type Hides = dyn Fn(&Path, &Path) -> bool + Send + Sync;
+
 /// What a tool can use while it runs.
 #[derive(Clone)]
 pub struct ToolContext {
@@ -70,8 +73,8 @@ pub struct ToolContext {
     /// Whether the model can see images.
     pub images: bool,
     pub files: Arc<Files>,
-    /// Whether a rule forbids reading a file. Searches leave such files out.
-    pub hidden: Arc<dyn Fn(&Path) -> bool + Send + Sync>,
+    /// Knows the files that the user's rules hide.
+    pub hidden: Arc<Hides>,
     pub jobs: Arc<jobs::Jobs>,
     /// Cancelled when the user stops the run. A tool that can report partial results should.
     pub cancel: CancellationToken,
@@ -308,7 +311,7 @@ pub(crate) mod testing {
             logs: logs.clone(),
             images: true,
             files: Arc::new(Files::new(Some(dir.path().join("checkpoints")))),
-            hidden: Arc::new(|_| false),
+            hidden: Arc::new(|_, _| false),
             jobs: Arc::new(jobs::Jobs::new(Box::new(|_| {}))),
             cancel: CancellationToken::new(),
             progress: Arc::new(|_| {}),

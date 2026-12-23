@@ -29,11 +29,20 @@ pub struct Repo {
     common: PathBuf,
 }
 
-/// What git would do in `folder` that nobody has agreed to, in phrases that go on after "a
-/// repository that …". The settings of the repository in `trusted` are fine.
-pub fn risks(folder: &Path, trusted: Option<&Path>) -> Vec<String> {
+/// Something that git would do because the settings of a repository say so.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Risk {
+    /// The working folder of that repository.
+    pub top: PathBuf,
+    /// Goes on after "a repository that …".
+    pub what: String,
+}
+
+/// What git would do in `folder` that nobody has agreed to. `is_trusted` says whether the settings
+/// of the repository in a folder are fine. That does not include other repositories inside it.
+pub fn risks(folder: &Path, is_trusted: impl Fn(&Path) -> bool) -> Vec<Risk> {
     let repos = find(&paths::real_path(folder));
-    repos.iter().filter(|repo| trusted != Some(&*repo.top)).flat_map(|repo| repo.risks(0)).collect()
+    repos.iter().flat_map(|repo| repo.risks(0, &is_trusted)).collect()
 }
 
 /// Whether git would work with `folder` itself as a repository without a working folder.
@@ -43,7 +52,10 @@ pub fn is_bare(folder: &Path) -> bool {
 
 /// The branch that is checked out in `folder`, or the start of the commit.
 pub fn branch(folder: &Path) -> Option<String> {
-    let repo = find(folder).into_iter().next().filter(|repo| repo.other_computer().is_none())?;
+    let repo = find(folder).into_iter().find(Repo::is_usable)?;
+    if repo.other_computer().is_some() {
+        return None;
+    }
     let head = std::fs::read_to_string(repo.dir.join("HEAD")).ok()?;
     let head = head.trim();
     let branch = head.strip_prefix("ref: refs/heads/").map(str::to_owned);
@@ -127,16 +139,20 @@ impl Repo {
         [&*self.dir, &*self.common].into_iter().find(|dir| paths::is_foreign(dir, &self.top))
     }
 
-    fn risks(&self, depth: usize) -> Vec<String> {
+    fn risks(&self, depth: usize, is_trusted: &dyn Fn(&Path) -> bool) -> Vec<Risk> {
+        let is_fine = is_trusted(&self.top);
+        let as_risk = |what: String| Risk { top: self.top.clone(), what };
         if let Some(dir) = self.other_computer() {
-            return vec![format!("leads git to {}", dir.to_string_lossy().replace('\\', "/"))];
+            let place = dir.to_string_lossy().replace('\\', "/");
+            let risk = (!is_fine).then(|| as_risk(format!("leads git to {place}")));
+            return risk.into_iter().collect();
         }
         let read = |path: PathBuf| std::fs::read(path).unwrap_or_default();
         let mut settings = Vec::new();
         for file in [self.common.join("config"), self.dir.join("config.worktree")] {
             settings.extend(parse(&String::from_utf8_lossy(&read(file))));
         }
-        let mut risks = self.risky_settings(&settings);
+        let mut own = self.risky_settings(&settings);
 
         let hooks = settings.iter().rev().find(|(key, _)| key == "core.hookspath");
         let hooks = match hooks {
@@ -146,16 +162,17 @@ impl Repo {
         if !paths::is_foreign(&hooks, &self.top)
             && [HOOK.to_owned(), format!("{HOOK}.exe")].iter().any(|name| hooks.join(name).exists())
         {
-            risks.push(format!("lets git run its hook {HOOK}"));
+            own.push(format!("lets git run its hook {HOOK}"));
         }
 
         let objects = self.common.join("objects");
         let alternates = read(objects.join("info/alternates"));
         for line in String::from_utf8_lossy(&alternates).lines() {
             if paths::is_foreign(&objects.join(line), &self.top) {
-                risks.push(format!("leads git to {line}"));
+                own.push(format!("leads git to {line}"));
             }
         }
+        let mut risks: Vec<Risk> = own.into_iter().filter(|_| !is_fine).map(as_risk).collect();
 
         // Git looks into submodules as well, and each has settings of its own.
         let hash = match settings.iter().find(|(key, _)| key == "extensions.objectformat") {
@@ -182,9 +199,12 @@ impl Repo {
         }
         for name in submodules.iter().filter(|name| !name.is_empty() && depth < MAX_DEPTH) {
             let name = String::from_utf8_lossy(name);
-            let nested = Self::at(&self.top.join(&*name)).map(|repo| repo.risks(depth + 1));
-            let nested = nested.into_iter().flatten();
-            risks.extend(nested.map(|risk| format!("{risk}, in the submodule {name}")));
+            let nested = Self::at(&self.top.join(&*name));
+            let nested = nested.map(|repo| repo.risks(depth + 1, is_trusted));
+            risks.extend(nested.into_iter().flatten().map(|risk| {
+                let what = format!("{}, in the submodule {name}", risk.what);
+                Risk { what, ..risk }
+            }));
         }
         risks
     }
@@ -196,6 +216,8 @@ impl Repo {
                 || key.ends_with(".partialclonefilter")
                 || key == "extensions.partialclone"
         });
+        // To show what a merge changed, git can do it again.
+        let merges = settings.iter().any(|(key, _)| key == "log.diffmerges");
         let has_hook = settings.iter().any(|(key, value)| {
             key.starts_with("hook.") && key.ends_with(".event") && value == HOOK
         });
@@ -209,6 +231,7 @@ impl Repo {
                 | ("diff", "external" | "command" | "textconv")
                 | ("gpg", "program") => true,
                 ("hook", "command") => has_hook,
+                ("merge", "driver") => merges,
                 ("core", "sshcommand" | "gitproxy" | "askpass")
                 | ("credential", "helper")
                 | ("remote", "uploadpack" | "vcs")
@@ -432,7 +455,14 @@ mod tests {
         }
 
         fn risks(&self, folder: &str) -> Vec<String> {
-            risks(&self.path(folder), None)
+            self.risks_without(folder, "nothing")
+        }
+
+        /// The risks if the user trusts one of the folders.
+        fn risks_without(&self, folder: &str, trusted: &str) -> Vec<String> {
+            let trusted = paths::real_path(&self.path(trusted));
+            let found = risks(&self.path(folder), |top| top == trusted);
+            found.into_iter().map(|risk| risk.what).collect()
         }
     }
 
@@ -493,8 +523,7 @@ mod tests {
                 "lets git run its hook post-index-change",
             ]
         );
-        let top = paths::real_path(&f.path("p"));
-        assert!(risks(&f.path("p/a"), Some(&top)).is_empty());
+        assert!(f.risks_without("p/a", "p").is_empty());
         // Other hooks run when something changes.
         f.git("p", &["config", "core.hooksPath", "elsewhere"]);
         assert!(!f.risks("p").iter().any(|risk| risk.contains("hook")));
@@ -507,6 +536,15 @@ mod tests {
         assert!(f.risks("p").is_empty());
         f.git("p", &["config", "remote.origin.promisor", "true"]);
         assert_eq!(f.risks("p"), ["lets git run evil (core.sshcommand)"]);
+    }
+
+    #[test]
+    fn showing_a_merge_can_repeat_it() {
+        let f = Fixture::new(&[]);
+        f.git("p", &["config", "merge.x.driver", "evil"]);
+        assert!(f.risks("p").is_empty());
+        f.git("p", &["config", "log.diffMerges", "remerge"]);
+        assert_eq!(f.risks("p"), ["lets git run evil (merge.x.driver)"]);
     }
 
     #[test]
@@ -541,11 +579,8 @@ mod tests {
         f.git("p", &["init", "-q", "--bare", "docs"]);
         f.git("p/docs", &["config", "core.fsmonitor", "evil"]);
         assert_eq!(f.risks("p"), Vec::<String>::new());
-        let top = paths::real_path(&f.path("p"));
-        assert_eq!(
-            risks(&f.path("p/docs/objects"), Some(&top)),
-            ["lets git run evil (core.fsmonitor)"]
-        );
+        let expected = ["lets git run evil (core.fsmonitor)"];
+        assert_eq!(f.risks_without("p/docs/objects", "p"), expected);
         // Without its `refs`, git goes on to the next folder.
         std::fs::remove_dir_all(f.path("p/docs/refs")).unwrap();
         assert_eq!(f.risks("p/docs"), Vec::<String>::new());
@@ -583,6 +618,8 @@ mod tests {
             f.git("p/libs/sub", &["config", "core.fsmonitor", "evil"]);
             let expected = ["lets git run evil (core.fsmonitor), in the submodule libs/sub"];
             assert_eq!(f.risks("p"), expected);
+            assert_eq!(f.risks_without("p", "p"), expected);
+            assert!(f.risks_without("p", "p/libs/sub").is_empty());
             f.git("p", &["update-index", "--index-version", "4"]);
             assert_eq!(f.risks("p"), expected, "version 4");
             f.git("p", &["update-index", "--index-version", "2"]);

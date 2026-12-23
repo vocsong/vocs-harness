@@ -60,10 +60,16 @@ here, too.
 for any text. Without a `*`, the command has to be exactly that. `Bash` alone means every command.
 
 - In `npm test && rm -rf build`, each command needs to be allowed.
-- `deny` and `ask` rules also look behind wrappers such as `sudo` and `timeout`, into quotes and into
-  `$(…)`. An `allow` rule never does: a command that is too complex to check asks.
-- On Windows, commands run in Git Bash. If there is none, they run in PowerShell; then nothing is
-  taken for harmless, and only rules for the exact command or for all of `Bash` allow something.
+- An `allow` rule is taken by its word. A command that is too complex to check asks, and so does one
+  with a variable in front of it, as in `PATH=. npm test`. Only a few variables that cannot do any harm
+  are fine, such as `CI=1` and `NO_COLOR=1`.
+- `deny` and `ask` rules are taken broadly. They look behind programs that start others, such as `sudo`,
+  `timeout`, `xargs` and `find -exec`, into quotes and into `$(…)`, they know the values of variables
+  that the line sets, and `/usr/bin/git` is `git` for them. If a part of the command is only known when
+  it runs, they apply in doubt.
+- On Windows, commands run in Git Bash. If there is none, they run in PowerShell. There, and in any
+  other [shell](settings.md) than bash that you choose, nothing is taken for harmless, and only rules
+  for the exact command or for all of `Bash` allow something.
 
 ### Files
 
@@ -79,7 +85,8 @@ for any text. Without a `*`, the command has to be exactly that. `Bash` alone me
 
 `deny` and `ask` rules for files also apply to files that a command names: with `Read(.env)` denied,
 `cat .env`, `cat < .env`, `cp .en* x` and `git show HEAD:.env` are refused. This is a best effort. A
-script, or `grep -r` over a whole folder, can still read the file.
+script, or `grep -r` over a whole folder, can still read the file. The agent's own search tools leave
+such files out, and tell it so.
 
 ### Everything else
 
@@ -88,6 +95,7 @@ script, or `grep -r` over a whole folder, can still read the file.
 | `WebFetch(domain:docs.rs)`, `WebFetch(domain:*.example.com)` | pages of a host |
 | `mcp__github`, `mcp__github__get_*`, `mcp__github__create_issue` | the tools of an [MCP server](mcp.md) |
 | `Agent(explore)` | a type of [subagent](customizing.md#subagents) |
+| `Git(~/work/app)` | what the settings of this repository let [git](#what-needs-no-approval) run. Only for `allow` |
 | `my_tool` | a tool of an [extension](extensions.md) |
 
 ## What needs no approval
@@ -97,18 +105,25 @@ script, or `grep -r` over a whole folder, can still read the file.
 
 **Harmless commands**, if they stay in those folders:
 
-- `ls`, `cat`, `head`, `tail`, `wc`, `grep`, `diff`, `jq`, `cut`, `tr`, `stat`, `du`, `echo`, `pwd` and
-  others that can only print,
-- `rg`, `fd`, `find`, `sort`, `tree`, `date`, `file`, `sed -n '1,20p'` and others, as long as they get
-  no option that writes or runs something,
-- `git status`, `log`, `diff`, `show`, `blame`, `grep`, `ls-files` and others that only read,
+- `ls`, `cat`, `head`, `tail`, `wc`, `grep`, `rg`, `fd`, `find`, `diff`, `sort`, `jq`, `cut`, `stat`,
+  `du`, `tree`, `echo`, `test`, `cd`, `sed -n '1,20p'` and others that print something,
+- `git status`, `log`, `diff`, `show`, `blame`, `grep`, `ls-files` and others that look at a
+  repository, also `git branch`, `tag`, `stash list` and `config` as long as they only show something,
 - `--version` of common tools.
 
-A command asks although it looks harmless if its words are only known when it runs (`cat $FILE`), if
-it sets a variable that could change which program runs, or if its structure is too complex to check.
+`vh` has a list of the options with which these programs only read. With any other option, a command
+asks. It also asks if
 
-**Git** can be told to run programs by the settings of a repository. If a repository does that, git
-asks there even for `git status`, until you [trust](#trust) the project or allow that exact command.
+- its words are only known when it runs, as in `cat $FILE`,
+- it sets a variable that could change which program runs, or what that does,
+- a pattern could stand for an option, as in `sort *` in a folder with a file called `-o`,
+- it follows links, as `grep -R`, `find -L` and `diff -r` do, and one of them leads out of the project,
+- its structure is too complex to check.
+
+**Git** can be told to run programs by the settings of a repository, or of a submodule in it. If a
+repository does that, git asks there even for `git status`, until you [trust](#trust) the project or
+allow it for this repository. That adds a rule like `Git(~/work/app)`. A rule for the command, such as
+`Bash(git status)`, does not cover what git starts.
 
 ## Protected files
 
@@ -151,8 +166,8 @@ Trust in a repository does not extend to the git settings of another repository 
   give the agent the means: keep production credentials out of its reach.
 - A [hook](hooks.md) can check calls in ways that rules cannot. It can approve a call instead of you,
   but it cannot overrule a `deny` or `ask` rule.
-- `find -L` and `grep -R` follow links that lead out of the project.
 - On Windows, a path on another computer (`\\server\share`) counts as outside, and nothing contacts
-  that computer before you approve.
+  that computer before you approve. `/tmp` is your temp folder, as in Git Bash. Other folders that only
+  Git Bash knows, such as `/etc`, always ask, and rules for files do not cover them.
 - Git older than 2.38 does not know one of the switches that keep it from using a repository that
   hides in another one.

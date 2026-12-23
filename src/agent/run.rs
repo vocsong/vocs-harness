@@ -289,7 +289,7 @@ impl Inner {
             agents: has("agent"),
             skills: can_look,
             manual: (self.kind.is_none() && can_look).then(|| docs::folder(&self.shared.home)),
-            git_risk: self.engine.git_risks(&self.cwd).into_iter().next(),
+            git_risk: self.engine.git_risks(&self.cwd).into_iter().next().map(|risk| risk.what),
             more,
         };
         let text = prompt::context_message(&facts).await;

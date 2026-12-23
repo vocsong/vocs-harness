@@ -335,7 +335,7 @@ pub fn load(home: &Home, cwd: &Path, trust: Option<bool>) -> Loaded {
         for entry in extensions.into_iter().flatten().flatten() {
             loaded.risks.push(format!("loads the extension {}", entry.file_name().display()));
         }
-        loaded.risks.extend(git::risks(&root, None));
+        loaded.risks.extend(git::risks(&root, |_| false).into_iter().map(|risk| risk.what));
         loaded.needs_trust = !loaded.risks.is_empty();
         // An untrusted project can only make things stricter.
         loaded.settings.permissions.ask.extend(project.permissions.ask);
