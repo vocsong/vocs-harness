@@ -99,6 +99,14 @@ impl Terminal {
         text + &visible(screen)
     }
 
+    /// What is in the row of the cursor, in front of it.
+    fn before_cursor(&self) -> String {
+        let parser = self.parser();
+        let screen = parser.screen();
+        let (row, column) = screen.cursor_position();
+        screen.contents_between(row, 0, row, column)
+    }
+
     /// Whether the cursor is visible.
     pub fn has_cursor(&self) -> bool {
         !self.parser().screen().hide_cursor()
@@ -133,6 +141,16 @@ impl Terminal {
         keys.write_all(bytes).and_then(|()| keys.flush()).unwrap();
     }
 
+    /// Presses enter again and again until there is a certain text.
+    pub async fn hammer_enter_until(&self, text: &str) {
+        let began = Instant::now();
+        while !self.screen().contains(text) {
+            assert!(began.elapsed() < PATIENCE, "this did not come: {text}\n{}", self.screen());
+            self.write(b"\r");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
     /// Presses keys, one after the other.
     pub async fn press(&self, keys: &str) {
         for key in keys.split(' ') {
@@ -141,6 +159,7 @@ impl Terminal {
                 "alt+enter" => b"\x1b\r",
                 "escape" => b"\x1b",
                 "tab" => b"\t",
+                "space" => b" ",
                 "shift+tab" => b"\x1b[Z",
                 "up" => b"\x1b[A",
                 "down" => b"\x1b[B",
@@ -159,7 +178,8 @@ impl Terminal {
     /// Writes a text of one line.
     pub async fn write_text(&self, text: &str) {
         self.write(text.as_bytes());
-        self.wait_for(text).await;
+        // The same text can be somewhere else on the screen.
+        self.wait_until(text, |_| self.before_cursor().ends_with(text)).await;
         tokio::time::sleep(PAUSE).await;
     }
 

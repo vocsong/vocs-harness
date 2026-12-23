@@ -26,12 +26,15 @@ pub(crate) use self::{commands::BUILT_IN, keys::ACTIONS};
 
 pub(super) use self::keys::Keys;
 
-use std::io::{self, Stdout};
+use std::{
+    io::{self, Stdout},
+    time::Instant,
+};
 
 use tokio::sync::mpsc;
 
 use self::{
-    app::{App, Begin},
+    app::{App, Begin, SEEN},
     keys::Action,
     menu::{Choice, Menu, Reply},
     pickers::{session_choices, trust_menu},
@@ -79,19 +82,26 @@ impl Stage {
 
     /// Asks something before there is an agent.
     async fn choose(&mut self, mut menu: Menu) -> anyhow::Result<Answer> {
+        let mut shown = None;
         let answer = loop {
             let mut lines = vec![Line::new("─".repeat(self.screen.width()), ACCENT)];
             let (rows, cursor) = menu.view(self.screen.width(), self.screen.height() - 1);
             lines.extend(rows);
             let cursor = cursor.map(|(row, column)| (row + 1, column));
             self.screen.draw(&[], &lines, cursor)?;
+            let shown = *shown.get_or_insert_with(Instant::now);
             let input = tokio::select! {
                 input = self.inputs.recv() => input.unwrap_or(Input::Closed),
                 () = self.signals.next() => Input::Closed,
             };
+            // What was typed before anybody could read the question is not an answer to it.
+            let is_early = shown.elapsed() < SEEN;
             match input {
                 Input::Key(key) => {
                     let action = self.keys.action(&key);
+                    if is_early && action != Some(Action::Cancel) {
+                        continue;
+                    }
                     match menu.key(&key, action) {
                         Reply::Open | Reply::Turned(_) => {}
                         Reply::Cancelled if action == Some(Action::Cancel) => break Answer::Quit,
@@ -101,6 +111,7 @@ impl Stage {
                         }
                     }
                 }
+                Input::Paste(_) if is_early => {}
                 Input::Paste(text) => menu.insert(&text),
                 Input::Resize => {
                     if self.screen.resize(terminal::size()) {

@@ -58,9 +58,11 @@ pub struct Menu {
     filter: Option<Editor>,
     /// The choices that are ticked, if there can be several.
     ticked: Option<BTreeSet<usize>>,
-    /// The first choice means yes and the last one no, so that `y` and `n` choose them.
+    /// The first choice means yes and the last one no, so that these words stand for them.
     confirms: bool,
     text: Editor,
+    /// What was typed since the last other key and is not in a field.
+    typed: String,
     pub hint: String,
     /// The first line of the body that is visible.
     top: usize,
@@ -82,6 +84,7 @@ impl Menu {
             ticked: None,
             confirms: false,
             text: Editor::default(),
+            typed: String::new(),
             hint: String::new(),
             top: 0,
             drawn: (0, 0),
@@ -99,7 +102,7 @@ impl Menu {
         self
     }
 
-    /// `y` chooses the first choice, and `n` the last one. If that takes text, it only goes there.
+    /// The first choice is a yes, and the last one a no.
     pub fn confirms(mut self) -> Self {
         self.confirms = true;
         self
@@ -145,8 +148,12 @@ impl Menu {
     }
 
     fn choose(&self) -> Reply {
-        let text =
+        let mut text =
             if self.writes() { self.text.written().text.trim().to_owned() } else { String::new() };
+        // The choice itself says that already.
+        if self.confirms && matches!(text.to_lowercase().as_str(), "n" | "no") {
+            text.clear();
+        }
         let current = self.current();
         let mut chosen: Vec<usize> = match &self.ticked {
             Some(ticked) if !ticked.is_empty() => {
@@ -194,75 +201,91 @@ impl Menu {
     }
 
     pub fn key(&mut self, event: &KeyEvent, action: Option<Action>) -> Reply {
+        let Some(action) = action else {
+            if let Some(c) = typed(event) {
+                self.type_in(c);
+            }
+            return Reply::Open;
+        };
+        let typed = std::mem::take(&mut self.typed);
         match action {
-            Some(Action::Stop | Action::Cancel) => return Reply::Cancelled,
-            Some(Action::Send) => return self.choose(),
-            Some(Action::Up) => self.move_by(-1),
-            Some(Action::Down | Action::Complete) => self.move_by(1),
-            Some(Action::PageUp) => self.page(-1),
-            Some(Action::PageDown) => self.page(1),
-            Some(action) if self.writes() => {
+            Action::Stop | Action::Cancel => return Reply::Cancelled,
+            // This ends a line that was meant for something else.
+            Action::Send if !typed.is_empty() && self.named(&typed).is_none() => {}
+            Action::Send => return self.choose(),
+            Action::Up => self.move_by(-1),
+            Action::Down | Action::Complete => self.move_by(1),
+            Action::PageUp => self.page(-1),
+            Action::PageDown => self.page(1),
+            action if self.writes() => {
                 self.text.act(action, self.width);
             }
-            Some(action @ (Action::Left | Action::Right))
-                if self.filter.as_ref().is_none_or(Editor::is_empty) =>
-            {
+            Action::Left | Action::Right if self.filter.as_ref().is_none_or(Editor::is_empty) => {
                 return Reply::Turned(if action == Action::Left { -1 } else { 1 });
             }
-            Some(Action::NewLine) => {}
-            Some(action) => {
+            Action::NewLine => {}
+            action => {
                 if let Some(filter) = &mut self.filter
                     && filter.act(action, self.width)
                 {
                     self.update_filter();
                 }
             }
-            None => {
-                if let Some(c) = typed(event) {
-                    return self.type_in(c);
-                }
-            }
         }
         Reply::Open
     }
 
-    fn type_in(&mut self, c: char) -> Reply {
-        if !self.writes() && self.filter.is_none() {
-            let number = c.to_digit(10).and_then(|digit| (digit as usize).checked_sub(1));
-            if let Some(choice) = number.filter(|number| *number < self.shown.len()) {
+    /// The choice that something typed stands for: by its number, or as a yes or no.
+    fn named(&self, typed: &str) -> Option<usize> {
+        let last = self.shown.len().checked_sub(1)?;
+        if let Ok(number) = typed.parse::<usize>() {
+            return number.checked_sub(1).filter(|choice| *choice <= last);
+        }
+        let begins = |word: &str| !typed.is_empty() && word.starts_with(&typed.to_lowercase());
+        match self.confirms {
+            true if begins("yes") => Some(0),
+            // In a field, the word can be the beginning of more.
+            true if begins("no") && self.field().is_none() => Some(last),
+            _ => None,
+        }
+    }
+
+    /// The choice that takes text.
+    fn field(&self) -> Option<usize> {
+        self.shown.iter().position(|choice| self.choices[*choice].takes_text)
+    }
+
+    /// Typing never chooses anything: it can be the beginning of an answer in words, or meant for
+    /// something else. It only goes to the choice that it stands for, and once it stands for none,
+    /// all of it is text.
+    fn type_in(&mut self, c: char) {
+        if self.writes() || self.filter.is_some() {
+            return self.insert(c.encode_utf8(&mut [0; 4]));
+        }
+        let before = std::mem::take(&mut self.typed);
+        if before.is_empty() && c == ' ' {
+            return self.tick();
+        }
+        let mut typed = format!("{before}{c}");
+        if self.field().is_none() && self.named(&typed).is_none() && self.named(&before).is_some() {
+            // Another number instead of the one before.
+            let last = c.to_string();
+            typed = if self.named(&last).is_some() { last } else { typed };
+        }
+        match self.named(&typed) {
+            Some(choice) => {
                 self.at = choice;
                 if self.writes() {
-                    return Reply::Open;
+                    return;
                 }
-                if self.ticked.is_none() {
-                    return self.choose();
+                match self.ticked {
+                    Some(_) => self.tick(),
+                    None => self.typed = typed,
                 }
-                self.tick();
-                return Reply::Open;
             }
-            if c == ' ' {
-                self.tick();
-                return Reply::Open;
-            }
-            if self.confirms {
-                match c.to_ascii_lowercase() {
-                    'y' => {
-                        self.at = 0;
-                        return self.choose();
-                    }
-                    'n' => {
-                        self.at = self.shown.len().saturating_sub(1);
-                        if !self.writes() {
-                            return self.choose();
-                        }
-                    }
-                    _ => {}
-                }
-                return Reply::Open;
-            }
+            None if self.field().is_some() => self.insert(&typed),
+            None => self.typed = typed,
         }
-        self.insert(c.encode_utf8(&mut [0; 4]));
-        Reply::Open
     }
 
     fn tick(&mut self) {
@@ -276,6 +299,7 @@ impl Menu {
 
     /// Takes typed or pasted text. This never chooses anything by itself.
     pub fn insert(&mut self, text: &str) {
+        let typed = std::mem::take(&mut self.typed);
         if !self.writes() {
             if let Some(filter) = &mut self.filter {
                 filter.insert(text.lines().next().unwrap_or_default());
@@ -283,13 +307,12 @@ impl Menu {
                 return;
             }
             // The only place where text makes sense.
-            let field = self.shown.iter().position(|choice| self.choices[*choice].takes_text);
-            match field {
+            match self.field() {
                 Some(field) => self.at = field,
                 None => return,
             }
         }
-        self.text.insert(text);
+        self.text.insert(&format!("{typed}{text}"));
     }
 
     // Drawing ------------------------------------------------------------------------------------
@@ -481,7 +504,7 @@ mod tests {
     }
 
     #[test]
-    fn a_question_is_answered_with_one_key() {
+    fn only_enter_answers_a_question() {
         assert_eq!(
             approval().shows(40, 20),
             [
@@ -495,30 +518,88 @@ mod tests {
                 "esc to stop"
             ]
         );
-        assert_eq!(approval().press(KeyCode::Char('2')), Reply::Chosen(vec![1], String::new()));
         assert_eq!(approval().press(KeyCode::Enter), Reply::Chosen(vec![0], String::new()));
         assert_eq!(approval().press(KeyCode::Esc), Reply::Cancelled);
-        assert_eq!(approval().press(KeyCode::Char('7')), Reply::Open);
         let mut menu = approval();
         menu.press(KeyCode::Up);
         assert_eq!(menu.press(KeyCode::Enter), Reply::Chosen(vec![2], String::new()));
+        // A number goes to its choice.
+        let mut menu = approval();
+        menu.write("2");
+        assert_eq!(menu.current(), Some(1));
+        assert_eq!(menu.press(KeyCode::Enter), Reply::Chosen(vec![1], String::new()));
+    }
+
+    /// What is chosen once all of this was typed and the enter key was pressed.
+    fn answer(mut menu: Menu, typed: &str) -> Reply {
+        menu.write(typed);
+        menu.press(KeyCode::Enter)
     }
 
     #[test]
-    fn a_confirmation_knows_yes_and_no() {
-        let mut menu = approval().confirms().note(Line::from("This changes much."));
+    fn whatever_is_typed_into_an_approval_approves_nothing() {
+        for text in [
+            "2 folders are enough, please stop",
+            "why do you need this?",
+            "yes, but not now",
+            "yesterday this failed",
+            "2nd one is wrong",
+            "12",
+            "7",
+            "no, use yarn",
+            "never do that",
+        ] {
+            let reply = Reply::Chosen(vec![2], text.to_owned());
+            assert_eq!(answer(approval().confirms(), text), reply);
+        }
+        // Words that stand for a choice.
+        let chosen = |typed: &str| answer(approval().confirms(), typed);
+        for typed in ["", "y", "Y", "ye", "yes", "1", " "] {
+            assert_eq!(chosen(typed), Reply::Chosen(vec![0], String::new()), "{typed:?}");
+        }
+        for typed in ["n", "No", "3"] {
+            assert_eq!(chosen(typed), Reply::Chosen(vec![2], String::new()), "{typed:?}");
+        }
+        // The number of the field is not a part of the text.
+        assert_eq!(chosen("3use yarn"), Reply::Chosen(vec![2], "use yarn".into()));
+        // What was typed before another key is over.
+        let mut menu = approval().confirms();
+        menu.write("y");
+        menu.press(KeyCode::Down);
+        menu.write("1");
+        assert_eq!(menu.press(KeyCode::Enter), Reply::Chosen(vec![0], String::new()));
+        // Pasted text goes on after what was typed.
+        let mut menu = approval().confirms();
+        menu.write("1");
+        menu.insert(" is enough\n");
+        assert_eq!(menu.press(KeyCode::Enter), Reply::Chosen(vec![2], "1 is enough".into()));
+    }
+
+    #[test]
+    fn a_line_for_something_else_is_no_answer() {
+        let trust = || {
+            let choices =
+                vec![Choice::new("Yes", ""), Choice::new("Once", ""), Choice::new("No", "")];
+            Menu::new("Go on?".to_owned(), choices).confirms()
+        };
+        for text in ["fix the bug", "yes please", "2nd", "fix bug 2", "12 of them"] {
+            let mut menu = trust();
+            menu.write(text);
+            assert_eq!(menu.press(KeyCode::Enter), Reply::Open, "{text:?}");
+            assert_eq!(answer(menu, "n"), Reply::Chosen(vec![2], String::new()));
+        }
+        for (typed, choice) in [("2", 1), ("no", 2), ("yes", 0), ("13", 2), ("yn", 2), ("32", 1)] {
+            assert_eq!(
+                answer(trust(), typed),
+                Reply::Chosen(vec![choice], String::new()),
+                "{typed}"
+            );
+        }
+        let mut menu = trust();
+        menu.insert("fix the bug\n");
+        assert_eq!(menu.press(KeyCode::Enter), Reply::Chosen(vec![0], String::new()));
+        let mut menu = trust().note(Line::from("This changes much."));
         assert_eq!(menu.shows(40, 20)[..4], ["Go on?", "", "This changes much.", ""]);
-        menu.write("abc");
-        assert_eq!(menu.current(), Some(0), "other letters mean nothing");
-        menu.write("n");
-        assert_eq!(menu.current(), Some(2));
-        menu.write("yes, but not now");
-        let (reply, text) = (vec![2], "yes, but not now".to_owned());
-        assert_eq!(menu.press(KeyCode::Enter), Reply::Chosen(reply, text));
-        assert_eq!(
-            approval().confirms().press(KeyCode::Char('y')),
-            Reply::Chosen(vec![0], String::new())
-        );
     }
 
     #[test]

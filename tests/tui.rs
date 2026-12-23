@@ -74,23 +74,27 @@ async fn a_command_waits_for_the_answer() {
     assert!(!world.path("first").exists());
     tokio::time::sleep(Duration::from_millis(400)).await;
     vh.press("y").await;
+    assert!(vh.screen().contains("Run this command?"), "a letter is no answer:\n{}", vh.screen());
+    vh.press("enter").await;
 
     vh.wait_for("mkdir second").await;
     vh.wait_for("Run this command?").await;
     assert!(world.path("first").exists());
     tokio::time::sleep(Duration::from_millis(400)).await;
-    vh.press("n").await;
-    vh.send("one is enough").await;
+    // This begins with the number of a choice that would allow it.
+    vh.press("2 space a r e").await;
+    vh.send(" too many").await;
     vh.wait_for("Then I'll stop here.").await;
     assert!(!world.path("second").exists());
-    assert!(world.api.calls()[2].last_input().contains("one is enough"));
+    let answer = world.api.calls()[2].last_input();
+    assert!(answer.contains("2 are too many"), "{answer}");
 
     // The second choice allows such commands from now on.
     vh.send("again").await;
     vh.wait_for("mkdir third").await;
     vh.wait_for("Run this command?").await;
     tokio::time::sleep(Duration::from_millis(400)).await;
-    vh.press("2").await;
+    vh.press("2 enter").await;
     vh.wait_for("All of them are there.").await;
     assert!(world.path("third").exists());
     vh.send("/permissions").await;
@@ -100,28 +104,46 @@ async fn a_command_waits_for_the_answer() {
 
 #[tokio::test]
 async fn whoever_is_typing_does_not_answer_by_accident() {
+    // On a computer that is so busy that keys come a second late, nobody seems to be typing.
+    for _ in 0..5 {
+        if a_question_waits_for_a_pause().await {
+            return;
+        }
+    }
+    panic!("the question takes the keys while someone is typing");
+}
+
+/// Returns whether the keys came so fast that the question had to wait.
+async fn a_question_waits_for_a_pause() -> bool {
     let call = Reply::call("bash", json!({"command": "mkdir made"}));
     let world = World::new([call.slowly(Duration::from_millis(100)), Reply::text("Done.")]).await;
     let vh = start(&world, &[]).await;
     vh.send("make a folder").await;
-    vh.press("y").await;
-    let mut written = 1;
-    while !vh.screen().contains("Run this command?") || written < 12 {
+    let mut field = "> ".to_owned();
+    let asks = |screen: &str| screen.contains("Run this command?");
+    while !asks(&vh.screen()) || field.len() < 14 {
+        field.push('y');
         vh.press("y").await;
-        written += 1;
-        assert!(written < 100, "{}", vh.screen());
+        vh.wait_until("the key", |screen| screen.contains(&field) || !screen.contains("\n> y"))
+            .await;
+        assert!(!world.path("made").exists());
+        if !vh.screen().contains(&field) {
+            return false;
+        }
+        assert!(field.len() < 100, "{}", vh.screen());
     }
-    let field = format!("> {}", "y".repeat(written));
-    vh.wait_for(&field).await;
-    assert!(!world.path("made").exists());
 
     // After a pause the question gets the keys, and the text waits.
     vh.wait_until("the question alone", |screen| !screen.contains(&field)).await;
-    tokio::time::sleep(Duration::from_millis(400)).await;
-    vh.press("y").await;
+    vh.press("enter").await;
+    assert!(asks(&vh.screen()), "this was meant for the text:\n{}", vh.screen());
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert!(!world.path("made").exists());
+    vh.press("enter").await;
     vh.wait_for("Done.").await;
     vh.wait_for(&field).await;
     assert!(world.path("made").exists());
+    true
 }
 
 #[tokio::test]
@@ -176,7 +198,7 @@ async fn going_back_restores_the_prompt_and_the_files() {
     vh.wait_for("now write two  1 file changed since").await;
     vh.press("enter").await;
     vh.wait_for("- a.txt").await;
-    vh.press("1").await;
+    vh.press("1 enter").await;
     vh.wait_for("Files are as they were then: a.txt").await;
     assert_eq!(content(), "one\n");
     let screen = vh.screen();
@@ -203,24 +225,45 @@ async fn questions_and_plans_are_answered_in_the_terminal() {
     assert!(screen.contains("1. Paint it blue"), "{screen}");
     assert_eq!(world.api.calls()[1].last_input(), "The user answered: Blue");
     tokio::time::sleep(Duration::from_millis(400)).await;
-    vh.press("y").await;
+    vh.press("y enter").await;
     vh.wait_for("It is blue now.").await;
     vh.wait_for("accept edits (shift+tab)").await;
     world.check_history();
 }
 
-#[tokio::test]
-async fn a_project_has_to_be_trusted_first() {
-    let world = World::new([Reply::text("Hello."), Reply::text("Hello again.")]).await;
+/// A project with a hook that writes `ran.txt`.
+async fn with_a_hook<const N: usize>(replies: [Reply; N]) -> World {
+    let world = World::new(replies).await;
     let settings = json!({
         "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "echo x > ran.txt"}]}]},
     });
     std::fs::create_dir(world.path(".vocs-harness")).unwrap();
     std::fs::write(world.path(".vocs-harness/settings.json"), settings.to_string()).unwrap();
+    world
+}
 
+#[tokio::test]
+async fn keys_from_before_a_question_do_not_answer_it() {
+    // A computer that is very busy can deliver them later than anybody could have pressed them.
+    for _ in 0..3 {
+        let world = with_a_hook([]).await;
+        let vh = Terminal::start(&world, &[]);
+        vh.hammer_enter_until("Do you trust").await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        if vh.screen().contains("Do you trust") {
+            return;
+        }
+    }
+    panic!("the project is trusted, although nobody has read the question");
+}
+
+#[tokio::test]
+async fn a_project_has_to_be_trusted_first() {
+    let world = with_a_hook([Reply::text("Hello."), Reply::text("Hello again.")]).await;
     let mut vh = Terminal::start(&world, &["hi"]);
     vh.wait_for("- runs a command at Stop: echo x > ran.txt").await;
-    vh.press("n").await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    vh.press("n enter").await;
     vh.wait_for("Hello.").await;
     vh.wait_until("the end", |screen| !screen.contains("to stop")).await;
     vh.press("ctrl+d").await;
@@ -232,7 +275,7 @@ async fn a_project_has_to_be_trusted_first() {
     vh.wait_for("/trust shows them.").await;
     vh.send("/trust").await;
     vh.wait_for("Yes, from the next start on").await;
-    vh.press("y ctrl+d").await;
+    vh.press("y enter ctrl+d").await;
     vh.exit_code().await;
     let vh = Terminal::start(&world, &["hi"]);
     vh.wait_for("Hello again.").await;

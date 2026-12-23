@@ -406,7 +406,7 @@ mod tests {
                 "enter to choose · esc to say no and stop the agent",
             ]
         );
-        assert!(dialog.write("y").is_none());
+        assert!(dialog.write("y\n").is_none());
         assert_eq!(answer.try_recv().unwrap(), Approval::Once);
 
         let answered = |keys: &str| {
@@ -416,12 +416,16 @@ mod tests {
         };
         let rules = vec!["Bash(npm test:*)".to_owned()];
         let always = |scope| Approval::Always { rules: rules.clone(), scope };
-        assert_eq!(answered("2"), always(Scope::Session));
-        assert_eq!(answered("3"), always(Scope::Project));
-        let feedback = Some("use yarn".to_owned());
-        assert_eq!(answered("nuse yarn\n"), Approval::Decline { feedback, stop: false });
-        assert_eq!(answered("4\n"), Approval::Decline { feedback: None, stop: true });
-        assert_eq!(answered("\x1b"), Approval::Decline { feedback: None, stop: true });
+        assert_eq!(answered("2\n"), always(Scope::Session));
+        assert_eq!(answered("3\n"), always(Scope::Project));
+        for text in ["use yarn", "3 folders are enough, please stop", "why do you need this?"] {
+            let feedback = Some(text.to_owned());
+            let decline = Approval::Decline { feedback, stop: false };
+            assert_eq!(answered(&format!("{text}\n")), decline);
+        }
+        for keys in ["4\n", "n\n", "\x1b"] {
+            assert_eq!(answered(keys), Approval::Decline { feedback: None, stop: true });
+        }
     }
 
     #[test]
@@ -512,8 +516,9 @@ mod tests {
             assert!(dialog.write(keys).is_none(), "{keys:?}");
             answer.try_recv().unwrap()
         };
-        assert_eq!(answered(&["a", "b"], false, "2").as_deref(), Some("b"));
+        assert_eq!(answered(&["a", "b"], false, "2\n").as_deref(), Some("b"));
         assert_eq!(answered(&["a", "b"], false, "neither\n").as_deref(), Some("neither"));
+        assert_eq!(answered(&["a", "b"], false, "2 of them\n").as_deref(), Some("2 of them"));
         assert_eq!(answered(&["a", "b"], false, "\x1b"), None);
         assert_eq!(answered(&["a", "b"], true, "12\n").as_deref(), Some("a, b"));
         assert_eq!(answered(&["a", "b"], true, "1and c\n").as_deref(), Some("a, and c"));
@@ -521,8 +526,8 @@ mod tests {
         let (mut dialog, _answer) = ask(&["Yes", "No"], false);
         assert_eq!(dialog.shows()[4..6], ["› 1. Yes", "  2. No"]);
         assert!(!dialog.shows().iter().any(|line| line.contains("else")));
-        assert_eq!(answered(&["Yes", "No"], false, "y").as_deref(), Some("Yes"));
-        assert_eq!(answered(&["Yes", "No"], false, "n").as_deref(), Some("No"));
+        assert_eq!(answered(&["Yes", "No"], false, "y\n").as_deref(), Some("Yes"));
+        assert_eq!(answered(&["Yes", "No"], false, "n\n").as_deref(), Some("No"));
         // Something else has to be said.
         assert!(ask(&["a"], false).0.write("2\n").is_some());
     }
@@ -536,11 +541,11 @@ mod tests {
             answer.try_recv().unwrap()
         };
         assert_eq!(answered(false, "\n"), PlanReview::Approve(Mode::AcceptEdits));
-        assert_eq!(answered(false, "2"), PlanReview::Approve(Mode::Default));
-        assert_eq!(answered(true, "y"), PlanReview::Approve(Mode::BypassPermissions));
+        assert_eq!(answered(false, "2\n"), PlanReview::Approve(Mode::Default));
+        assert_eq!(answered(true, "y\n"), PlanReview::Approve(Mode::BypassPermissions));
         assert_eq!(answered(false, "\x1b"), PlanReview::Decline { feedback: None });
         let feedback = Some("smaller steps".to_owned());
-        assert_eq!(answered(false, "nsmaller steps\n"), PlanReview::Decline { feedback });
+        assert_eq!(answered(false, "smaller steps\n"), PlanReview::Decline { feedback });
     }
 
     #[test]
@@ -549,6 +554,6 @@ mod tests {
         assert!(!dialog.is_void());
         drop(answer);
         assert!(dialog.is_void());
-        assert!(dialog.write("1").is_none());
+        assert!(dialog.write("1\n").is_none());
     }
 }

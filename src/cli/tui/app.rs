@@ -55,7 +55,7 @@ const TWICE: Duration = Duration::from_secs(2);
 /// Whoever is typing does not want to answer a question by accident. People pause between words.
 const PAUSE: Duration = Duration::from_millis(1000);
 /// Keys that come sooner after a question took over were meant for something else.
-const SEEN: Duration = Duration::from_millis(250);
+pub const SEEN: Duration = Duration::from_millis(250);
 /// How long the list of files is good for.
 const FILES: Duration = Duration::from_secs(10);
 
@@ -698,7 +698,10 @@ impl App {
             return self.menu_key(key, action);
         }
         if self.answers() {
-            if self.answering.is_some_and(|since| since.elapsed() < SEEN) {
+            // The next key could still be the one that sends what is in the field.
+            let seen = if self.editor.is_empty() { SEEN } else { PAUSE };
+            let is_early = self.answering.is_some_and(|since| since.elapsed() < seen);
+            if is_early && !matches!(action, Some(Action::Stop | Action::Cancel)) {
                 return;
             }
             if let Some(dialog) = self.dialogs.pop_front() {
