@@ -287,7 +287,7 @@ const PROTECTED: &[&str] = &[
 fn is_harmless(command: &Command) -> bool {
     command.writes.is_empty()
         && match command.words.is_empty() {
-            true => command.env_is_safe(),
+            true => command.env_is_safe() && command.reads.is_empty(),
             false => harmless::check(command).is_some(),
         }
 }
@@ -723,7 +723,10 @@ impl Engine {
         let is_safe = command.env_is_safe();
         if command.words.is_empty() {
             // On its own, `PATH=.` decides which programs the commands after it are.
-            return (!is_safe).then(|| Ask::new("changes a variable for other programs", None));
+            let changes = (!is_safe).then_some("changes a variable for other programs");
+            // `< //server/x` goes to another computer without any program.
+            let opens = (!command.reads.is_empty()).then_some("opens a file for no program");
+            return changes.or(opens).map(|reason| Ask::new(reason, None));
         }
         let line = command.line();
         if (is_safe && allow.iter().any(|rule| rule.allows_exactly(&line)))
@@ -954,6 +957,7 @@ mod tests {
         let Decision::Ask(ask) = f.shell("echo $OPENAI_API_KEY") else { panic!("it is shown") };
         assert_eq!(ask.reason, "can show $OPENAI_API_KEY, which could be a secret");
         assert!(asks(&f.shell("ls > out.txt")));
+        assert!(asks(&f.shell("< a.rs")) && asks(&f.shell("ls; <//server/share/x")));
         assert!(asks(&f.engine.check("web_fetch", &Access::Fetch { host: "x.org".into() })));
         assert_eq!(f.engine.check("ask_user", &Access::None), Decision::Allow);
     }

@@ -315,7 +315,7 @@ const WITH_WORDS: &[(&str, Takes, &str)] = &[
     (
         "xxd",
         OneFile,
-        "-a -autoskip -b -bits -C -c= -cols= -d -E -e -g= -groupsize= -i -include -l= -len= -o= -p \
+        "-a -autoskip -b -bits -C -c= -cols= -d -E -e -g= -i -include -l= -len= -o= -p \
          -plain -postscript -ps -s= -seek= -u",
     ),
 ];
@@ -333,7 +333,7 @@ const VERSIONS: &[(&str, &str, &[&str])] = &[
 /// Programs that only print their arguments, whatever these are.
 const PRINTERS: &[&str] = &["echo", "printf", ":", "true", "false", "exit"];
 
-const DIFFS: &str = "-# -abcDmpRrstuwWz -BCMX? -GIlSU= --abbrev? --anchored= --base --binary \
+const DIFFS: &str = "-# -abcDmpRrstuwWz -BCMX? -U? -GIlS= --abbrev? --anchored= --base --binary \
      --break-rewrites? --cached --cc --check --color? --color-moved? --color-moved-ws= \
      --color-words? --combined-all-paths --compact-summary --cumulative --default-prefix \
      --diff-algorithm= --diff-filter= --dirstat? --dirstat-by-file? --dst-prefix= --exit-code \
@@ -348,7 +348,7 @@ const DIFFS: &str = "-# -abcDmpRrstuwWz -BCMX? -GIlSU= --abbrev? --anchored= --b
      --patch --patch-with-raw --patch-with-stat --patience --pickaxe-all --pickaxe-regex --quiet \
      --raw --relative? --rename-empty --rotate-to= --shortstat --skip-to= --src-prefix= --staged \
      --stat? --stat-count= --stat-graph-width= --stat-name-width= --stat-width= --submodule? \
-     --summary --text --theirs --unified= --word-diff? --word-diff-regex= --ws-error-highlight=";
+     --summary --text --theirs --unified? --word-diff? --word-diff-regex= --ws-error-highlight=";
 
 const COMMITS: &str = "-# -EFgiP -Ln= --after= --all --all-match --alternate-refs --ancestry-path? \
      --author= --author-date-order --basic-regexp --before= --bisect --boundary --branches? \
@@ -818,6 +818,12 @@ fn listed(program: &str, args: &[Word]) -> Option<Reads> {
         "strings" => !args.operands.iter().any(|word| {
             word.starts_with('@') || (word.pattern && word.starts_with(['*', '?', '[']))
         }),
+        // In `-Po x y`, its letters take their values from the next words, one after the other.
+        "tree" => args.texts.iter().all(|value| {
+            value.option.starts_with("--")
+                || value.text.len() == value.word.len()
+                || value.text.chars().all(|c| c.is_ascii_digit())
+        }),
         "ps" => ps_is_harmless(&args),
         "jq" => args.operands.first().is_none_or(|filter| jq_is_harmless(filter)),
         _ => true,
@@ -1054,10 +1060,16 @@ fn git_fits(subcommand: &str, rest: &[Word], args: &Args) -> bool {
         "symbolic-ref" => names.len() <= 1,
         "config" => {
             let reads = ["--get", "--get-all", "--get-regexp", "--get-urlmatch", "--list", "l"];
-            args.has(&reads)
-                || matches!(first, "get" | "list")
-                // A name alone asks for the value, but `edit` opens an editor.
-                || matches!(names[..], [name] if name.contains('.'))
+            let is_verb = matches!(first, "get" | "list");
+            // Behind the name, git takes everything for a new value, also what looks like an option.
+            let name = names.get(usize::from(is_verb));
+            let mut behind =
+                rest.iter().skip_while(|word| name.is_some_and(|name| !std::ptr::eq(*name, *word)));
+            (name.is_none() || !behind.any(|word| word.starts_with('-')))
+                && (args.has(&reads)
+                    || is_verb
+                    // A name alone asks for the value, but `edit` opens an editor.
+                    || matches!(names[..], [name] if name.contains('.')))
         }
         _ => true,
     }
@@ -1102,6 +1114,7 @@ mod tests {
             "diff -u a b",
             "diff -r --brief a b",
             "tree -L 2 -I node_modules",
+            "tree -aL2 -P '*.rs'",
             "du -sh * | sort -h",
             "du -d 1 -h",
             "stat -c %s a",
@@ -1300,6 +1313,9 @@ mod tests {
             "date --se=x",
             "date \"$X\"",
             "date -f x",
+            "tree -Po x out .",
+            "tree -aIo x out",
+            "xxd -groupsize a out",
             "hostname evil",
             "hostname -F x",
             "hostname -f",
@@ -1409,6 +1425,10 @@ mod tests {
             "git config --bool a.b true",
             "git config --all a.b c",
             "git config --unset a.b",
+            "git config user.name --get",
+            "git config core.fsmonitor '--default=; rm x'",
+            "git config -f x a.b -l",
+            "git config get a.b --default x",
             "git config --file a --includes --list",
             "git config --edit",
             "git config edit",
