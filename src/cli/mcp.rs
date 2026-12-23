@@ -214,7 +214,10 @@ fn describe(args: &AddArgs) -> anyhow::Result<Value> {
 }
 
 fn parse(text: &str) -> anyhow::Result<Value> {
-    let server = serde_json::from_str(text).context("the settings are not valid JSON")?;
+    let server = serde_json::from_str(text).with_context(|| {
+        let lost = "the settings are not valid JSON, because the quotes got lost on the way. In Windows PowerShell, write \\\" for each of them";
+        if text.contains('"') { "the settings are not valid JSON" } else { lost }
+    })?;
     check(&server)?;
     Ok(server)
 }

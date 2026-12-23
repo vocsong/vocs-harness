@@ -140,8 +140,11 @@ impl Extensions {
 
     /// Waits until the extensions are ready for the session. Until then they can still add tools.
     pub(crate) async fn settle(&self) {
-        let waiting = std::mem::take(&mut *lock(&self.unsettled));
+        let waiting = lock(&self.unsettled).clone();
         join_all(waiting.iter().map(|extension| extension.sync())).await;
+        // Not earlier: if this was stopped, the next one has to wait for them as well.
+        let is_done = |one: &Arc<Extension>| waiting.iter().any(|other| Arc::ptr_eq(one, other));
+        lock(&self.unsettled).retain(|extension| !is_done(extension));
     }
 
     pub fn list(&self) -> Vec<Arc<Extension>> {

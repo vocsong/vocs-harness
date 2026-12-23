@@ -157,6 +157,11 @@ fn no_session(id: &str) -> RpcError {
 
 #[async_trait]
 impl Handler for Server {
+    /// The agent stops working for somebody who has gone.
+    fn finishes(&self, method: &str) -> bool {
+        method != "session/prompt"
+    }
+
     async fn request(
         self: Arc<Self>,
         method: String,

@@ -111,7 +111,10 @@ impl Inner {
             ("trigger".to_owned(), kind.into()),
             ("custom_instructions".to_owned(), instructions.unwrap_or_default().into()),
         ]);
-        let outcome = self.hook(Event::PreCompact, kind, payload).await;
+        let outcome = tokio::select! {
+            outcome = self.hook(Event::PreCompact, kind, payload) => outcome,
+            () = cancel.cancelled() => return Err("stopped".into()),
+        };
         if let Some(reason) = outcome.block.or(outcome.stop) {
             return Err(format!("a hook blocked it: {reason}"));
         }
@@ -125,7 +128,7 @@ impl Inner {
             Ok((summary, usage)) => {
                 let trigger = trigger.to_owned();
                 let compaction = EntryKind::Compaction { trigger, tokens_before, usage };
-                self.start_over(compaction, &summary, &messages).await;
+                self.start_over(compaction, &summary, &messages, cancel).await;
                 None
             }
             Err(error) => Some(error),
@@ -190,10 +193,20 @@ impl Inner {
     }
 
     /// Opens a new context with the summary, and repeats what is still true.
-    async fn start_over(self: &Arc<Self>, compaction: EntryKind, summary: &str, old: &[Message]) {
+    /// `cancel` only makes the hooks shorter, because the summary is there already.
+    async fn start_over(
+        self: &Arc<Self>,
+        compaction: EntryKind,
+        summary: &str,
+        old: &[Message],
+        cancel: &CancellationToken,
+    ) {
         self.new_context_state();
         if self.kind.is_none() {
-            self.session_started("compact").await;
+            tokio::select! {
+                () = self.session_started("compact") => {}
+                () = cancel.cancelled() => {}
+            }
         }
         let mut entries = self.context_start().await;
         entries.extend(self.hook_context(&[]));

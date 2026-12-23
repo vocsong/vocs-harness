@@ -106,6 +106,21 @@ async fn an_answer_in_several_parts_is_printed_whole() {
     world.check_history();
 }
 
+/// Then nobody asks the model, and it does not have to answer.
+#[tokio::test]
+async fn an_extension_can_take_care_of_a_prompt() {
+    let world = World::new([]).await;
+    let folder = world.home().join("extensions");
+    std::fs::create_dir_all(&folder).unwrap();
+    let source = r#"export default (vh) => {
+        vh.on("input", ({ text }) => text === "ping" ? { action: "handled" } : undefined);
+    };"#;
+    std::fs::write(folder.join("ping.mjs"), source).unwrap();
+    let output = world.run(&["-p", "ping"]).await;
+    assert_eq!((output.status.code(), stdout(&output).as_str()), (Some(0), ""));
+    assert_eq!(world.api.calls().len(), 0);
+}
+
 #[tokio::test]
 async fn json_output_describes_the_run() {
     let replies = || [Reply::new([bash("echo 1")]), Reply::text("done")];
@@ -536,13 +551,15 @@ async fn mcp_servers_can_be_added_checked_and_removed() {
     assert_eq!(run(&["remove", "here", "--scope", "local"]).await.0, 0);
     let (code, text) = run(&["add-json", "here", r#"{"type": "http"}"#]).await;
     assert!(code == 1 && text.contains("have no url"), "{text}");
+    let (code, text) = run(&["add-json", "here", "{type: http}"]).await;
+    assert!(code == 1 && text.contains("the quotes got lost on the way"), "{text}");
     assert_eq!(run(&["remove", "fake"]).await.0, 0);
     assert!(run(&[]).await.1.contains("no MCP servers"));
 }
 
 /// A program that drives `vh rpc`.
 struct Client {
-    _child: Child,
+    child: Child,
     input: ChildStdin,
     lines: Lines<BufReader<ChildStdout>>,
     /// What came while a command waited for its response.
@@ -556,7 +573,7 @@ impl Client {
         let mut child = world.command(&all).stdin(Stdio::piped()).spawn().unwrap();
         let lines = BufReader::new(child.stdout.take().unwrap()).lines();
         let input = child.stdin.take().unwrap();
-        let mut client = Self { input, _child: child, lines, kept: VecDeque::new() };
+        let mut client = Self { input, child, lines, kept: VecDeque::new() };
         client.until(|line| line["type"] == "ready").await;
         client
     }
@@ -727,6 +744,83 @@ async fn a_prompt_that_runs_commands_holds_up_nothing_else() {
     std::fs::write(world.path("go"), "").unwrap();
     client.until(|line| line["type"] == "run_end").await;
     assert!(world.api.calls()[0].last_input().ends_with("Got: it"));
+}
+
+/// An extension or a hook can wait for something when the client stops the agent, and the client can
+/// be who it waits for.
+#[tokio::test]
+async fn a_client_is_heard_at_any_time() {
+    let world = World::new([Reply::text("Hi."), Reply::text("Hello.")]).await;
+    let sure = r#"export default (vh) => vh.on("input", async ({ text }, ctx) => {
+        if (text === "deploy it" && !(await ctx.ui.confirm("Really?"))) return { action: "handled" };
+    });"#;
+    std::fs::write(world.path("sure.mjs"), sure).unwrap();
+    let slow = |event: &str| {
+        let command = format!("echo x > {event}.txt; [ -e free ] || sleep 600");
+        json!([{"hooks": [{"type": "command", "command": command}]}])
+    };
+    let mut settings = world.api.settings();
+    settings["hooks"] = json!({"SessionStart": slow("start"), "PreCompact": slow("compact")});
+    settings["hooks"]["SessionStart"][0]["matcher"] = "clear".into();
+    std::fs::write(world.home().join("settings.json"), settings.to_string()).unwrap();
+    let mut client = Client::start(&world, &["-e", "sure.mjs"]).await;
+
+    client.call(json!({"type": "prompt", "message": "deploy it"})).await.unwrap();
+    let question = client.until(|line| line["type"] == "request").await;
+    client.call(json!({"type": "abort"})).await.unwrap();
+    let (mut end, mut is_withdrawn) = (Value::Null, false);
+    while end.is_null() || !is_withdrawn {
+        let line = client
+            .until(|line| line["type"] == "run_end" || line["type"] == "request_withdrawn")
+            .await;
+        if line["type"] == "run_end" {
+            end = line;
+        } else {
+            is_withdrawn = line["requestId"] == question["requestId"];
+        }
+    }
+    // Nobody has sent it, so it comes back.
+    assert_eq!(end["outcome"]["kind"], "aborted", "{end}");
+    assert!(end["unsent"][0].to_string().contains("deploy it"), "{end}");
+    client.call(json!({"type": "prompt", "message": "hello"})).await.unwrap();
+    client.until(|line| line["type"] == "run_end").await;
+    assert_eq!(world.api.calls().len(), 1);
+    assert!(!world.api.calls()[0].transcript().contains("deploy it"));
+
+    for (command, file) in [("compact", "compact.txt"), ("new_session", "start.txt")] {
+        client.send(json!({"type": command, "id": command})).await;
+        let began = std::time::Instant::now();
+        while !world.path(file).exists() {
+            assert!(began.elapsed() < PATIENCE, "the hook for {command} did not start");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        client.call(json!({"type": "abort"})).await.unwrap();
+        client.until(|line| line["type"] == "response" && line["id"] == command).await;
+    }
+    std::fs::remove_file(world.path("start.txt")).unwrap();
+    client.send(json!({"type": "new_session"})).await;
+    client.send(json!({"type": "shutdown", "id": "end"})).await;
+    client.until(|line| line["type"] == "response" && line["id"] == "end").await;
+    let ended = tokio::time::timeout(PATIENCE, client.child.wait()).await;
+    assert!(ended.expect("it ends").unwrap().success());
+}
+
+/// `printf '…' | vh rpc`
+#[tokio::test]
+async fn a_script_gets_all_responses() {
+    let world = World::new([]).await;
+    let commands = ["set_name", "get_state", "get_commands", "get_models", "get_entries"];
+    let input: Vec<String> = commands
+        .iter()
+        .map(|command| format!("{}\n", json!({"type": command, "name": "Mo"})))
+        .collect();
+    let output = world.run_with_input(&["rpc"], &input.concat()).await;
+    let lines = json_lines(&output);
+    let answered = lines.iter().filter(|line| line["type"] == "response");
+    let answered: Vec<&str> = answered.map(|line| line["command"].as_str().unwrap()).collect();
+    assert_eq!((answered, output.status.code()), (commands.to_vec(), Some(0)));
+    let state = lines.iter().find(|line| line["command"] == "get_state").unwrap();
+    assert_eq!(state["data"]["sessionName"], "Mo", "{state}");
 }
 
 #[tokio::test]

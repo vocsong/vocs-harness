@@ -77,6 +77,7 @@ pub async fn run(args: &StartArgs) -> anyhow::Result<u8> {
 
     // Without a prompt, something can still run: an extension can send messages, too.
     let mut turns = 0;
+    let mut asks = false;
     let mut stopped = false;
     let mut ended = None;
     while is_read {
@@ -98,6 +99,7 @@ pub async fn run(args: &StartArgs) -> anyhow::Result<u8> {
             },
         };
         turns += u32::from(matches!(event, AgentEvent::ReplyEnd { .. }));
+        asks |= matches!(event, AgentEvent::ReplyStart { .. });
         if stream && (args.partial || !is_partial(&event)) {
             is_read = tell(serde_json::to_string(&event)?);
         }
@@ -124,8 +126,9 @@ pub async fn run(args: &StartArgs) -> anyhow::Result<u8> {
         }
         None => (Outcome::Done, message.unwrap_or_default()),
     };
-    // Whoever asked for an answer did not get one.
-    let is_silent = outcome == Outcome::Done && answer.is_empty() && sends;
+    // Whoever asked for an answer did not get one. An extension can also take care of a prompt, and
+    // then nobody asks the model.
+    let is_silent = outcome == Outcome::Done && answer.is_empty() && asks;
     if args.output_format == Format::Text {
         if !answer.is_empty() {
             say(&answer);

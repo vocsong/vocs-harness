@@ -40,6 +40,8 @@ use crate::{
 };
 
 const PROTOCOL: u32 = 1;
+/// How long commands may take that were sent before the end.
+const FINISH: Duration = Duration::from_secs(2);
 
 /// The client. It gets events and questions in the order in which they come up.
 struct Remote {
@@ -205,15 +207,25 @@ pub async fn run(args: &RunArgs) -> anyhow::Result<u8> {
         "state": agent.status(),
     }));
 
+    // This only reads. What a command waits for can be an answer that comes after it, and the client
+    // can stop it at any time.
+    let (queue, commands) = mpsc::unbounded_channel();
+    let mut worker = tokio::spawn(carry_out(agent.clone(), remote.clone(), commands));
     let mut input = BufReader::new(tokio::io::stdin());
+    let mut shutdown = None;
+    let mut is_stopped = false;
     loop {
         // Only a line feed ends a command. JSON strings can hold other Unicode line separators.
         let mut line = Vec::new();
         let read = tokio::select! {
             read = input.read_until(b'\n', &mut line) => read?,
-            () = signals.next() => 0,
+            () = signals.next() => {
+                is_stopped = true;
+                0
+            }
             // Nobody reads what is written.
             _ = &mut writer => {
+                worker.abort();
                 agent.close().await;
                 return Ok(0);
             }
@@ -231,20 +243,56 @@ pub async fn run(args: &RunArgs) -> anyhow::Result<u8> {
                 continue;
             }
         };
-        let command = body["type"].as_str().unwrap_or_default().to_owned();
-        if command == "shutdown" {
-            remote.respond(&body, &command, Ok(Value::Null));
-            break;
+        match body["type"].as_str() {
+            Some("shutdown") => {
+                shutdown = Some(body);
+                break;
+            }
+            Some("answer") => {
+                let answer =
+                    text(&body, "requestId").and_then(|id| remote.answer(id, body.clone()));
+                remote.respond(&body, "answer", answer.map(|()| Value::Null));
+                continue;
+            }
+            // A command before it may be what it is about, and then its turn would never come.
+            Some("abort") => agent.abort(),
+            _ => {}
         }
+        let _ = queue.send(body);
+    }
+    drop(queue);
+    if !is_stopped {
+        tokio::select! {
+            _ = tokio::time::timeout(FINISH, &mut worker) => {}
+            () = signals.next() => {}
+        }
+    }
+    worker.abort();
+    if let Some(body) = shutdown {
+        remote.respond(&body, "shutdown", Ok(Value::Null));
+    }
+    agent.close().await;
+    // Print what is left. The channel closes once nobody can send any more.
+    drop((agent, remote));
+    let _ = tokio::time::timeout(Duration::from_secs(1), writer).await;
+    Ok(0)
+}
+
+/// Carries out commands in the order in which they came.
+async fn carry_out(
+    agent: Agent,
+    remote: Arc<Remote>,
+    mut commands: mpsc::UnboundedReceiver<Value>,
+) {
+    while let Some(body) = commands.recv().await {
+        let command = body["type"].as_str().unwrap_or_default().to_owned();
         // These can take long or ask the user something, so other commands have to get through.
         let is_long = matches!(command.as_str(), "compact" | "bash" | "reload")
             || body["message"].as_str().is_some_and(|text| agent.runs_something(text));
-        let work = {
-            let (agent, remote) = (agent.clone(), remote.clone());
-            async move {
-                let result = handle(&agent, &remote, &command, &body).await;
-                remote.respond(&body, &command, result);
-            }
+        let (agent, remote) = (agent.clone(), remote.clone());
+        let work = async move {
+            let result = handle(&agent, &command, &body).await;
+            remote.respond(&body, &command, result);
         };
         if is_long {
             tokio::spawn(work);
@@ -252,11 +300,6 @@ pub async fn run(args: &RunArgs) -> anyhow::Result<u8> {
             work.await;
         }
     }
-    agent.close().await;
-    // Print what is left. The channel closes once nobody can send any more.
-    drop((agent, remote));
-    let _ = tokio::time::timeout(Duration::from_secs(1), writer).await;
-    Ok(0)
 }
 
 /// Its type is clear from the data.
@@ -299,12 +342,7 @@ async fn send(agent: &Agent, body: &Value, when: When) -> Result<Value, String> 
     Ok(json!({"running": true, "message": message}))
 }
 
-async fn handle(
-    agent: &Agent,
-    remote: &Remote,
-    command: &str,
-    body: &Value,
-) -> Result<Value, String> {
+async fn handle(agent: &Agent, command: &str, body: &Value) -> Result<Value, String> {
     let moved = |result: anyhow::Result<crate::agent::Moved>| match result {
         Ok(moved) => Ok(json!({
             "prompt": moved.prompt,
@@ -346,7 +384,6 @@ async fn handle(
             );
         }
         "clear_queue" => return Ok(json!(agent.take_queue())),
-        "answer" => remote.answer(text(body, "requestId")?, body.clone())?,
 
         "get_state" => return Ok(json!(agent.status())),
         "get_messages" => return Ok(json!(agent.session().context().messages)),

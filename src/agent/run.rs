@@ -147,15 +147,24 @@ impl Inner {
         incoming: Vec<UserInput>,
         cancel: &CancellationToken,
     ) -> Outcome {
-        self.open_context().await;
+        // Extensions, hooks and servers can take long here, or wait for the user.
+        let is_stopped = tokio::select! {
+            () = self.open_context() => false,
+            () = cancel.cancelled() => true,
+        };
+        if is_stopped {
+            self.give_back(incoming);
+            return Outcome::Aborted;
+        }
         self.add_outputs(&mut lock(&self.state));
         if !incoming.is_empty() {
-            match self.admit_all(incoming).await {
-                Admitted::Sent => {}
-                Admitted::Handled => return Outcome::Done,
-                Admitted::Blocked => {
+            match self.admit_all(incoming, cancel).await {
+                Some(Admitted::Sent) => {}
+                Some(Admitted::Handled) => return Outcome::Done,
+                Some(Admitted::Blocked) => {
                     return Outcome::Stopped { reason: "a hook blocked the message".into() };
                 }
+                None => return Outcome::Aborted,
             }
         }
         let mut turns = 0;
@@ -289,7 +298,7 @@ impl Inner {
                 continue;
             }
             if !calls.is_empty() {
-                self.steer().await;
+                self.steer(cancel).await;
                 continue;
             }
             if stop == StopReason::PauseTurn {
@@ -299,7 +308,7 @@ impl Inner {
                 lock(&self.state).notes.push(CUT_OFF.into());
                 continue;
             }
-            if self.steer().await {
+            if self.steer(cancel).await {
                 continue;
             }
             let answer = tokio::select! {
@@ -392,13 +401,31 @@ impl Inner {
         messages.collect()
     }
 
-    /// Adds messages from the user. Returns whether at least one got through.
-    async fn admit_all(self: &Arc<Self>, messages: Vec<UserInput>) -> Admitted {
+    /// Adds messages from the user. `None` if that was stopped, and then those that are left come back
+    /// to the user.
+    async fn admit_all(
+        self: &Arc<Self>,
+        messages: Vec<UserInput>,
+        cancel: &CancellationToken,
+    ) -> Option<Admitted> {
         let mut result = Admitted::Handled;
-        for message in messages {
-            result = result.max(self.admit(message).await);
+        let mut messages = messages.into_iter();
+        while let Some(message) = messages.next() {
+            let admitted = tokio::select! {
+                admitted = self.admit(message.clone()) => admitted,
+                () = cancel.cancelled() => {
+                    self.give_back(std::iter::once(message).chain(messages));
+                    return None;
+                }
+            };
+            result = result.max(admitted);
         }
-        result
+        Some(result)
+    }
+
+    /// Keeps messages for the end of a run that was stopped before it could send them.
+    fn give_back(&self, messages: impl IntoIterator<Item = UserInput>) {
+        lock(&self.state).unsent.get_or_insert_default().splice(0..0, messages);
     }
 
     async fn admit(self: &Arc<Self>, input: UserInput) -> Admitted {
@@ -553,7 +580,7 @@ impl Inner {
     }
 
     /// Sends the messages that arrived while the agent worked. Returns whether there were any.
-    async fn steer(self: &Arc<Self>) -> bool {
+    async fn steer(self: &Arc<Self>, cancel: &CancellationToken) -> bool {
         let messages: Vec<UserInput> = {
             let mut state = lock(&self.state);
             self.add_outputs(&mut state);
@@ -561,7 +588,7 @@ impl Inner {
             self.emit_queue(&state);
             messages
         };
-        !messages.is_empty() && self.admit_all(messages).await == Admitted::Sent
+        !messages.is_empty() && self.admit_all(messages, cancel).await == Some(Admitted::Sent)
     }
 
     /// Adds what the harness has to say to the conversation.

@@ -785,6 +785,28 @@ async fn wrong_requests_get_an_answer() {
     client.close().await;
 }
 
+/// `printf '…' | vh acp`
+#[tokio::test]
+async fn a_script_gets_the_answers_to_everything_that_it_sends() {
+    let world = World::new([]).await;
+    for _ in 0..5 {
+        let mut child = world.command(&["acp"]).stdin(Stdio::piped()).spawn().unwrap();
+        let params = json!({"protocolVersion": 1, "clientCapabilities": {}});
+        let first = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": params});
+        let second = json!({"jsonrpc": "2.0", "id": 2, "method": "session/list", "params": {}});
+        let mut input = child.stdin.take().unwrap();
+        input.write_all(format!("{first}\n{second}\n").as_bytes()).await.unwrap();
+        drop(input);
+        let output = tokio::time::timeout(PATIENCE, child.wait_with_output()).await;
+        let output = output.expect("it ends").unwrap();
+        let answers = String::from_utf8(output.stdout).unwrap();
+        let answers = answers.lines().map(|line| serde_json::from_str::<Value>(line).unwrap());
+        let mut ids: Vec<u64> = answers.filter_map(|answer| answer["id"].as_u64()).collect();
+        ids.sort_unstable();
+        assert_eq!((ids, output.status.code()), (vec![1, 2], Some(0)));
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn a_signal_ends_the_server_and_its_commands() {

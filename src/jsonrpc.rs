@@ -37,6 +37,8 @@ pub const METHOD_NOT_FOUND: i64 = -32601;
 pub const INVALID_PARAMS: i64 = -32602;
 pub const INTERNAL_ERROR: i64 = -32603;
 const CANCELLED: i64 = -32800;
+/// How long requests may take after the end of the input.
+const FINISH: Duration = Duration::from_secs(2);
 /// Never sent: the other side went away before it answered.
 const CLOSED: i64 = 0;
 
@@ -106,6 +108,12 @@ pub trait Handler: Send + Sync + 'static {
 
     fn notification(&self, _method: &str, _params: Value) {}
 
+    /// Whether to finish a request that is still in work when the other side has nothing more to
+    /// say. It gets [`FINISH`] for that.
+    fn finishes(&self, _method: &str) -> bool {
+        false
+    }
+
     /// A line that is not JSON.
     fn unreadable(&self, _line: &str) {}
 }
@@ -124,6 +132,7 @@ struct Served {
     /// Missing once the request was taken back.
     work: Arc<Mutex<Option<Work>>>,
     task: AbortHandle,
+    finishes: bool,
 }
 
 impl Served {
@@ -217,9 +226,25 @@ impl Peer {
                     Err(_) => handler.unreadable(&String::from_utf8_lossy(line)),
                 }
             }
+            tokio::select! {
+                () = reading.finish() => {}
+                () = reading.closing.cancelled() => {}
+            }
             reading.shut();
         });
         peer
+    }
+
+    /// Waits a moment for the requests that are worth it. A script can send everything at once, and
+    /// still wants the answers.
+    async fn finish(&self) {
+        let waits = || lock(&self.state).served.values().any(|served| served.finishes);
+        let wait = async {
+            while waits() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let _ = tokio::time::timeout(FINISH, wait).await;
     }
 
     /// Sends a request. Dropping the answer before it arrives takes the request back.
@@ -312,6 +337,7 @@ impl Peer {
         handler: &Arc<dyn Handler>,
     ) {
         let (sent, answered) = oneshot::channel();
+        let finishes = handler.finishes(&method);
         let work = handler.clone().request(method, params, answered);
         let work = AssertUnwindSafe(work).catch_unwind();
         let mut work: Work = Box::pin(
@@ -343,7 +369,7 @@ impl Peer {
                 let _ = sent.send(());
             }
         });
-        state.served.insert(key, Served { work, task: task.abort_handle() });
+        state.served.insert(key, Served { work, task: task.abort_handle(), finishes });
     }
 
     fn cancel(&self, id: &Value) {
@@ -522,6 +548,10 @@ mod tests {
             lock(&self.seen).push(method.to_owned());
         }
 
+        fn finishes(&self, method: &str) -> bool {
+            method == "later"
+        }
+
         fn unreadable(&self, line: &str) {
             lock(&self.seen).push(format!("? {line}"));
         }
@@ -597,6 +627,20 @@ mod tests {
         until(&echo, "gone").await;
         tokio::time::timeout(Duration::from_secs(5), client.closed()).await.unwrap();
         assert!(client.call("echo", Value::Null).await.unwrap_err().is_closed());
+    }
+
+    /// A script can write all of its requests and close the input at once.
+    #[tokio::test]
+    async fn requests_are_finished_after_the_end_of_the_input() {
+        let echo = Arc::new(Echo::default());
+        let input = "{\"id\":1,\"method\":\"later\"}\n{\"id\":2,\"method\":\"forever\"}\n";
+        let (mut ours, theirs) = tokio::io::duplex(1024);
+        let _server = Peer::start(input.as_bytes(), theirs, CANCEL, |_| echo.clone());
+        let mut output = String::new();
+        let reading = ours.read_to_string(&mut output);
+        tokio::time::timeout(Duration::from_secs(60), reading).await.unwrap().unwrap();
+        assert_eq!(output, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"later\"}\n");
+        until(&echo, "gone").await;
     }
 
     #[tokio::test]
