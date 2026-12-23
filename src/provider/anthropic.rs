@@ -40,6 +40,8 @@ pub const INVALID_JSON: &str = "INVALID_JSON";
 const BINDING_BETA: &str = "thinking-binding-controls-2026-08-01";
 const EFFORT_BETA: &str = "mid-conversation-output-config-2026-07-01";
 const FALLBACK_BETA: &str = "server-side-fallback-2026-07-01";
+/// The API takes no smaller budget for thinking.
+const MIN_BUDGET: u64 = 1024;
 
 pub const LOGIN_HELP: &str = "Run `ant auth login` or set ANTHROPIC_API_KEY. The ant CLI: https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart";
 
@@ -379,13 +381,17 @@ fn render(request: &Request, features: Features, stripped: usize) -> (Value, Vec
             body["thinking"] = thinking;
         }
         Thinking::Budget => {
-            let budget = match request.effort.unwrap_or(Effort::Medium) {
+            let wanted = match request.effort.unwrap_or(Effort::Medium) {
                 Effort::Low => 4_000,
                 Effort::Medium => 10_000,
                 Effort::High => 20_000,
                 Effort::Xhigh | Effort::Max => 32_000,
             };
-            body["thinking"] = json!({"type": "enabled", "budget_tokens": budget});
+            // It is a part of the whole output, and the answer needs room, too.
+            let budget = wanted.min(model.max_output / 4 * 3);
+            if budget >= MIN_BUDGET {
+                body["thinking"] = json!({"type": "enabled", "budget_tokens": budget});
+            }
         }
         Thinking::None | Thinking::Unknown | Thinking::Reasoning => {}
     }
@@ -1096,6 +1102,14 @@ mod tests {
         assert!(body.get("output_config").is_none() && body.get("fallbacks").is_none());
         assert_eq!(body["messages"].as_array().unwrap().len(), 1);
         assert!(betas.is_empty());
+        // The settings can limit the output.
+        let thinking = |max_output| {
+            let mut request = request("claude-haiku-4-5", messages.clone());
+            Arc::make_mut(&mut request.model).max_output = max_output;
+            render(&request, ON, 0).0["thinking"].clone()
+        };
+        assert_eq!(thinking(8_000), json!({"type": "enabled", "budget_tokens": 6_000}));
+        assert_eq!(thinking(1_200), Value::Null);
         // No inline effort: the field at the top follows the current value.
         let (body, _) = render(&request("claude-sonnet-5", messages), ON, 0);
         assert_eq!(body["output_config"]["effort"], "high");

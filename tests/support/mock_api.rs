@@ -621,6 +621,15 @@ fn check(call: &Call) -> Result<Vec<Value>, String> {
     if !binding.is_null() && !betas.contains("thinking-binding-controls-2026-08-01") {
         return Err("thinking.block_binding: Extra inputs are not permitted".into());
     }
+    if let Some(budget) = body["thinking"]["budget_tokens"].as_u64() {
+        if budget < 1024 {
+            let rule = "Input should be greater than or equal to 1024";
+            return Err(format!("thinking.enabled.budget_tokens: {rule}"));
+        }
+        if body["max_tokens"].as_u64().is_none_or(|limit| limit <= budget) {
+            return Err("`max_tokens` must be greater than `thinking.budget_tokens`.".into());
+        }
+    }
     if !matches!(body["container"], Value::Null | Value::String(_)) {
         return Err("container: Input should be a valid string".into());
     }
