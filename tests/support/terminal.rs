@@ -9,10 +9,10 @@ use std::{
 
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
-use super::program::{World, credentials};
-
-/// How long something may take to appear.
-const PATIENCE: Duration = Duration::from_secs(20);
+use super::{
+    PATIENCE,
+    program::{World, credentials},
+};
 
 /// Keys that come closer together than this could be taken for pasted text.
 const PAUSE: Duration = Duration::from_millis(200);
@@ -173,6 +173,16 @@ impl Terminal {
             self.write(bytes);
             tokio::time::sleep(PAUSE).await;
         }
+    }
+
+    /// Goes from choice to choice, and takes the last one. Each key waits until the one before has
+    /// arrived, because a busy computer can deliver them together, as if they were pasted.
+    pub async fn choose(&self, steps: &[(&str, &str)]) {
+        for (key, choice) in steps {
+            self.press(key).await;
+            self.wait_for(&format!("› {choice}")).await;
+        }
+        self.press("enter").await;
     }
 
     /// Writes a text of one line.

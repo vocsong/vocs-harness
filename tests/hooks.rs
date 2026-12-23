@@ -2,14 +2,11 @@
 
 mod support;
 
-use std::{
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{sync::Arc, time::Instant};
 
 use serde_json::{Value, json};
 use support::{
-    MockApi, Reply, call,
+    MockApi, PATIENCE, Reply, call,
     world::{Person, World, answer, bash, until, write_call},
 };
 use vocs_harness::{
@@ -347,7 +344,7 @@ async fn a_hook_in_the_background_can_wake_the_agent() {
     let heard = || world.api.calls().last().unwrap().transcript();
     assert!(heard().contains("the build is broken"), "{}", heard());
     // The other one wakes nobody. What it says goes along with the next request.
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + PATIENCE;
     while !heard().contains("by the way") {
         assert!(Instant::now() < deadline, "{}", heard());
         agent.prompt("and now?").await;

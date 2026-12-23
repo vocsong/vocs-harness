@@ -6,7 +6,7 @@ use std::{sync::Arc, time::Duration};
 
 use serde_json::{Value, json};
 use support::{
-    Reply, call,
+    PATIENCE, Reply, call,
     mcp_server::{Era, HttpServer, run_if_asked, stdio_settings},
     world::{Person, World, answer, until},
 };
@@ -71,6 +71,7 @@ async fn check_server(server: Value) {
     person.answers.lock().unwrap().push_back("Mo".into());
     let agent = world.agent_with(&person, Mode::Default).await;
     let mut events = agent.subscribe();
+    agent.mcp().unwrap().settle(PATIENCE).await;
     assert_eq!(agent.prompt("go").await, Outcome::Done);
 
     let first = world.api.calls()[0].transcript();
@@ -205,7 +206,7 @@ async fn an_old_http_server_may_forget_the_session() {
     let server = HttpServer::start(Era::Old).await;
     let world = world(http_settings(&server), [use_tool("add", json!({"a": 1, "b": 2}))]).await;
     let agent = world.free_agent().await;
-    agent.mcp().unwrap().settle(Duration::from_secs(20)).await;
+    agent.mcp().unwrap().settle(PATIENCE).await;
     server.forget_session();
     agent.prompt("go").await;
     assert_eq!(texts(&agent), ["3"]);

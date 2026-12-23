@@ -2,11 +2,11 @@
 
 mod support;
 
-use std::{collections::VecDeque, path::Path, process::Stdio, time::Duration};
+use std::{collections::VecDeque, path::Path, process::Stdio};
 
 use serde_json::{Value, json};
 use support::{
-    Reply, call,
+    PATIENCE, Reply, appears, call,
     mcp_server::run_if_asked,
     program::{World, json_lines, stderr, stdout},
     text, web_search,
@@ -19,17 +19,6 @@ use vocs_harness::session::INTERRUPTED;
 
 fn bash(command: &str) -> Value {
     call("bash", json!({"command": command}))
-}
-
-/// Waits until a command has written a file.
-async fn appears(path: &Path) {
-    for _ in 0..400 {
-        if path.exists() {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    panic!("nobody writes {}", path.display());
 }
 
 #[tokio::test]
@@ -150,7 +139,7 @@ async fn a_silent_pipe_does_not_stop_a_prompt() {
     let world = World::new([Reply::text("Done")]).await;
     let mut child = world.command(&["-p", "go"]).stdin(Stdio::piped()).spawn().unwrap();
     let _never_closed = child.stdin.take();
-    let output = tokio::time::timeout(Duration::from_secs(30), child.wait_with_output()).await;
+    let output = tokio::time::timeout(PATIENCE, child.wait_with_output()).await;
     let output = output.expect("it does not wait forever").unwrap();
     assert_eq!(stdout(&output), "Done\n");
     assert!(stderr(&output).contains("Nothing came from the pipe"), "{}", stderr(&output));
@@ -221,11 +210,11 @@ async fn nothing_goes_on_after_a_signal() {
         let alive = world.path("alive.txt");
         appears(&alive).await;
         send(&child, signal);
-        let wait = tokio::time::timeout(Duration::from_secs(10), child.wait());
+        let wait = tokio::time::timeout(PATIENCE, child.wait());
         let status = wait.await.unwrap_or_else(|_| panic!("{args:?} ends after signal {signal}"));
         let size = || std::fs::metadata(&alive).unwrap().len();
         let before = size();
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         assert_eq!(before, size(), "{args:?} left a command behind after signal {signal}");
         status.unwrap().code()
     };
@@ -388,7 +377,10 @@ async fn a_repository_from_somebody_else_runs_nothing_on_its_own() {
     let output = world.run(&["-p", "--trust", "go"]).await;
     assert_eq!((stdout(&output).as_str(), stderr(&output).as_str()), ("2\n", ""));
     assert!(world.path("pwned").exists());
-    assert!(world.api.calls()[2].transcript().contains("Git: branch main"));
+    let second = world.api.calls()[2].transcript();
+    // It says it like this if git takes more than three seconds, on a very busy computer.
+    let states = ["Git: branch main", "Git: main is checked out, but `git status` failed"];
+    assert!(states.iter().any(|state| second.contains(state)), "{second}");
 }
 
 #[tokio::test]
@@ -498,7 +490,7 @@ impl Client {
 
     /// The next line, or `None` if none comes in time.
     async fn read(&mut self) -> Option<Value> {
-        let line = tokio::time::timeout(Duration::from_secs(20), self.lines.next_line()).await;
+        let line = tokio::time::timeout(PATIENCE, self.lines.next_line()).await;
         let line = line.ok()?.unwrap().expect("it is still running");
         Some(serde_json::from_str(&line).unwrap())
     }

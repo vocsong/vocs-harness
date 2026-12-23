@@ -6,7 +6,7 @@ use std::{process::Stdio, time::Duration};
 
 use serde_json::{Value, json};
 use support::{
-    Reply, call,
+    PATIENCE, Reply, call,
     mcp_server::{Era, run_if_asked, stdio_settings},
     program::World,
     text,
@@ -78,7 +78,7 @@ impl Client {
     ) -> impl Future<Output = Value> + 'a {
         let caller = std::panic::Location::caller();
         async move {
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+            let deadline = tokio::time::Instant::now() + PATIENCE;
             while let Ok(line) = tokio::time::timeout_at(deadline, self.lines.next_line()).await {
                 let line = line.unwrap().expect("it is still running");
                 let message: Value = serde_json::from_str(&line).unwrap();
@@ -168,7 +168,7 @@ impl Client {
 
     async fn close(mut self) {
         drop(self.input);
-        let status = tokio::time::timeout(Duration::from_secs(20), self.child.wait()).await;
+        let status = tokio::time::timeout(PATIENCE, self.child.wait()).await;
         assert!(status.expect("it ends").unwrap().success());
     }
 }
@@ -758,15 +758,13 @@ async fn a_signal_ends_the_server_and_its_commands() {
     let session = client.new_session().await;
     client.send_prompt(&session, "go").await;
     let size = || std::fs::metadata(world.path("alive.txt")).map_or(0, |data| data.len());
-    for _ in 0..400 {
-        if size() > 0 {
-            break;
-        }
+    let began = std::time::Instant::now();
+    while size() == 0 && began.elapsed() < PATIENCE {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     // SAFETY: sending a signal has no preconditions.
     unsafe { libc::kill(client.child.id().unwrap() as i32, libc::SIGTERM) };
-    let ended = tokio::time::timeout(Duration::from_secs(10), client.child.wait()).await;
+    let ended = tokio::time::timeout(PATIENCE, client.child.wait()).await;
     assert!(ended.expect("it ends").unwrap().success());
     let before = size();
     tokio::time::sleep(Duration::from_millis(500)).await;

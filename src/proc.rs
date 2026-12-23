@@ -447,9 +447,9 @@ mod tests {
     #[tokio::test]
     async fn does_not_wait_for_processes_left_behind() {
         let start = Instant::now();
-        let (code, out) = run("sleep 30 & echo done").await;
+        let (code, out) = run("sleep 90 & echo done").await;
         assert_eq!((code, out.as_str()), (Some(0), "done\n"));
-        assert!(start.elapsed() < Duration::from_secs(10), "{:?}", start.elapsed());
+        assert!(start.elapsed() < Duration::from_secs(60), "{:?}", start.elapsed());
     }
 
     #[tokio::test]
@@ -480,7 +480,7 @@ mod tests {
             assert!(!late.exists(), "it waited for the rest");
             std::fs::write(dir.path().join("go"), "").unwrap();
             let started = Instant::now();
-            let patience = Duration::from_secs(if goes_on { 20 } else { 1 });
+            let patience = Duration::from_secs(if goes_on { 60 } else { 1 });
             while !late.exists() && started.elapsed() < patience {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }

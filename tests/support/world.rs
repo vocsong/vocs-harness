@@ -23,7 +23,7 @@ use vocs_harness::{
     types::Message,
 };
 
-use super::{MockApi, Reply, call};
+use super::{MockApi, PATIENCE, Reply, call};
 
 /// Someone at the keyboard who has made up their mind in advance.
 #[derive(Default)]
@@ -179,7 +179,7 @@ pub async fn until(
             }
         }
     };
-    tokio::time::timeout(Duration::from_secs(20), wait).await.expect("the event arrives")
+    tokio::time::timeout(PATIENCE, wait).await.expect("the event arrives")
 }
 
 pub fn answer(agent: &Agent) -> String {

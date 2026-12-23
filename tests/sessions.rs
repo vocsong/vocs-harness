@@ -2,11 +2,9 @@
 
 mod support;
 
-use std::{path::Path, time::Duration};
-
 use serde_json::{Value, json};
 use support::{
-    Reply, call,
+    Reply, appears, call,
     world::{World, bash, prompt_entry, until, write_call},
 };
 use vocs_harness::{
@@ -20,16 +18,6 @@ fn gate(event: &str, matcher: &str) -> Value {
     let command = "touch began; until [ -e go ]; do sleep 0.05; done";
     let hook = json!({"type": "command", "command": command, "timeout": 30});
     json!({event: [{"matcher": matcher, "hooks": [hook]}]})
-}
-
-async fn exists(path: &Path) {
-    let wait = async {
-        while !path.exists() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    };
-    let result = tokio::time::timeout(Duration::from_secs(20), wait).await;
-    result.unwrap_or_else(|_| panic!("{} does not appear", path.display()));
 }
 
 fn origins(session: &Session) -> Vec<Origin> {
@@ -109,7 +97,7 @@ async fn a_prompt_during_a_switch_goes_to_the_new_session() {
     let old = agent.session().path().unwrap().to_owned();
     let switching = agent.clone();
     let switch = tokio::spawn(async move { switching.new_session().await });
-    exists(&world.path("began")).await;
+    appears(&world.path("began")).await;
 
     agent.send("the second task", When::Later);
     assert!(agent.move_to("x", false).unwrap_err().to_string().contains("working"));
@@ -171,7 +159,7 @@ async fn a_crash_during_a_compaction_loses_nothing() {
     let path = agent.session().path().unwrap().to_owned();
     let compacting = agent.clone();
     let compaction = tokio::spawn(async move { compacting.compact(None).await });
-    exists(&world.path("began")).await;
+    appears(&world.path("began")).await;
 
     // If the program ended now, this is what would be left.
     let copy = path.with_file_name("killed.jsonl");
@@ -213,7 +201,7 @@ async fn the_output_of_a_command_waits_for_its_place() {
     // It does not make the agent work, also not after a compaction.
     let compacting = agent.clone();
     let compaction = tokio::spawn(async move { compacting.compact(None).await });
-    exists(&world.path("began")).await;
+    appears(&world.path("began")).await;
     agent.shell("echo during the compaction", false).await;
     world.write("go", "");
     compaction.await.unwrap().unwrap();
@@ -225,7 +213,7 @@ async fn the_output_of_a_command_waits_for_its_place() {
     std::fs::remove_file(world.path("began")).unwrap();
     let mut events = agent.subscribe();
     agent.send("wait", When::Later);
-    exists(&world.path("began")).await;
+    appears(&world.path("began")).await;
     agent.shell("echo while it worked", false).await;
     agent.abort();
     let end = until(&mut events, |event| matches!(event, AgentEvent::RunEnd { .. })).await;
@@ -244,7 +232,7 @@ async fn esc_while_a_hook_decides_gives_waiting_messages_back() {
     let agent = world.free_agent().await;
     let mut events = agent.subscribe();
     agent.send("one", When::Later);
-    exists(&world.path("began")).await;
+    appears(&world.path("began")).await;
     agent.send("two", When::Later);
     agent.abort();
     let end = until(&mut events, |event| matches!(event, AgentEvent::RunEnd { .. })).await;

@@ -12,7 +12,7 @@ use std::{
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use support::{
-    Call, MockApi, Reply, call, text, web_search,
+    Call, MockApi, PATIENCE, Reply, appears, call, text, web_search,
     world::{Person, World, answer, bash, prompt_entry, until, write_call},
 };
 use vocs_harness::{
@@ -133,13 +133,11 @@ async fn stopping_kills_the_command_and_answers_every_call() {
     let mut events = agent.subscribe();
     agent.send("go", When::Later);
     agent.send("for later", When::Later);
-    while !world.path(marker).exists() {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    appears(&world.path(marker)).await;
     let started = Instant::now();
     agent.abort();
     assert_eq!(agent.wait().await, Outcome::Aborted);
-    assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+    assert!(started.elapsed() < PATIENCE, "{:?}", started.elapsed());
     let end = until(&mut events, |event| matches!(event, AgentEvent::RunEnd { .. })).await;
     let AgentEvent::RunEnd { unsent, .. } = end else { unreachable!() };
     assert_eq!(unsent.iter().map(|input| input.text()).collect::<Vec<_>>(), ["for later"]);
@@ -738,7 +736,7 @@ async fn the_user_can_run_commands_too() {
     let command = tokio::spawn(async move { running.shell("sleep 60", true).await });
     until(&mut events, |event| matches!(event, AgentEvent::ToolStart { .. })).await;
     agent.abort();
-    let output = tokio::time::timeout(Duration::from_secs(20), command).await.unwrap().unwrap();
+    let output = tokio::time::timeout(PATIENCE, command).await.unwrap().unwrap();
     assert!(output.is_error);
     world.check_history();
 }

@@ -73,7 +73,10 @@ async fn a_command_waits_for_the_answer() {
     vh.wait_for("Run this command?").await;
     assert!(!world.path("first").exists());
     tokio::time::sleep(Duration::from_millis(400)).await;
+    vh.press("down").await;
+    vh.wait_for("› 2. Yes, and allow commands like").await;
     vh.press("y").await;
+    vh.wait_for("› 1. Yes").await;
     assert!(vh.screen().contains("Run this command?"), "a letter is no answer:\n{}", vh.screen());
     vh.press("enter").await;
 
@@ -94,7 +97,7 @@ async fn a_command_waits_for_the_answer() {
     vh.wait_for("mkdir third").await;
     vh.wait_for("Run this command?").await;
     tokio::time::sleep(Duration::from_millis(400)).await;
-    vh.press("2 enter").await;
+    vh.choose(&[("2", "2. Yes, and allow commands like")]).await;
     vh.wait_for("All of them are there.").await;
     assert!(world.path("third").exists());
     vh.send("/permissions").await;
@@ -198,7 +201,7 @@ async fn going_back_restores_the_prompt_and_the_files() {
     vh.wait_for("now write two  1 file changed since").await;
     vh.press("enter").await;
     vh.wait_for("- a.txt").await;
-    vh.press("1 enter").await;
+    vh.choose(&[("down", "2. "), ("1", "1. ")]).await;
     vh.wait_for("Files are as they were then: a.txt").await;
     assert_eq!(content(), "one\n");
     let screen = vh.screen();
@@ -219,13 +222,13 @@ async fn questions_and_plans_are_answered_in_the_terminal() {
     vh.send("paint the house").await;
     vh.wait_for("1. Red").await;
     tokio::time::sleep(Duration::from_millis(400)).await;
-    vh.press("down enter").await;
+    vh.choose(&[("down", "2. Blue")]).await;
     vh.wait_for("Carry out this plan?").await;
     let screen = vh.screen();
     assert!(screen.contains("1. Paint it blue"), "{screen}");
     assert_eq!(world.api.calls()[1].last_input(), "The user answered: Blue");
     tokio::time::sleep(Duration::from_millis(400)).await;
-    vh.press("y enter").await;
+    vh.choose(&[("down", "2. Yes, and ask"), ("y", "1. Yes")]).await;
     vh.wait_for("It is blue now.").await;
     vh.wait_for("accept edits (shift+tab)").await;
     world.check_history();
@@ -263,7 +266,7 @@ async fn a_project_has_to_be_trusted_first() {
     let mut vh = Terminal::start(&world, &["hi"]);
     vh.wait_for("- runs a command at Stop: echo x > ran.txt").await;
     tokio::time::sleep(Duration::from_millis(400)).await;
-    vh.press("n enter").await;
+    vh.choose(&[("n", "3. No, leave them off")]).await;
     vh.wait_for("Hello.").await;
     vh.wait_until("the end", |screen| !screen.contains("to stop")).await;
     vh.press("ctrl+d").await;
@@ -275,7 +278,8 @@ async fn a_project_has_to_be_trusted_first() {
     vh.wait_for("/trust shows them.").await;
     vh.send("/trust").await;
     vh.wait_for("Yes, from the next start on").await;
-    vh.press("y enter ctrl+d").await;
+    vh.choose(&[("down", "2. No"), ("y", "1. Yes")]).await;
+    vh.press("ctrl+d").await;
     vh.exit_code().await;
     let vh = Terminal::start(&world, &["hi"]);
     vh.wait_for("Hello again.").await;

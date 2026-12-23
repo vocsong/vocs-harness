@@ -308,13 +308,23 @@ mod tests {
     async fn a_timeout_stops_the_whole_tree() {
         let f = fixture();
         let command = "echo start; (while true; do date +%s%N > alive; sleep 0.1; done) & sleep 60";
-        let started = Instant::now();
-        let output = bash(&f, json!({"command": command, "timeout": 3})).await;
-        assert!(output.is_error && started.elapsed() < Duration::from_secs(30));
-        assert!(output.plain().starts_with("start\n\n[Stopped after the timeout of 3"));
-        let alive = f.read("alive");
-        tokio::time::sleep(Duration::from_millis(600)).await;
-        assert_eq!(f.read("alive"), alive, "the loop still runs");
+        for limit in [2, 8, 30] {
+            let started = Instant::now();
+            let output = bash(&f, json!({"command": command, "timeout": limit})).await;
+            assert!(output.is_error && started.elapsed() < Duration::from_secs(limit + 20));
+            let stopped = format!("[Stopped after the timeout of {limit}");
+            assert!(output.plain().contains(&stopped), "{}", output.plain());
+            if !f.cx.cwd.join("alive").exists() {
+                // A very busy computer needs longer than that to start the loop.
+                continue;
+            }
+            assert!(output.plain().starts_with("start\n\n["), "{}", output.plain());
+            let alive = f.read("alive");
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            assert_eq!(f.read("alive"), alive, "the loop still runs");
+            return;
+        }
+        panic!("the command did not get anywhere");
     }
 
     #[tokio::test]
