@@ -6,7 +6,7 @@ use std::{sync::Arc, time::Duration};
 
 use serde_json::{Value, json};
 use support::{
-    Reply, call, text,
+    MockApi, Reply, call, text,
     world::{Person, World, answer, bash, until, write_call},
 };
 use vocs_harness::{
@@ -149,6 +149,39 @@ async fn what_a_command_allows_ends_with_it() {
     let said = notices(&mut events);
     assert!(said.contains("vh trust"), "{said}");
     world.check_history();
+}
+
+#[tokio::test]
+async fn what_a_command_forbids_reaches_a_subagent_that_goes_on() {
+    let task = |prompt: &str, resume: Option<&str>| {
+        call("agent", json!({"description": "d", "prompt": prompt, "resume": resume}))
+    };
+    let world = World::with(
+        MockApi::start(move |request| match request.last_input().as_str() {
+            "start" => Reply::new([task("the first task", None)]),
+            "Be careful." => {
+                Reply::new([task("touch old", Some("agent_1")), task("touch new", None)])
+            }
+            "again" => Reply::new([task("touch later", Some("agent_1"))]),
+            order if order.starts_with("touch ") && !request.has_tool("agent") => {
+                Reply::new([bash(order)])
+            }
+            // Both are done, but the command is not.
+            results if results.contains("agent_2 made") => Reply::new([bash("touch main")]),
+            _ => Reply::text("done"),
+        })
+        .await,
+    );
+    let command = "---\ndisallowed-tools: Bash(touch:*)\n---\nBe careful.";
+    world.write(".vocs-harness/commands/careful.md", command);
+    let agent = world.free_agent().await;
+    agent.prompt("start").await;
+    assert_eq!(send(&agent, "/careful").await, Ok(Outcome::Done));
+    for name in ["old", "new", "main"] {
+        assert!(!world.path(name).exists(), "{name}");
+    }
+    agent.prompt("again").await;
+    assert!(world.path("later").exists());
 }
 
 #[tokio::test]

@@ -496,7 +496,10 @@ impl Inner {
 
     /// Takes back what a command of the user set, unless the user chose something else since.
     fn end_terms(&self) {
-        self.engine.end_loan();
+        // A subagent works with what was lent to the main agent, which may go on.
+        if self.kind.is_none() {
+            self.engine.end_loan();
+        }
         {
             let mut state = lock(&self.state);
             let Some((model, effort)) = state.own_model.take() else { return };

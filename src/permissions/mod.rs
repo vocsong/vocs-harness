@@ -333,6 +333,13 @@ impl Engine {
         }
     }
 
+    /// Lets the rules that a command has lent to another agent apply here as well. A subagent that
+    /// gets one more task was made before that.
+    pub fn join_loan(&self, other: &Self) {
+        let loan = lock(&other.lent).clone();
+        *lock(&self.lent) = loan;
+    }
+
     pub fn mode(&self) -> Mode {
         let mode = *lock(&self.mode);
         self.own_mode.filter(|_| mode == Mode::Default).unwrap_or(mode)

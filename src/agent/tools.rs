@@ -315,6 +315,7 @@ impl Inner {
             slot = slots.acquire_owned() => slot,
             () = cancel.cancelled() => return ToolOutput::error("Stopped before it began."),
         };
+        child.inner.engine.join_loan(&self.engine);
         let kind = child.inner.kind.as_ref().map_or("general", |kind| &kind.name).to_owned();
         let before = child.session().total_usage();
         let mut events = child.subscribe();
