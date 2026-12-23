@@ -18,7 +18,7 @@ use crate::{
     provider::{Delta, ErrorKind, ProviderError, Request, StreamEvent, stream_with_retries},
     session::{EntryKind, Prefix},
     types::{self, AssistantMessage, Block, Message, Origin, StopReason, ToolCall},
-    util::lock,
+    util::{ellipsize, lock},
 };
 
 const PLAN_ON: &str = "Plan mode is on. Look around and think, but change nothing: edits, and commands that could change something, are refused. Work out what to do and how you will check it.";
@@ -162,11 +162,20 @@ impl Inner {
                 }
                 self.flush_notes();
             }
-            turns += 1;
             let reply = match self.request(cancel).await {
                 Ok(reply) => reply,
                 Err(NoReply::Aborted) => return Outcome::Aborted,
-                Err(NoReply::Failed(error)) if is_too_big(&error) && !compacted => {
+                Err(NoReply::Failed(error)) => {
+                    let is_too_long = error.kind == ErrorKind::ContextTooLong;
+                    let about_images = is_about_images(&error);
+                    // One image too many is fine again in a new context.
+                    let too_many = about_images && error.message.to_lowercase().contains("many");
+                    if about_images && (compacted || !too_many) && self.leave_out_images(&error) {
+                        continue;
+                    }
+                    if compacted || !(is_too_long || (about_images && self.has_images())) {
+                        return Outcome::Failed { error: error.to_string() };
+                    }
                     match self.compact("overflow", None, cancel).await {
                         Ok(()) => {
                             compacted = true;
@@ -174,16 +183,19 @@ impl Inner {
                         }
                         Err(_) if cancel.is_cancelled() => return Outcome::Aborted,
                         Err(reason) => {
+                            let error = if is_too_long {
+                                "The conversation is too long".to_owned()
+                            } else {
+                                error.to_string()
+                            };
                             return Outcome::Failed {
-                                error: format!(
-                                    "The conversation is too long, and it could not be summarized: {reason}"
-                                ),
+                                error: format!("{error}, and it could not be summarized: {reason}"),
                             };
                         }
                     }
                 }
-                Err(NoReply::Failed(error)) => return Outcome::Failed { error: error.to_string() },
             };
+            turns += 1;
             compacted = false;
 
             match reply.stop_reason {
@@ -653,6 +665,26 @@ impl Inner {
         }
     }
 
+    fn has_images(&self) -> bool {
+        lock(&self.session).context().messages.iter().any(Message::has_images)
+    }
+
+    /// Leaves out the images that came since the last reply, because the provider refused one of
+    /// them. All later requests would fail, too. Returns whether there were any.
+    fn leave_out_images(&self, error: &ProviderError) -> bool {
+        let targets = lock(&self.session).new_images();
+        if targets.is_empty() {
+            return false;
+        }
+        let reason = ellipsize(&error.message, 300);
+        self.notice(Level::Warning, format!("An image was left out: {reason}"));
+        let kinds = targets
+            .into_iter()
+            .map(|target| EntryKind::NoImages { target, reason: reason.clone() });
+        self.record_all(kinds);
+        true
+    }
+
     /// Answers calls that must not run because the reply was not complete.
     fn refuse_calls(&self, calls: &[ToolCall], stop: &StopReason) -> super::calls::Batch {
         let reason = match stop {
@@ -714,12 +746,7 @@ impl Inner {
     }
 }
 
-/// Whether a fresh, shorter context would help.
-fn is_too_big(error: &ProviderError) -> bool {
-    let message = error.message.to_lowercase();
-    // Limits on images count over the whole conversation, so one more can break it for good.
-    error.kind == ErrorKind::ContextTooLong
-        || (error.kind == ErrorKind::Invalid
-            && message.contains("image")
-            && message.contains("exceed"))
+/// Whether the provider refused a request because of its images.
+fn is_about_images(error: &ProviderError) -> bool {
+    error.kind == ErrorKind::Invalid && error.message.to_lowercase().contains("image")
 }

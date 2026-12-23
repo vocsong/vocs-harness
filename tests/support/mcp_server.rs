@@ -70,6 +70,7 @@ fn tools(page: usize) -> Value {
         {"name": "crash", "description": "Ends the server", "inputSchema": {"type": "object"}},
         {"name": "picture", "description": "Shows a dot", "inputSchema": {"type": "object"}},
         {"name": "fail", "description": "Does not work", "inputSchema": {"type": "object"}},
+        {"name": "fail_with_picture", "description": "Shows why", "inputSchema": {"type": "object"}},
         {
             "name": "where",
             "description": "Says which region it got",
@@ -201,6 +202,10 @@ fn handle(era: Era, greeted: &mut bool, message: &Value) -> Step {
             ]})),
             "fail" => Step::Result(json!({
                 "content": [{"type": "text", "text": "The disk is full"}], "isError": true,
+            })),
+            "fail_with_picture" => Step::Result(json!({
+                "content": [{"type": "image", "data": PNG, "mimeType": "image/png"}],
+                "isError": true,
             })),
             "where" => Step::Result(say(text("region"))),
             other => Step::Error(-32602, format!("Unknown tool: {other}")),

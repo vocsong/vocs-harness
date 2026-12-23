@@ -209,7 +209,19 @@ impl Inner {
         if !matches!(&compaction, EntryKind::Compaction { trigger, .. } if trigger == "manual") {
             text.push_str("\n\nGo on with the work where it stopped.");
         }
-        entries.push(EntryKind::Message { message: Message::user_from(Origin::Summary, text) });
+        let mut content = vec![Block::text(text)];
+        // Nobody has looked at these yet, and a summary cannot describe them.
+        let answered = old.iter().rposition(|message| matches!(message, Message::Assistant(_)));
+        for message in &old[answered.map_or(0, |at| at + 1)..] {
+            if let Message::User { content: parts, origin } = message
+                && origin.is_human()
+            {
+                let images = parts.iter().filter(|block| matches!(block, Block::Image { .. }));
+                content.extend(images.cloned());
+            }
+        }
+        let message = Message::User { content, origin: Origin::Summary };
+        entries.push(EntryKind::Message { message });
         // All of it at once: if the program ends before this, the old conversation is still there.
         self.record_all(std::iter::once(compaction).chain(entries));
 

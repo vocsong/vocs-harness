@@ -83,6 +83,7 @@ the last entry up to the root; an entry of the type `head` says that it goes on 
 | `label` | `target`, `label` | a name for an entry |
 | `name` | `name` | the name of the session |
 | `head` | `target` | go on from this entry |
+| `no_images` | `target`, `reason` | the provider refused the images of this message, so from here on a text stands in their place |
 | `custom` | `name`, `data` | data of an extension |
 
 The messages:

@@ -461,7 +461,7 @@ mod tests {
         types::{Effort, ToolResult, ToolSpec},
     };
 
-    const ON: Features = Features { reasoning: true, usage_in_stream: true };
+    const ON: Features = Features::ALL;
 
     fn request(model: &str, messages: Vec<Message>) -> (Request, Endpoint) {
         let registry = Registry::new(&Settings::default());

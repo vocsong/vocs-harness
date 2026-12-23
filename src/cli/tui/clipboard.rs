@@ -167,8 +167,9 @@ mod tests {
         assert_eq!(text("text", ""), Ok(None));
         assert_eq!(parse(""), Ok(None));
         assert!(text("image", "not an image").is_err());
-        let png = STANDARD.encode([0x89, b'P', b'N', b'G', 0, 0]);
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==";
         assert!(matches!(parse(&format!("image {png}")), Ok(Some(Content::Image(_)))));
+        assert!(parse(&format!("image {}", &png[..80])).is_err());
         assert_eq!(sequence("hi"), "\x1b]52;c;aGk=\x07");
     }
 }

@@ -300,9 +300,10 @@ pub fn image(bytes: &[u8]) -> Result<ImageSource, String> {
             format_size(MAX_IMAGE as u64)
         ));
     }
-    if let Some((width, height)) = dimensions(bytes)
-        && width.max(height) > MAX_IMAGE_SIDE
-    {
+    let size = dimensions(bytes).filter(|(width, height)| *width > 0 && *height > 0);
+    let (width, height) =
+        size.filter(|_| is_whole(bytes)).ok_or("the image is damaged or not complete")?;
+    if width.max(height) > MAX_IMAGE_SIDE {
         return Err(format!(
             "the image is {width}x{height} pixels, and at most {MAX_IMAGE_SIDE} per side can be shown; scale it down first"
         ));
@@ -310,8 +311,8 @@ pub fn image(bytes: &[u8]) -> Result<ImageSource, String> {
     Ok(ImageSource::base64(kind, base64::engine::general_purpose::STANDARD.encode(bytes)))
 }
 
-/// Like [`image`], for base64. A broken image would make the API reject the whole conversation, so
-/// everything that comes from outside has to pass through here.
+/// Like [`image`], for base64. A broken image makes the API reject the whole request, so everything
+/// that comes from outside has to pass through here.
 pub fn decode_image(data: &str) -> Result<ImageSource, String> {
     let bytes = base64::engine::general_purpose::STANDARD.decode(data);
     image(&bytes.map_err(|_| "the image is not valid base64")?)
@@ -351,22 +352,56 @@ fn dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
                 let bits = u32::from_le_bytes(*bytes.get(21..)?.first_chunk()?);
                 Some(((bits & 0x3fff) + 1, (bits >> 14 & 0x3fff) + 1))
             }
-            _ => {
+            b"VP8X" => {
                 let le24 = |at: usize| Some(le16(at)? | u32::from(*bytes.get(at + 2)?) << 16);
                 Some((le24(24)? + 1, le24(27)? + 1))
             }
+            _ => None,
         },
         _ => {
-            // JPEG: walk through the segments to the one that starts the frame.
-            let mut at = 2;
-            loop {
-                let marker = *bytes.get(at + 1)?;
-                if matches!(marker, 0xc0..=0xcf) && !matches!(marker, 0xc4 | 0xc8 | 0xcc) {
-                    return Some((be16(at + 7)?, be16(at + 5)?));
-                }
-                at += 2 + be16(at + 2)? as usize;
-            }
+            let frame = jpeg_frame(bytes)?;
+            Some((be16(frame + 7)?, be16(frame + 5)?))
         }
+    }
+}
+
+/// Where the frame of a JPEG starts, behind what describes it. A preview in there is an image of
+/// its own.
+fn jpeg_frame(bytes: &[u8]) -> Option<usize> {
+    let mut at = 2;
+    loop {
+        match *bytes.get(at..)?.first_chunk::<4>()? {
+            // Any number of these can come before a marker.
+            [0xff, 0xff, ..] => at += 1,
+            [0xff, 0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf, ..] => return Some(at),
+            [0xff, _, high, low] => at += 2 + usize::from(u16::from_be_bytes([high, low])),
+            _ => return None,
+        }
+    }
+}
+
+/// Whether an image is there to its end. If not, another program may still be writing it.
+fn is_whole(bytes: &[u8]) -> bool {
+    match image_type(bytes) {
+        Some("image/png") => {
+            // Each chunk has a length, a name, its data and a checksum.
+            let mut at = 8;
+            while let Some([a, b, c, d, name @ ..]) =
+                bytes.get(at..).and_then(|rest| rest.first_chunk::<8>())
+            {
+                at += u32::from_be_bytes([*a, *b, *c, *d]) as usize + 12;
+                if name == b"IEND" {
+                    return at <= bytes.len();
+                }
+            }
+            false
+        }
+        Some("image/jpeg") => jpeg_frame(bytes)
+            .is_some_and(|frame| bytes[frame..].windows(2).any(|pair| pair == [0xff, 0xd9])),
+        Some("image/webp") => bytes[4..]
+            .first_chunk()
+            .is_some_and(|size| u32::from_le_bytes(*size) as usize + 8 <= bytes.len()),
+        _ => true,
     }
 }
 
@@ -532,10 +567,13 @@ mod tests {
         assert_eq!(listing, "Main.rs\ndata.bin\nempty\nlatin\nwide");
     }
 
+    /// Looks like a whole image from the outside.
     fn png(width: u32, height: u32) -> Vec<u8> {
         let mut bytes = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
         bytes.extend(width.to_be_bytes());
         bytes.extend(height.to_be_bytes());
+        bytes.extend([8, 0, 0, 0, 0, 0, 0, 0, 0]);
+        bytes.extend(b"\0\0\0\x03IDATabc\0\0\0\0\0\0\0\0IEND\0\0\0\0");
         bytes
     }
 
@@ -550,8 +588,34 @@ mod tests {
         );
         let huge = f.run(&Read, json!({"path": "huge.png"})).await;
         assert!(huge.is_error && huge.plain().contains("9000x10"), "{}", huge.plain());
+        f.write("half.png", &png(20, 10)[..50]);
+        let half = f.run(&Read, json!({"path": "half.png"})).await;
+        assert!(half.is_error && half.plain().contains("not complete"), "{}", half.plain());
         f.cx.images = false;
         assert!(f.run(&Read, json!({"path": "small.png"})).await.is_error);
+    }
+
+    #[test]
+    fn only_whole_images_are_sent() {
+        let whole = png(7, 8);
+        assert!(image(&whole).is_ok());
+        assert!((0..whole.len()).all(|end| image(&whole[..end]).is_err()));
+        assert!(image(&png(0, 8)).is_err());
+
+        // The preview in the description has an end of its own.
+        let mut jpeg = vec![0xff, 0xd8, 0xff, 0xe1, 0, 6, 0xff, 0xd8, 0xff, 0xd9];
+        jpeg.extend([0xff, 0xff, 0xc2, 0, 11, 8, 0, 30, 0, 40, 1, 1, 0x11, 0]);
+        jpeg.extend([0xff, 0xda, 0, 2, 1, 2, 3, 0xff, 0, 4]);
+        assert_eq!(dimensions(&jpeg), Some((40, 30)));
+        assert!(image(&jpeg).is_err());
+        jpeg.extend([0xff, 0xd9, b'\n']);
+        assert!(image(&jpeg).is_ok());
+
+        let mut webp = b"RIFF\x16\0\0\0WEBPVP8X\x0a\0\0\0\0\0\0\0".to_vec();
+        webp.extend([99, 0, 0, 49, 0]);
+        assert!(image(&webp).is_err());
+        webp.push(0);
+        assert!(image(&webp).is_ok());
     }
 
     #[test]

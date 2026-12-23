@@ -115,6 +115,11 @@ pub enum EntryKind {
     Head {
         target: Option<String>,
     },
+    /// The provider refused the images of a message. From here on, a text stands in their place.
+    NoImages {
+        target: String,
+        reason: String,
+    },
     /// Data that an extension keeps with the session.
     Custom {
         name: String,
@@ -434,13 +439,24 @@ impl Session {
 
     pub fn context(&self) -> Context {
         let mut context = Context::default();
+        // The entries that the messages come from.
+        let mut ids = Vec::new();
         for entry in self.current_path() {
             match &entry.kind {
                 EntryKind::Prefix(prefix) => context.prefix = Some(prefix.clone()),
-                EntryKind::Message { message } => context.messages.push(message.clone()),
+                EntryKind::Message { message } => {
+                    context.messages.push(message.clone());
+                    ids.push(&entry.id);
+                }
                 EntryKind::Compaction { .. } => {
                     context.messages.clear();
+                    ids.clear();
                     context.prefix = None;
+                }
+                EntryKind::NoImages { target, reason } => {
+                    if let Some(at) = ids.iter().position(|id| *id == target) {
+                        context.messages[at].leave_out_images(reason);
+                    }
                 }
                 EntryKind::Model { provider, model } => {
                     context.model = Some((provider.clone(), model.clone()));
@@ -451,6 +467,26 @@ impl Session {
             }
         }
         context
+    }
+
+    /// The messages with images that no reply has come to yet.
+    pub fn new_images(&self) -> Vec<String> {
+        let mut found = Vec::new();
+        let mut left_out = Vec::new();
+        for entry in self.current_path().into_iter().rev() {
+            match &entry.kind {
+                EntryKind::Compaction { .. }
+                | EntryKind::Message { message: Message::Assistant(_) } => break,
+                EntryKind::NoImages { target, .. } => left_out.push(target),
+                EntryKind::Message { message }
+                    if message.has_images() && !left_out.contains(&&entry.id) =>
+                {
+                    found.push(entry.id.clone());
+                }
+                _ => {}
+            }
+        }
+        found
     }
 
     /// Copies the path to `at` into a new session.
@@ -574,7 +610,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::types::{AssistantMessage, StopReason};
+    use crate::types::{AssistantMessage, ImageSource, StopReason};
 
     fn assistant(text: &str) -> Message {
         Message::Assistant(AssistantMessage {
@@ -648,6 +684,26 @@ mod tests {
         assert!(session.context().prefix.is_none());
         session.append_message(Message::user_from(Origin::Summary, "summary"));
         assert_eq!(texts(&session), ["summary"]);
+    }
+
+    #[test]
+    fn images_that_were_refused_are_left_out_from_there_on() {
+        let mut session = Session::create(None, Path::new("/w"), None);
+        let image = Block::Image { source: ImageSource::base64("image/png", "x") };
+        let picture = || Message::User { content: vec![image.clone()], origin: Origin::Prompt };
+        session.append_message(picture());
+        session.append_message(Message::Assistant(AssistantMessage::default()));
+        assert!(session.new_images().is_empty(), "the reply shows that this one is fine");
+        let new = session.append_message(picture());
+        assert_eq!(session.new_images(), [new.as_str()]);
+
+        session.append(EntryKind::NoImages { target: new.clone(), reason: "too odd".into() });
+        assert!(session.new_images().is_empty());
+        let messages = session.context().messages;
+        assert!(messages[0].has_images() && !messages[2].has_images());
+        assert_eq!(messages[2].text(), "[An image was here, but it could not be sent: too odd]");
+        session.checkout(Some(&new)).unwrap();
+        assert!(session.context().messages[2].has_images());
     }
 
     #[test]

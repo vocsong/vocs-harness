@@ -2,10 +2,14 @@
 
 mod support;
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
-use serde_json::json;
-use support::{MockApi, Reply, call, text, web_search};
+use serde_json::{Value, json};
+use support::{MockApi, Reply, call, mock_api::read_request, text, web_search};
+use tokio::{io::AsyncWriteExt, net::TcpListener};
 use vocs_harness::{
     config::Settings,
     provider::{
@@ -24,7 +28,11 @@ struct Chat {
 
 impl Chat {
     fn new(api: &MockApi, model: &str) -> Self {
-        let settings: Settings = serde_json::from_value(api.settings()).unwrap();
+        Self::with(api.settings(), model)
+    }
+
+    fn with(settings: Value, model: &str) -> Self {
+        let settings: Settings = serde_json::from_value(settings).unwrap();
         let registry = Registry::new(&settings);
         let (model, _) = registry.resolve(model).unwrap();
         let tool = ToolSpec {
@@ -33,7 +41,7 @@ impl Chat {
             input_schema: json!({"type": "object", "properties": {"path": {"type": "string"}}}),
         };
         Self {
-            provider: registry.provider("anthropic").unwrap(),
+            provider: registry.provider(&model.provider).unwrap(),
             request: Request {
                 model,
                 prefix: Arc::new(Prefix {
@@ -260,6 +268,121 @@ async fn another_model_can_continue_the_conversation() {
 }
 
 /// Waits for something that takes a moment.
+/// A stand-in for OpenAI's Responses API. It keeps nothing, so it knows only reasoning that comes
+/// back encrypted. `refuse` says what else is wrong with a request.
+async fn responses_api(
+    refuse: impl Fn(&Value) -> Option<&'static str> + Send + 'static,
+) -> (Value, Arc<Mutex<Vec<Value>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let bodies: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let seen = bodies.clone();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let Ok(Some((_, body))) = read_request(&mut stream).await else { continue };
+            let body: Value = serde_json::from_slice(&body).unwrap();
+            seen.lock().unwrap().push(body.clone());
+            let items = body["input"].as_array().unwrap();
+            let is_lost = |item: &Value| {
+                item["type"] == "reasoning" && !item["encrypted_content"].is_string()
+            };
+            let problem = refuse(&body)
+                .or_else(|| items.iter().any(is_lost).then_some("Item with id 'rs_1' not found."));
+            let (status, kind, text) = if let Some(problem) = problem {
+                ("400 Bad Request", "application/json", json!({"error": problem}).to_string())
+            } else {
+                let mut reasoning = json!({"type": "reasoning", "id": "rs_1", "summary": []});
+                if body["include"] == json!(["reasoning.encrypted_content"]) {
+                    reasoning["encrypted_content"] = "gAAAA".into();
+                }
+                let answer = if items.iter().any(|item| item["type"] == "function_call_output") {
+                    let text = json!([{"type": "output_text", "text": "It works."}]);
+                    json!({"type": "message", "id": "msg_1", "role": "assistant", "content": text})
+                } else {
+                    json!({"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "read", "arguments": "{}"})
+                };
+                let item = |index: usize, item: Value| json!({"type": "response.output_item.done", "output_index": index, "item": item});
+                let end =
+                    json!({"type": "response.completed", "response": {"status": "completed"}});
+                let events = [item(0, reasoning), item(1, answer), end];
+                let text = events.iter().map(|event| format!("data: {event}\n\n")).collect();
+                ("200 OK", "text/event-stream", text)
+            };
+            let head = format!(
+                "HTTP/1.1 {status}\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                text.len()
+            );
+            stream.write_all((head + &text).as_bytes()).await.unwrap();
+        }
+    });
+    (json!({"providers": {"openai": {"baseUrl": url, "apiKey": "test"}}}), bodies)
+}
+
+/// What each request says about reasoning, and how many items with reasoning it has.
+fn reasoning(bodies: &Mutex<Vec<Value>>) -> Vec<(bool, Value, usize)> {
+    let count = |body: &Value| {
+        let items = body["input"].as_array().unwrap().iter();
+        items.filter(|item| item["type"] == "reasoning").count()
+    };
+    let bodies = bodies.lock().unwrap();
+    bodies
+        .iter()
+        .map(|body| (body["include"].is_array(), body["reasoning"].clone(), count(body)))
+        .collect()
+}
+
+#[tokio::test]
+async fn openai_gets_its_reasoning_back_whatever_it_accepts() {
+    let both = json!({"summary": "auto", "effort": "medium"});
+    let effort = json!({"effort": "medium"});
+
+    // A model that is newer than this program.
+    let (settings, bodies) = responses_api(|_| None).await;
+    let mut chat = Chat::with(settings, "openai/gpt-9");
+    assert_eq!(chat.turn().await.unwrap().stop_reason, StopReason::ToolUse);
+    assert_eq!(chat.turn().await.unwrap().text(), "It works.");
+    assert_eq!(reasoning(&bodies), [(true, Value::Null, 0), (true, Value::Null, 1)]);
+
+    // An organization that OpenAI does not know well enough.
+    let (settings, bodies) = responses_api(|body| {
+        let has_summary = body["reasoning"]["summary"].is_string();
+        has_summary.then_some("Your organization must be verified to generate reasoning summaries.")
+    })
+    .await;
+    let mut chat = Chat::with(settings, "openai/gpt-5.5");
+    chat.turn().await.unwrap();
+    assert!(
+        chat.events.iter().any(|event| matches!(event, StreamEvent::Delta(Delta::Notice(text)) if text.contains("must be verified")))
+    );
+    assert_eq!(chat.turn().await.unwrap().text(), "It works.");
+    let expected = [(true, both.clone(), 0), (true, effort.clone(), 0), (true, effort, 1)];
+    assert_eq!(reasoning(&bodies), expected);
+
+    // A model that does not think at all.
+    let (settings, bodies) = responses_api(|body| {
+        let asks = body.get("include").is_some();
+        asks.then_some("Encrypted content is not supported with this model.")
+    })
+    .await;
+    let mut chat = Chat::with(settings, "openai/gpt-9");
+    chat.turn().await.unwrap();
+    assert_eq!(chat.turn().await.unwrap().text(), "It works.");
+    let nothing = (false, Value::Null, 0);
+    assert_eq!(reasoning(&bodies), [(true, Value::Null, 0), nothing.clone(), nothing]);
+
+    // Reasoning from the time before the user changed the key.
+    let (settings, bodies) = responses_api(|body| {
+        let has_old = body["input"].to_string().contains("gAAAA");
+        has_old.then_some("The encrypted content gAAAA could not be verified.")
+    })
+    .await;
+    let mut chat = Chat::with(settings, "openai/gpt-5.5");
+    chat.turn().await.unwrap();
+    assert_eq!(chat.turn().await.unwrap().text(), "It works.");
+    let expected = [(true, both.clone(), 0), (true, both.clone(), 1), (false, both, 0)];
+    assert_eq!(reasoning(&bodies), expected);
+}
+
 async fn until(is_so: impl Fn() -> bool, problem: &str) {
     for _ in 0..1000 {
         if is_so() {

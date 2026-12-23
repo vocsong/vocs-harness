@@ -25,6 +25,8 @@ pub struct Price {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Thinking {
     None,
+    /// Nobody has said whether it does.
+    Unknown,
     /// Claude 4.6 and later decide for themselves, guided by the effort.
     Adaptive,
     /// Older Claude models take a token budget.
@@ -70,7 +72,7 @@ impl Model {
             price: None,
             long_price: None,
             images: false,
-            thinking: Thinking::None,
+            thinking: Thinking::Unknown,
             efforts: Vec::new(),
             default_effort: None,
             notes: false,
@@ -299,12 +301,20 @@ fn configured_model(provider: &str, config: &ModelConfig, base: Option<&Model>) 
     if let Some(images) = config.images {
         model.images = images;
     }
-    if config.reasoning == Some(true) && model.efforts.is_empty() {
-        model.thinking = Thinking::Reasoning;
-        model.efforts = [Effort::Low, Effort::Medium, Effort::High]
-            .map(|effort| (effort, effort.as_str().to_owned()))
-            .into();
-        model.default_effort = Some(Effort::Medium);
+    match config.reasoning {
+        Some(true) if model.efforts.is_empty() => {
+            model.thinking = Thinking::Reasoning;
+            model.efforts = [Effort::Low, Effort::Medium, Effort::High]
+                .map(|effort| (effort, effort.as_str().to_owned()))
+                .into();
+            model.default_effort = Some(Effort::Medium);
+        }
+        Some(false) => {
+            model.thinking = Thinking::None;
+            model.efforts.clear();
+            model.default_effort = None;
+        }
+        _ => {}
     }
     model
 }

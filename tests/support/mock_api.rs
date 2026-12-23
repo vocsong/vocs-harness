@@ -180,6 +180,10 @@ impl Call {
         lines.collect::<Vec<_>>().join("\n")
     }
 
+    pub fn images(&self) -> usize {
+        self.body["messages"].to_string().matches(r#""type":"image""#).count()
+    }
+
     pub fn has_tool(&self, name: &str) -> bool {
         self.body["tools"]
             .as_array()
@@ -667,6 +671,14 @@ fn check(call: &Call) -> Result<Vec<Value>, String> {
                 }
             }
             "user" => {
+                for block in blocks.iter().filter(|block| block["is_error"] == true) {
+                    let parts = block["content"].as_array().map_or(&[][..], Vec::as_slice);
+                    if parts.is_empty() || parts.iter().any(|part| part["type"] != "text") {
+                        return Err(format!(
+                            "messages.{index}: the content of a `tool_result` with `is_error` must be text and cannot be empty"
+                        ));
+                    }
+                }
                 let results: Vec<&str> = blocks
                     .iter()
                     .filter_map(|block| block["tool_use_id"].as_str())

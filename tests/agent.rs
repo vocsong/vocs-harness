@@ -9,15 +9,17 @@ use std::{
     time::{Duration, Instant},
 };
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use support::{
     Call, MockApi, Reply, call, text, web_search,
     world::{Person, World, answer, bash, prompt_entry, until, write_call},
 };
 use vocs_harness::{
-    agent::{Agent, AgentEvent, Approval, Outcome, PlanReview, Scope, When},
+    agent::{Agent, AgentEvent, Approval, Outcome, PlanReview, Scope, UserInput, When},
     permissions::Mode,
     session::{INTERRUPTED, Session},
+    tools::files::decode_image,
     types::{AssistantMessage, Block, Effort, Message, Origin, StopReason},
 };
 
@@ -515,6 +517,77 @@ async fn a_request_that_is_too_long_is_summarized_from_a_transcript() {
     assert_eq!(summary.messages().len(), 1);
     assert!(summary.last_input().contains("Assistant calls bash"), "{}", summary.last_input());
     assert_eq!(answer(&agent), "all done");
+    world.check_history();
+}
+
+/// A prompt with a picture that looks whole from the outside.
+fn picture(text: &str) -> UserInput {
+    let data = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==";
+    let source = decode_image(data).unwrap();
+    let content = vec![Block::text(text), Block::Image { source }];
+    UserInput { content, origin: Origin::Prompt }
+}
+
+#[tokio::test]
+async fn a_picture_that_the_api_refuses_is_left_out_for_good() {
+    let mut replies = 0;
+    let api = MockApi::start(move |call| {
+        if call.images() > 0 {
+            return Reply::error(400, "invalid_request_error", "Could not process image");
+        }
+        replies += 1;
+        match replies {
+            1 => Reply::call("read", json!({"path": "shot.png"})),
+            _ => Reply::text("I cannot see it."),
+        }
+    });
+    let world = World::with(api.await);
+    let Block::Image { source } = &picture("").content[1] else { unreachable!() };
+    std::fs::write(world.path("shot.png"), STANDARD.decode(&source.data).unwrap()).unwrap();
+    let agent = world.free_agent().await;
+    let mut events = agent.subscribe();
+    assert_eq!(agent.prompt("look at the screenshot").await, Outcome::Done);
+    let notice = until(&mut events, |event| matches!(event, AgentEvent::Notice { .. })).await;
+    let text = "An image was left out: Could not process image";
+    assert!(matches!(&notice, AgentEvent::Notice { text: own, .. } if own == text), "{notice:?}");
+    assert_eq!(agent.prompt(picture("and at this one")).await, Outcome::Done);
+    let path = agent.session().path().unwrap().to_owned();
+    agent.close().await;
+    drop(agent);
+
+    let agent = Agent::start(world.options(Session::open(&path).unwrap())).await.unwrap();
+    assert_eq!(agent.prompt("go on").await, Outcome::Done);
+    let calls = world.api.calls();
+    let images: Vec<usize> = calls.iter().map(Call::images).collect();
+    assert_eq!(images, [0, 1, 0, 1, 0, 0]);
+    let last = calls[5].transcript();
+    let hint = "[An image was here, but it could not be sent: Could not process image]";
+    assert_eq!(last.matches(hint).count(), 2, "{last}");
+    world.check_history();
+}
+
+#[tokio::test]
+async fn a_new_context_helps_when_older_pictures_are_too_much() {
+    let refuse = |message| Reply::error(400, "invalid_request_error", message);
+    let world = World::new([
+        Reply::text("A dot."),
+        // The history cannot change, so only a new context gets rid of a picture in it.
+        refuse("This image is not supported"),
+        Reply::text("SUMMARY: a dot"),
+        Reply::text("All right."),
+        refuse("The image exceeds the size for many-image requests"),
+        Reply::text("SUMMARY: still a dot"),
+        Reply::text("Another dot."),
+    ])
+    .await;
+    let agent = world.free_agent().await;
+    for prompt in [picture("look"), "go on".into(), picture("and this?")] {
+        assert_eq!(agent.prompt(prompt).await, Outcome::Done);
+    }
+    // The picture that nobody has seen yet goes with the summary.
+    let images: Vec<usize> = world.api.calls().iter().map(Call::images).collect();
+    assert_eq!(images, [1, 1, 0, 0, 1, 0, 1]);
+    assert_eq!(answer(&agent), "Another dot.");
     world.check_history();
 }
 

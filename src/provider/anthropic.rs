@@ -387,7 +387,7 @@ fn render(request: &Request, features: Features, stripped: usize) -> (Value, Vec
             };
             body["thinking"] = json!({"type": "enabled", "budget_tokens": budget});
         }
-        Thinking::None | Thinking::Reasoning => {}
+        Thinking::None | Thinking::Unknown | Thinking::Reasoning => {}
     }
     // Where changes are messages, the field at the top keeps its first value.
     let effort = if inline_effort {
@@ -577,15 +577,23 @@ fn lost_calls<'a>(message: &'a AssistantMessage, later: &[Message]) -> Vec<&'a s
 }
 
 fn tool_result(result: &ToolResult) -> Value {
-    let content: Vec<Value> = result
+    let text = |text: &str| json!({"type": "text", "text": text});
+    let mut content: Vec<Value> = result
         .content
         .iter()
         .filter_map(|part| match part {
             ResultContent::Text { text } if text.is_empty() => None,
-            ResultContent::Text { text } => Some(json!({"type": "text", "text": text})),
+            ResultContent::Text { text: content } => Some(text(content)),
+            ResultContent::Image { .. } if result.is_error => {
+                Some(text("[An image, which cannot be shown for a call that failed.]"))
+            }
             ResultContent::Image { source } => Some(image(source)),
         })
         .collect();
+    // The API wants to hear something about an error.
+    if result.is_error && content.is_empty() {
+        content.push(text("The call failed without a message."));
+    }
     let mut value = json!({
         "type": "tool_result",
         "tool_use_id": wire_id(&result.tool_use_id),

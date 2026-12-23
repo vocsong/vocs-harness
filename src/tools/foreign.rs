@@ -14,15 +14,19 @@ use crate::{types::ResultContent, util::random_id};
 pub fn read(result: &Value, cx: &ToolContext) -> ToolOutput {
     let mut texts: Vec<String> = Vec::new();
     let mut images = Vec::new();
+    let is_error = result["isError"] == true;
     texts.extend(result["content"].as_str().map(clean));
     for part in result["content"].as_array().into_iter().flatten() {
         let text = |key: &str| part[key].as_str().unwrap_or_default();
         match text("type") {
             "text" => texts.push(clean(text("text"))),
             "image" => match decode_image(text("data")) {
-                Ok(source) if cx.images => images.push(ResultContent::Image { source }),
-                Ok(_) => texts.push("[an image, which this model cannot see]".into()),
-                Err(_) => texts.push(save(text("data"), text("mimeType"), cx)),
+                Ok(_) if !cx.images => {
+                    texts.push("[an image, which this model cannot see]".into());
+                }
+                // The Claude API takes nothing but text from a call that failed.
+                Ok(source) if !is_error => images.push(ResultContent::Image { source }),
+                _ => texts.push(save(text("data"), text("mimeType"), cx)),
             },
             "audio" => texts.push(save(text("data"), text("mimeType"), cx)),
             "resource" => {
@@ -56,7 +60,7 @@ pub fn read(result: &Value, cx: &ToolContext) -> ToolOutput {
         content.push(ResultContent::text(if text.is_empty() { "Done.".into() } else { text }));
     }
     content.extend(images);
-    ToolOutput { content, is_error: result["isError"] == true, ..ToolOutput::default() }
+    ToolOutput { content, is_error, ..ToolOutput::default() }
 }
 
 /// Saves something that the model cannot read directly.

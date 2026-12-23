@@ -147,6 +147,10 @@ impl ToolResult {
     pub fn text(&self) -> String {
         join_text(&self.content)
     }
+
+    pub fn has_images(&self) -> bool {
+        self.content.iter().any(|part| matches!(part, ResultContent::Image { .. }))
+    }
 }
 
 pub fn join_text(content: &[ResultContent]) -> String {
@@ -236,6 +240,37 @@ impl Message {
             }
             Self::Note { text } => text.clone(),
             Self::Effort { .. } => String::new(),
+        }
+    }
+
+    pub fn has_images(&self) -> bool {
+        match self {
+            Self::User { content, .. } => {
+                content.iter().any(|block| matches!(block, Block::Image { .. }))
+            }
+            Self::ToolResults { results } => results.iter().any(ToolResult::has_images),
+            _ => false,
+        }
+    }
+
+    /// Puts a text in the place of every image.
+    pub fn leave_out_images(&mut self, reason: &str) {
+        let text = format!("[An image was here, but it could not be sent: {reason}]");
+        match self {
+            Self::User { content, .. } => {
+                for block in content.iter_mut().filter(|block| matches!(block, Block::Image { .. }))
+                {
+                    *block = Block::text(&text);
+                }
+            }
+            Self::ToolResults { results } => {
+                for part in results.iter_mut().flat_map(|result| &mut result.content) {
+                    if matches!(part, ResultContent::Image { .. }) {
+                        *part = ResultContent::text(&text);
+                    }
+                }
+            }
+            _ => {}
         }
     }
 }

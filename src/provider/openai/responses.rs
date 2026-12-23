@@ -30,7 +30,7 @@ pub(super) fn render(request: &Request, endpoint: &Endpoint, features: Features)
                     input.push(json!({"role": "user", "content": parts}));
                 }
             }
-            Message::Assistant(message) => assistant(message, request, &mut input),
+            Message::Assistant(message) => assistant(message, request, features, &mut input),
             Message::ToolResults { results } => {
                 input.extend(results.iter().map(|result| tool_output(result, model.images)));
             }
@@ -67,14 +67,18 @@ pub(super) fn render(request: &Request, endpoint: &Endpoint, features: Features)
             })
             .collect();
     }
-    if features.reasoning && model.thinking == Thinking::Reasoning {
+    if features.encrypted && model.thinking != Thinking::None {
         body["include"] = json!(["reasoning.encrypted_content"]);
-        let mut reasoning = json!({"summary": "auto"});
+    }
+    if features.reasoning && model.thinking == Thinking::Reasoning {
         let effort = request.effort.or(model.default_effort);
-        if let Some(effort) = effort.and_then(|effort| model.effort_name(effort)) {
-            reasoning["effort"] = effort.into();
+        let effort = effort.and_then(|effort| model.effort_name(effort));
+        if features.summaries {
+            body["reasoning"]["summary"] = "auto".into();
         }
-        body["reasoning"] = reasoning;
+        if let Some(effort) = effort {
+            body["reasoning"]["effort"] = effort.into();
+        }
     }
     body
 }
@@ -93,19 +97,36 @@ fn user_part(block: &Block, images: bool) -> Option<Value> {
     }
 }
 
-fn assistant(message: &AssistantMessage, request: &Request, input: &mut Vec<Value>) {
+/// The item of the API that a block came from.
+fn item(block: &Block) -> Option<&Value> {
+    let (Block::Text { extra, .. } | Block::Thinking { extra, .. } | Block::ToolUse { extra, .. }) =
+        block
+    else {
+        return None;
+    };
+    extra.get(ITEM)
+}
+
+fn assistant(
+    message: &AssistantMessage,
+    request: &Request,
+    features: Features,
+    input: &mut Vec<Value>,
+) {
     // Items carry ids and encrypted reasoning that only the model they came from can use.
     let same_model = message.api == Api::Responses
         && message.provider == request.model.provider
         && message.model == request.model.id;
+    // Nothing is kept there, so reasoning has to bring all that it is.
+    let is_readable = |item: &Value| {
+        item["type"] != "reasoning"
+            || (features.encrypted && item["encrypted_content"].is_string())
+            || item["content"].as_array().is_some_and(|content| !content.is_empty())
+    };
+    // Without its reasoning, an item with an id is refused as well.
+    let as_it_was = same_model && message.content.iter().filter_map(item).all(is_readable);
     for block in &message.content {
-        let (Block::Text { extra, .. }
-        | Block::Thinking { extra, .. }
-        | Block::ToolUse { extra, .. }) = block
-        else {
-            continue;
-        };
-        if same_model && let Some(item) = extra.get(ITEM) {
+        if as_it_was && let Some(item) = item(block) {
             input.push(item.clone());
             continue;
         }
@@ -125,8 +146,7 @@ fn assistant(message: &AssistantMessage, request: &Request, input: &mut Vec<Valu
 }
 
 fn tool_output(result: &ToolResult, images: bool) -> Value {
-    let has_image = result.content.iter().any(|part| matches!(part, ResultContent::Image { .. }));
-    let output = if has_image && images {
+    let output = if images && result.has_images() {
         result
             .content
             .iter()
@@ -139,7 +159,7 @@ fn tool_output(result: &ToolResult, images: bool) -> Value {
             .collect()
     } else {
         let mut text = result.text();
-        if has_image {
+        if result.has_images() {
             text.push_str("\n[An image, which this model cannot see.]");
         }
         Value::String(text)
@@ -307,7 +327,7 @@ mod tests {
         types::Effort,
     };
 
-    const ON: Features = Features { reasoning: true, usage_in_stream: true };
+    const ON: Features = Features::ALL;
 
     fn request(model: &str, messages: Vec<Message>) -> (Request, Endpoint) {
         let registry = Registry::new(&Settings::default());
@@ -376,6 +396,41 @@ mod tests {
         let input = render(&other, &endpoint, ON)["input"].clone();
         assert_eq!(input[2], json!({"role": "assistant", "content": "Hi"}));
         assert!(input[3].get("id").is_none() && input[3]["call_id"] == "call_1");
+        let off = Features { encrypted: false, summaries: false, ..ON };
+        let body = render(&same, &endpoint, off);
+        assert_eq!(body["input"].as_array().unwrap()[2..], input.as_array().unwrap()[2..]);
+        assert!(body.get("include").is_none());
+        assert_eq!(body["reasoning"], json!({"effort": "high"}));
+    }
+
+    #[test]
+    fn reasoning_goes_back_if_it_can_be_read_there() {
+        let sent = |model: &str, reasoning: Value| {
+            let mut reply = Reply::default();
+            for (index, item) in
+                [reasoning, json!({"type": "message", "id": "msg_1", "content": [{"text": "Hi"}]})]
+                    .into_iter()
+                    .enumerate()
+            {
+                let event = json!({"type": "response.output_item.done", "output_index": index, "item": item});
+                reply.event(&event.to_string(), &mut |_| {}).unwrap();
+            }
+            let message = reply.finish(&request(model, Vec::new()).0);
+            let (request, endpoint) = request(model, vec![Message::Assistant(message)]);
+            let body = render(&request, &endpoint, ON);
+            let input = body["input"].as_array().unwrap()[1..].to_vec();
+            (body["include"].is_array(), input.len(), input.last().unwrap()["id"] == "msg_1")
+        };
+        let bare = json!({"type": "reasoning", "id": "rs_1", "summary": []});
+        assert_eq!(sent("openai/gpt-9", bare.clone()), (true, 1, false));
+        let mut encrypted = bare.clone();
+        encrypted["encrypted_content"] = "enc".into();
+        assert_eq!(sent("openai/gpt-9", encrypted), (true, 2, true));
+        let mut open = bare.clone();
+        open["content"] = json!([{"type": "reasoning_text", "text": "Plan."}]);
+        assert_eq!(sent("openai/gpt-9", open), (true, 2, true));
+        // This one is known not to think.
+        assert_eq!(sent("openai/gpt-4.1", bare), (false, 1, false));
     }
 
     #[test]

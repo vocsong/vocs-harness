@@ -321,7 +321,7 @@ async fn mcp_servers_can_be_added_checked_and_removed() {
     assert!(code == 1 && text.contains("already has a server"), "{text}");
     let (code, text) = run(&["list"]).await;
     assert_eq!(code, 0, "{text}");
-    assert!(text.contains("ok  fake  10 tools (fake 1.2, MCP 2026-07-28)"), "{text}");
+    assert!(text.contains("ok  fake  11 tools (fake 1.2, MCP 2026-07-28)"), "{text}");
     let (_, text) = run(&["tools", "fake"]).await;
     assert!(text.contains("fake/add") && text.contains("Calculator: Adds two numbers"), "{text}");
     let output = world.run(&["-p", "--yolo", "--verbose", "add them"]).await;

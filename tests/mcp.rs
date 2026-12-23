@@ -302,7 +302,11 @@ async fn servers_that_do_not_work_are_reported() {
 async fn pictures_reach_the_model_and_bad_arguments_are_explained() {
     let world = world(
         stdio_settings(Era::Modern),
-        [use_tool("picture", json!({})), use_tool("add", json!({"a": "x"}))],
+        [
+            use_tool("picture", json!({})),
+            use_tool("add", json!({"a": "x"})),
+            use_tool("fail_with_picture", json!({})),
+        ],
     )
     .await;
     let agent = world.free_agent().await;
@@ -315,7 +319,13 @@ async fn pictures_reach_the_model_and_bad_arguments_are_explained() {
     let problem = results[1].text();
     assert!(problem.contains("a and b have to be numbers"), "{problem}");
     assert!(problem.contains("Arguments: {\"type\":\"object\""), "{problem}");
+    // The API takes only text from a call that failed.
+    let saved = results[2].text();
+    let file = saved.strip_prefix("[image/png, saved as ").and_then(|rest| rest.strip_suffix(']'));
+    assert!(std::fs::read(file.expect(&saved)).unwrap().starts_with(b"\x89PNG"));
+    assert!(results[2].is_error && !results[2].has_images());
     assert_eq!(answer(&agent), "done");
+    world.check_history();
 }
 
 #[tokio::test]

@@ -3,7 +3,7 @@
 mod chat;
 mod responses;
 
-use std::{sync::Mutex, time::Duration};
+use std::{collections::HashMap, sync::Mutex, time::Duration};
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
@@ -17,26 +17,63 @@ use crate::{
     util::{ellipsize, lock},
 };
 
-/// What a request may contain. A field that a provider rejects is left out from then on.
+/// What a request may contain. A field that a model rejects is left out from then on.
 #[derive(Debug, Clone, Copy)]
 struct Features {
+    /// How hard the model thinks.
     reasoning: bool,
+    /// Summaries of the reasoning, for which OpenAI wants to know who its customer is.
+    summaries: bool,
+    /// Encrypted reasoning, which can go back to the model with the next request.
+    encrypted: bool,
     usage_in_stream: bool,
+}
+
+impl Features {
+    const ALL: Self =
+        Self { reasoning: true, summaries: true, encrypted: true, usage_in_stream: true };
+
+    /// Leaves out what an error is about, and says what the user should know about that. Returns
+    /// `None` if the error has another reason.
+    fn after(mut self, error: &ProviderError, api: Api) -> Option<(Self, Option<&'static str>)> {
+        if error.kind != ErrorKind::Invalid {
+            return None;
+        }
+        let text = error.message.to_lowercase();
+        let mut words = text.split(|c: char| !c.is_alphanumeric() && c != '_');
+        let is_responses = api == Api::Responses;
+        let notice = if self.usage_in_stream && text.contains("stream_options") {
+            self.usage_in_stream = false;
+            None
+        } else if is_responses && self.summaries && text.contains("summar") {
+            self.summaries = false;
+            Some("does not show its reasoning")
+        } else if is_responses
+            && self.encrypted
+            && (text.contains("encrypted") || words.any(|word| word == "include"))
+        {
+            self.encrypted = false;
+            None
+        } else if self.reasoning && (text.contains("reasoning") || text.contains("thinking")) {
+            self.reasoning = false;
+            Some("does not accept the reasoning setting, so it is left out")
+        } else {
+            return None;
+        };
+        Some((self, notice))
+    }
 }
 
 pub struct OpenAi {
     endpoint: Endpoint,
     http: Mutex<Option<reqwest::Client>>,
-    features: Mutex<Features>,
+    /// By the id of the model.
+    features: Mutex<HashMap<String, Features>>,
 }
 
 impl OpenAi {
     pub fn new(endpoint: Endpoint) -> Self {
-        Self {
-            endpoint,
-            http: Mutex::default(),
-            features: Mutex::new(Features { reasoning: true, usage_in_stream: true }),
-        }
+        Self { endpoint, http: Mutex::default(), features: Mutex::default() }
     }
 
     fn http(&self) -> Result<reqwest::Client, ProviderError> {
@@ -120,8 +157,9 @@ impl Provider for OpenAi {
         request: &Request,
         sink: Sink<'_>,
     ) -> Result<AssistantMessage, ProviderError> {
+        let model = &request.model.id;
         loop {
-            let features = *lock(&self.features);
+            let features = lock(&self.features).get(model).copied().unwrap_or(Features::ALL);
             let result = if self.endpoint.api == Api::Responses {
                 let body = responses::render(request, &self.endpoint, features);
                 let mut reply = responses::Reply::default();
@@ -139,23 +177,14 @@ impl Provider for OpenAi {
                 Ok(message) => return Ok(message),
                 Err(error) => error,
             };
-            if error.kind != ErrorKind::Invalid {
-                return Err(error);
-            }
             // Each round leaves one more field out, so this ends.
-            let text = error.message.to_lowercase();
-            if features.usage_in_stream && text.contains("stream_options") {
-                lock(&self.features).usage_in_stream = false;
-            } else if features.reasoning
-                && (text.contains("reasoning") || text.contains("thinking"))
-            {
-                lock(&self.features).reasoning = false;
-                sink(super::Delta::Notice(format!(
-                    "{} does not accept the reasoning setting, so it is left out. ({})",
-                    self.endpoint.name, error.message
-                )));
-            } else {
+            let Some((features, notice)) = features.after(&error, self.endpoint.api) else {
                 return Err(error);
+            };
+            lock(&self.features).insert(model.clone(), features);
+            if let Some(notice) = notice {
+                let name = request.model.full_name();
+                sink(super::Delta::Notice(format!("{name} {notice}. ({})", error.message)));
             }
         }
     }
@@ -302,6 +331,34 @@ mod tests {
         assert_eq!(body_error(400, r#"{"error":"plain"}"#).message, "plain");
         let stream = r#"{"error":{"code":"rate_limit_exceeded","message":"x"}}"#;
         assert_eq!(kind(0, stream), ErrorKind::RateLimit);
+    }
+
+    #[test]
+    fn an_error_costs_only_what_it_is_about() {
+        let after = |message: &str, features: Features, api| {
+            features.after(&body_error(400, &json!({"error": message}).to_string()), api)
+        };
+        let first = |message: &str| {
+            let (features, notice) = after(message, Features::ALL, Api::Responses)?;
+            let Features { reasoning, summaries, encrypted, usage_in_stream } = features;
+            assert!(usage_in_stream);
+            Some(([reasoning, summaries, encrypted], notice.is_some()))
+        };
+        let verify = "Your organization must be verified to generate reasoning summaries.";
+        assert_eq!(first(verify), Some(([true, false, true], true)));
+        let encrypted = "Encrypted content is not supported with this model.";
+        assert_eq!(first(encrypted), Some(([true, true, false], false)));
+        assert_eq!(first("Unknown parameter: 'include'."), Some(([true, true, false], false)));
+        let effort = "Unsupported parameter: 'reasoning.effort'";
+        assert_eq!(first(effort), Some(([false, true, true], true)));
+        assert_eq!(first("Invalid schema: this includes nothing"), None);
+
+        let none = after(effort, Features { reasoning: false, ..Features::ALL }, Api::Responses);
+        assert!(none.is_none());
+        // Chat Completions has neither of these fields.
+        assert!(after(encrypted, Features::ALL, Api::Chat).is_none());
+        let (left, _) = after("no stream_options", Features::ALL, Api::Chat).unwrap();
+        assert!(!left.usage_in_stream && left.reasoning);
     }
 
     #[test]
