@@ -31,7 +31,9 @@ native binary called `vh`.
 8. **MCP costs one tool, not hundreds.** A single `mcp` tool searches, describes and calls.
    Permission rules still see `mcp__server__tool`.
 9. **Permissions.** Claude Code's modes (`default`, `acceptEdits`, `plan`, `dontAsk`,
-   `bypassPermissions`) and rule syntax (`Bash(npm test:*)`). Deny beats ask beats allow.
+   `bypassPermissions`) and rule syntax (`Bash(npm test:*)`). Deny beats ask beats allow. The calls of
+   one reply are checked together, so that all questions come first. What nobody was asked about is
+   checked once more right before it runs, because the calls before it can change what it does.
 10. **Hooks** use Claude Code's JSON contract, so existing hook scripts work. That covers command
     hooks for the twelve events that exist here, with `if`, `args`, `async` and `onFailure`. A hook
     that cannot work here, such as one of the type `http`, is named at the start and never skipped in
@@ -40,7 +42,9 @@ native binary called `vh`.
     tools and commands, block or change tool calls, and prompt the user.
 12. **Project trust.** Hooks, MCP servers, extensions and allow rules from a project load only after
     the user trusts that folder. The question lists what the project wants to do, in the interface and
-    in `vh trust`. Without trust, files of a project can only make things stricter.
+    in `vh trust`. Nothing is trusted without a yes: where nobody can answer, `vh trust` needs `--yes`.
+    Without trust, files of a project can only make things stricter. They cannot choose a model or an
+    effort either, because these cost money, and they cannot be links that lead out of the project.
 13. **Rewind** restores files changed by `write` and `edit`, and moves the conversation. Shell side
     effects are not tracked, and the UI says so.
 14. **TUI** draws inline and keeps the terminal's own scrollback. Finished output is printed once;
@@ -57,13 +61,17 @@ native binary called `vh`.
 18. **Git settings need trust, too.** A repository can name programs that run on `git status`. The
     harness reads those settings without git, also those of submodules, and neither it nor a harmless
     command runs git there until the user agrees, for the project or with a rule `Git(folder)` for that
-    repository. Instruction files of such a project cannot include files from outside.
+    repository. What counts as a repository is what git takes for one, and git is generous. So a
+    folder with a file called `HEAD` is one, and everything in it is protected like `.git`.
+    Instruction files of such a project cannot include files from outside.
 19. **Only Enter answers a question.** Someone may be typing when a question appears, so no letter or
     digit decides anything, and keys from before the question do not count.
 20. **Command, skill and agent files of Claude Code and pi work as they are.** What such a file sets,
     its rules, model and effort, applies until the agent is done with that message. Commands in it
     (`` !`git status` ``) need permission like those of the agent. A field that has no effect here is
-    named and never dropped in silence.
+    named and never dropped in silence. The user's own commands take the place of built-in ones with
+    the same name, those of an untrusted project do not. `rules` folders are read as well, and a file
+    with `paths` in it comes in when the work gets to such a file.
 21. **A file belongs to its user.** A rewind, a write and an edit never overwrite what somebody else
     changed in the meantime, and an edit keeps the encoding and the typography of what it leaves
     alone.
@@ -112,7 +120,8 @@ native binary called `vh`.
 - **A scripted provider** in-process for loop logic that does not depend on the wire.
 - **Temp folders and real processes** for tools, hooks, MCP, extensions and checkpoints.
 - **A virtual terminal** for the renderer, and a pseudo-terminal running the real binary for A23.
-- **The published ACP SDK** in Node for A22.
+- **A client written for the tests** for A22, in `tests/acp.rs`. The published ACP SDK is run against
+  the release build by hand, because a test would have to download it first.
 
 ## Slices
 
