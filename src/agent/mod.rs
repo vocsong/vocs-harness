@@ -38,7 +38,7 @@ use crate::{
     checkpoints::{self, Change, Files},
     config::{self, Loaded, Settings},
     extensions::{self, Extensions, Place},
-    hooks::{self, Event, Hooks},
+    hooks::{self, Event, Hooks, Occasion},
     mcp::{Host, McpTool, OnProblem, Servers},
     paths::{self, Home, PROJECT_DIR},
     permissions::{
@@ -56,7 +56,7 @@ use crate::{
         jobs::{Job, Jobs},
     },
     types::{Effort, Message, Origin, Usage},
-    util::{lock, random_id},
+    util::{first_line, lock, random_id},
 };
 
 /// pi's four tools.
@@ -159,8 +159,10 @@ struct State {
     notes: Vec<String>,
     /// What hooks want the model to know at the start.
     start_context: Vec<String>,
-    /// What extensions want it to know with the next request.
+    /// What extensions and hooks want it to know with the next request.
     more_context: Vec<String>,
+    /// Some of that cannot wait until the user says something.
+    is_urgent: bool,
     ended_jobs: Vec<Arc<Job>>,
     run: Option<RunHandle>,
     /// Folders whose instruction files were looked for already.
@@ -196,6 +198,8 @@ pub(crate) struct Inner {
     max_turns: Option<u32>,
     /// Set for a subagent.
     kind: Option<AgentKind>,
+    /// What its parent calls a subagent, for example `agent_1`.
+    name: String,
     parent: Weak<Inner>,
     /// Subagents of this session that can go on.
     children: Mutex<HashMap<String, Agent>>,
@@ -408,6 +412,7 @@ impl Agent {
             system,
             max_turns: options.max_turns,
             kind: None,
+            name: String::new(),
             parent: Weak::new(),
             wanted_tools: wanted,
             excluded_tools: options.exclude_tools,
@@ -723,8 +728,7 @@ impl Agent {
 
     /// Names the session.
     pub fn rename(&self, name: &str) {
-        self.inner.record(EntryKind::Name { name: name.to_owned() });
-        self.inner.emit(AgentEvent::Renamed { name: name.to_owned() });
+        self.inner.rename(name);
     }
 
     /// Summarizes the conversation and goes on with the summary.
@@ -861,7 +865,7 @@ impl Agent {
     /// Starts an empty session in the same folder.
     pub async fn new_session(&self) -> anyhow::Result<()> {
         let session = Session::create(self.session_dir().as_deref(), self.cwd(), None);
-        self.switch_session(session).await
+        self.replace_session(session, "clear").await
     }
 
     /// Goes on with a copy of the conversation up to an entry, or of all of it. If a person wrote
@@ -879,7 +883,7 @@ impl Agent {
             };
             session.fork(dir.as_deref(), at.as_deref())?
         };
-        self.switch_session(fork).await
+        self.replace_session(fork, "fork").await
     }
 
     fn session_dir(&self) -> Option<PathBuf> {
@@ -889,15 +893,19 @@ impl Agent {
 
     /// Replaces the conversation with another session of the same folder.
     pub async fn switch_session(&self, session: Session) -> anyhow::Result<()> {
+        self.replace_session(session, "resume").await
+    }
+
+    /// `source` is what hooks get to know about it.
+    async fn replace_session(&self, session: Session, source: &str) -> anyhow::Result<()> {
         if self.is_running() {
             bail!("the agent is working");
         }
         if paths::real_path(&session.header.cwd) != self.inner.cwd {
             bail!("that session belongs to {}", session.header.cwd.display());
         }
-        self.inner.end_session("clear").await;
+        self.inner.end_session(if source == "clear" { "clear" } else { "resume" }).await;
         let context = session.context();
-        let is_new = context.messages.is_empty();
         *self.session() = session;
         {
             let mut state = lock(&self.inner.state);
@@ -909,9 +917,10 @@ impl Agent {
             }
             state.notes.clear();
             state.more_context.clear();
+            state.is_urgent = false;
             state.ended_jobs.clear();
         }
-        self.inner.open_session(if is_new { "clear" } else { "resume" }).await?;
+        self.inner.open_session(source).await?;
         self.inner.emit(AgentEvent::Moved { restored: Vec::new(), skipped: Vec::new() });
         self.inner.model_changed();
         Ok(())
@@ -951,7 +960,7 @@ impl Agent {
     pub async fn close(&self) {
         self.abort();
         let _ = tokio::time::timeout(Duration::from_secs(5), self.wait()).await;
-        self.inner.end_session("exit").await;
+        self.inner.end_session("other").await;
         let mcp = async {
             if let Some(mcp) = self.mcp() {
                 mcp.close().await;
@@ -986,6 +995,16 @@ fn clean_up(home: &Home) {
     checkpoints::prune(&home.join("checkpoints"), 60 * DAY);
 }
 
+/// The text of the last reply.
+fn last_reply(session: &Session) -> String {
+    let messages = session.context().messages;
+    let reply = messages.iter().rev().find_map(|message| match message {
+        Message::Assistant(reply) => Some(reply.text()),
+        _ => None,
+    });
+    reply.unwrap_or_default()
+}
+
 struct Parts {
     shared: Arc<Shared>,
     cwd: PathBuf,
@@ -997,6 +1016,7 @@ struct Parts {
     system: String,
     max_turns: Option<u32>,
     kind: Option<AgentKind>,
+    name: String,
     parent: Weak<Inner>,
     wanted_tools: Option<Vec<String>>,
     excluded_tools: Vec<String>,
@@ -1044,6 +1064,7 @@ impl Inner {
                 system: parts.system,
                 max_turns: parts.max_turns,
                 kind: parts.kind,
+                name: parts.name,
                 parent: parts.parent,
             }
         });
@@ -1186,10 +1207,32 @@ impl Inner {
             return Ok(());
         }
         self.report_missing_tools();
-        let payload = Map::from_iter([("source".to_owned(), source.into())]);
-        let outcome = self.hook(Event::SessionStart, source, payload).await;
-        lock(&self.state).start_context = outcome.context;
+        self.session_started(source).await;
         Ok(())
+    }
+
+    /// Tells `SessionStart` hooks how a context begins, and keeps what they have to say about it.
+    async fn session_started(self: &Arc<Self>, source: &str) {
+        let title = lock(&self.session).name().map(str::to_owned);
+        let mut payload = Map::from_iter([("source".to_owned(), source.into())]);
+        payload.extend(title.map(|title| ("session_title".to_owned(), title.into())));
+        let outcome = self.hook(Event::SessionStart, source, payload).await;
+        self.set_title(outcome.title);
+        lock(&self.state).start_context = outcome.context;
+    }
+
+    fn rename(&self, name: &str) {
+        self.record(EntryKind::Name { name: name.to_owned() });
+        self.emit(AgentEvent::Renamed { name: name.to_owned() });
+    }
+
+    /// Takes a name for the session from a hook.
+    fn set_title(&self, title: Option<String>) {
+        let Some(title) = title.map(|title| first_line(&title, 100)) else { return };
+        let is_new = lock(&self.session).name() != Some(&title);
+        if is_new && !title.is_empty() {
+            self.rename(&title);
+        }
     }
 
     /// A conversation keeps the tools that it began with, because changing them would invalidate
@@ -1208,34 +1251,89 @@ impl Inner {
         }
     }
 
-    async fn end_session(&self, reason: &str) {
+    async fn end_session(self: &Arc<Self>, reason: &str) {
         self.jobs.stop_all().await;
         lock(&self.children).clear();
         let payload = Map::from_iter([("reason".to_owned(), reason.into())]);
         self.hook(Event::SessionEnd, reason, payload).await;
     }
 
-    /// Runs the hooks for an event and shows what they have to say to the user.
+    /// The agent that the user talks to.
+    fn main(self: &Arc<Self>) -> Arc<Self> {
+        let mut agent = self.clone();
+        while let Some(parent) = agent.parent.upgrade() {
+            agent = parent;
+        }
+        agent
+    }
+
+    /// Runs the hooks for an event that is not about a tool call.
     async fn hook(
-        &self,
+        self: &Arc<Self>,
+        event: Event,
+        subject: &str,
+        payload: Map<String, Value>,
+    ) -> hooks::Outcome {
+        self.run_hooks(event, subject, payload, &|_| false).await
+    }
+
+    /// Runs the hooks for an event and shows what they have to say to the user. `is_meant` tells
+    /// whether a permission rule is about the event.
+    async fn run_hooks(
+        self: &Arc<Self>,
         event: Event,
         subject: &str,
         mut payload: Map<String, Value>,
+        is_meant: &(dyn Fn(&str) -> bool + Send + Sync),
     ) -> hooks::Outcome {
         if !self.shared.hooks.has(event) {
             return hooks::Outcome::default();
         }
         {
-            let session = lock(&self.session);
+            // Scripts know the main session, whichever agent works for it.
+            let main = self.main();
+            let session = lock(&main.session);
             payload.insert("session_id".into(), session.id().into());
             payload.insert("transcript_path".into(), json!(session.path()));
         }
+        if let Some(kind) = &self.kind {
+            payload.insert("agent_id".into(), self.name.clone().into());
+            payload.insert("agent_type".into(), hooks::claude_agent(&kind.name).into());
+        }
         payload.insert("permission_mode".into(), self.engine.mode().as_str().into());
-        let mut outcome = self.shared.hooks.run(event, subject, payload).await;
+        payload.insert("model".into(), self.model().id.clone().into());
+        let effort = lock(&self.state).effort;
+        payload.extend(effort.map(|level| ("effort".to_owned(), json!({"level": level}))));
+        let occasion = Occasion { event, subject, payload, is_meant, later: self.hear_later() };
+        let mut outcome = self.shared.hooks.run(occasion).await;
         for message in outcome.messages.drain(..) {
             self.notice(Level::Warning, message);
         }
         outcome
+    }
+
+    /// Takes in what hooks have to say that ran beside the agent.
+    fn hear_later(self: &Arc<Self>) -> hooks::Later {
+        let agent = Arc::downgrade(self);
+        let session = lock(&self.session).id().to_owned();
+        Arc::new(move |outcome| {
+            let Some(agent) = agent.upgrade() else { return };
+            if lock(&agent.session).id() != session {
+                return;
+            }
+            for message in outcome.messages {
+                agent.notice(Level::Warning, message);
+            }
+            let mut state = lock(&agent.state);
+            state.more_context.extend(outcome.context);
+            if let Some(reason) = outcome.block {
+                state.more_context.push(reason);
+                state.is_urgent = true;
+                if state.run.is_none() && agent.kind.is_none() && agent.frontend.wakes_up() {
+                    agent.start_run(&mut state, Vec::new());
+                }
+            }
+        })
     }
 
     /// Tells `Notification` hooks that the user is needed.

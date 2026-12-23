@@ -65,11 +65,13 @@ impl Shell {
         };
         match installed.or_else(on_path) {
             Some(bash) => posix(bash),
-            None => Self {
-                program: which("pwsh").unwrap_or_else(|| "powershell.exe".into()),
-                kind: ShellKind::PowerShell,
-            },
+            None => Self::powershell(),
         }
+    }
+
+    pub fn powershell() -> Self {
+        let old = if cfg!(windows) { "powershell.exe" } else { "pwsh" };
+        Self { program: which("pwsh").unwrap_or_else(|| old.into()), kind: ShellKind::PowerShell }
     }
 
     pub fn is_posix(&self) -> bool {
@@ -125,16 +127,32 @@ pub fn program(name: &str) -> Command {
     Command::new(which(name).unwrap_or_else(|| name.into()))
 }
 
-/// A process and everything it started. Dropping it stops all of them.
+/// What becomes of the processes that a process leaves behind when it ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rest {
+    Stop,
+    Keep,
+}
+
+/// A process and everything it started. Dropping it stops all of them, unless it has ended by
+/// itself and the rest may go on.
 #[derive(Debug)]
 pub struct Tree {
     child: Box<dyn ChildWrapper>,
+    ended: bool,
 }
 
 impl Tree {
     pub fn spawn(command: Command) -> std::io::Result<Self> {
+        Self::spawn_with(command, Rest::Stop)
+    }
+
+    fn spawn_with(command: Command, rest: Rest) -> std::io::Result<Self> {
         let mut wrap = CommandWrap::from(command);
-        wrap.wrap(KillOnDrop);
+        if rest == Rest::Stop {
+            // On Windows, this also stops the rest once nobody has a handle any more.
+            wrap.wrap(KillOnDrop);
+        }
         #[cfg(unix)]
         wrap.wrap(process_wrap::tokio::ProcessGroup::leader());
         #[cfg(windows)]
@@ -144,7 +162,7 @@ impl Tree {
             wrap.wrap(CreationFlags(CREATE_NO_WINDOW));
             wrap.wrap(JobObject);
         }
-        Ok(Self { child: wrap.spawn()? })
+        Ok(Self { child: wrap.spawn()?, ended: false })
     }
 
     pub fn id(&self) -> Option<u32> {
@@ -168,7 +186,9 @@ impl Tree {
 
 impl Drop for Tree {
     fn drop(&mut self) {
-        self.kill();
+        if !self.ended {
+            self.kill();
+        }
     }
 }
 
@@ -236,11 +256,13 @@ pub struct Captured {
     pub stderr: String,
 }
 
-/// Runs a process with `input` on stdin and collects its output. Fails if it takes too long.
+/// Runs a process with `input` on stdin and collects its output. Fails if it takes too long, and
+/// stops it together with everything it started then.
 pub async fn capture(
     mut command: Command,
     input: Option<&str>,
     timeout: Duration,
+    rest: Rest,
 ) -> std::io::Result<Captured> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -248,7 +270,7 @@ pub async fn capture(
         .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut tree = Tree::spawn(command)?;
+    let mut tree = Tree::spawn_with(command, rest)?;
     let stdin = tree.child().stdin().take();
     let mut stdout = tree.child().stdout().take().expect("piped");
     let mut stderr = tree.child().stderr().take().expect("piped");
@@ -261,14 +283,25 @@ pub async fn capture(
     };
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let work = async {
-        let status = async {
-            let status = tree.wait().await;
-            tree.kill();
-            status
+        let mut talk = std::pin::pin!(async {
+            tokio::join!(write, stdout.read_to_end(&mut out), stderr.read_to_end(&mut err))
+        });
+        let mut open = true;
+        let status = loop {
+            tokio::select! {
+                _ = &mut talk, if open => open = false,
+                status = tree.wait() => break status?,
+            }
         };
-        let (_, _, _, status) =
-            tokio::join!(write, stdout.read_to_end(&mut out), stderr.read_to_end(&mut err), status);
-        status
+        match rest {
+            Rest::Stop => tree.kill(),
+            Rest::Keep => tree.ended = true,
+        }
+        if open {
+            // What is left behind can hold the pipes open for as long as it runs.
+            let _ = tokio::time::timeout(DRAIN, talk).await;
+        }
+        std::io::Result::Ok(status)
     };
     let status = tokio::time::timeout(timeout, work).await.map_err(|_| {
         std::io::Error::new(
@@ -356,14 +389,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_rest_can_go_on() {
+        let dir = tempfile::tempdir().unwrap();
+        for (rest, goes_on) in [(Rest::Keep, true), (Rest::Stop, false)] {
+            let script = "(sleep 1; echo x > late) > /dev/null 2>&1 & echo now";
+            let mut command = Shell::find(None).command(script).unwrap();
+            command.current_dir(dir.path());
+            let started = Instant::now();
+            let got = capture(command, None, Duration::from_secs(20), rest).await.unwrap();
+            assert_eq!(got.stdout.trim(), "now");
+            assert!(started.elapsed() < Duration::from_millis(900));
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            assert_eq!(std::fs::remove_file(dir.path().join("late")).is_ok(), goes_on);
+        }
+    }
+
+    #[tokio::test]
     async fn captures_output_and_passes_input() {
         let command = shell().command("cat; echo err >&2; exit 2").unwrap();
-        let got = capture(command, Some("hello"), Duration::from_secs(20)).await.unwrap();
+        let got =
+            capture(command, Some("hello"), Duration::from_secs(20), Rest::Stop).await.unwrap();
         assert_eq!(got.code, Some(2));
         assert_eq!(got.stdout, "hello");
         assert_eq!(got.stderr.trim(), "err");
         let command = shell().command("sleep 30").unwrap();
-        let error = capture(command, None, Duration::from_millis(300)).await.unwrap_err();
+        let error =
+            capture(command, None, Duration::from_millis(300), Rest::Stop).await.unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
     }
 }

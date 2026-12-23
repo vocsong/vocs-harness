@@ -31,7 +31,7 @@ native binary called `vh`.
    Permission rules still see `mcp__server__tool`.
 9. **Permissions.** Claude Code's modes (`default`, `acceptEdits`, `plan`, `dontAsk`,
    `bypassPermissions`) and rule syntax (`Bash(npm test:*)`). Deny beats ask beats allow.
-10. **Hooks** use Claude Code's JSON contract, so existing hook scripts work.
+10. **Hooks** use Claude Code's JSON contract, so existing hook scripts work. That covers command hooks for the twelve events that exist here, with `if`, `args`, `async` and `onFailure`. A hook that cannot work here, such as one of the type `http`, is named at the start and never skipped in silence.
 11. **Extensions are child processes** speaking JSON-RPC over stdio, in any language. They can add
     tools and commands, block or change tool calls, and prompt the user.
 12. **Project trust.** Hooks, MCP servers, extensions and allow rules from a project load only after

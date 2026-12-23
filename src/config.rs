@@ -11,7 +11,7 @@ use serde_json::{Map, Value, json};
 
 use crate::{
     git,
-    hooks::HookConfig,
+    hooks::{self, HookConfig},
     mcp::ServerConfig,
     paths::{self, Home, PROJECT_DIR},
     permissions::Mode,
@@ -127,11 +127,14 @@ impl ExtensionConfig {
     }
 }
 
+/// The values for `api` in the settings of a provider.
+const APIS: &[&str] = &["openai", "openai-chat", "openai-responses", "anthropic"];
+
 /// A provider that speaks the OpenAI Chat Completions format, or another Anthropic endpoint.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ProviderConfig {
-    /// `openai` (the default) or `anthropic`.
+    /// One of [`APIS`]. `openai` is the default and means Chat Completions.
     pub api: Option<String>,
     pub base_url: Option<String>,
     /// The key itself, or `$NAME` to read an environment variable.
@@ -172,31 +175,39 @@ pub struct CompatSettings {
     pub claude_settings: Option<bool>,
 }
 
-pub const KNOWN_KEYS: &[&str] = &[
-    "$schema",
-    "model",
-    "effort",
-    "permissionMode",
-    "permissions",
-    "hooks",
-    "mcpServers",
-    "extensions",
-    "providers",
-    "compaction",
-    "subagents",
-    "cacheTtl",
-    "fallbacks",
-    "webSearch",
-    "maxRetries",
-    "shell",
-    "tools",
-    "env",
-    "compat",
-    "keys",
-    "bell",
-];
-
 impl Settings {
+    /// Reads settings. Also returns the names that mean nothing, such as `permissions.denny`.
+    pub fn parse(value: Value) -> serde_json::Result<(Self, Vec<String>)> {
+        let mut unknown = Vec::new();
+        let settings = serde_ignored::deserialize(value, |path| {
+            // Values that can be missing add a question mark to the path.
+            let path = path.to_string();
+            let path = path.split('.').filter(|part| *part != "?").collect::<Vec<_>>().join(".");
+            // Claude Code only uses these for its display and in skills.
+            let is_fine = path == "$schema"
+                || (path.starts_with("hooks.")
+                    && (path.ends_with(".statusMessage") || path.ends_with(".once")));
+            if !is_fine {
+                unknown.push(path);
+            }
+        })?;
+        Ok((settings, unknown))
+    }
+
+    /// What will not work as it is written. `own` is whether it was written for this harness.
+    fn problems(&self, own: bool) -> Vec<String> {
+        let mut problems = hooks::problems(&self.hooks, own);
+        for (name, provider) in &self.providers {
+            if let Some(api) = provider.api.as_deref().filter(|api| !APIS.contains(api)) {
+                problems.push(format!(
+                    "the provider {name} has the unknown api \"{api}\"; it can be {}",
+                    APIS.join(", ")
+                ));
+            }
+        }
+        problems
+    }
+
     /// Adds another layer on top. Lists grow, and single values are replaced.
     fn merge(&mut self, top: Self) {
         fn set<T>(base: &mut Option<T>, top: Option<T>) {
@@ -266,17 +277,28 @@ pub fn load(home: &Home, cwd: &Path, trust: Option<bool>) -> Loaded {
         trusted: trust.unwrap_or_else(|| Trust::load(home).covers(&root)),
         ..Default::default()
     };
-    let mut user_layers = vec![home.join("settings.json")];
-    let read = |path: &Path, warnings: &mut Vec<String>| read_layer(path, warnings);
-    if let Some(user) = read(&user_layers[0], &mut loaded.warnings) {
+    let own_file = home.join("settings.json");
+    if let Some(user) = read_layer(&own_file, true, &mut loaded.warnings) {
         loaded.settings.merge(user);
     }
-    let claude_settings = loaded.settings.compat.claude_settings == Some(true);
-    if claude_settings {
-        user_layers.push(paths::user_home().join(".claude/settings.json"));
-        if let Some(user) = read_claude_layer(&user_layers[1], &mut loaded.warnings) {
-            loaded.settings.merge(user);
+    let trusted = loaded.trusted;
+    let mut claude = Vec::new();
+    if loaded.settings.compat.claude_settings == Some(true) {
+        for (dir, name, counts) in [
+            (&paths::user_home(), "settings.json", true),
+            (&root, "settings.json", trusted),
+            (&root, "settings.local.json", trusted),
+        ] {
+            let path = dir.join(".claude").join(name);
+            claude.push(read_claude_layer(&path, counts, &mut loaded.warnings));
         }
+        if claude.iter().flatten().any(|layer| layer.hooks_off) {
+            claude.iter_mut().flatten().for_each(|layer| layer.settings.hooks.clear());
+        }
+    }
+    let mut claude = claude.into_iter().map(|layer| layer.map(|layer| layer.settings));
+    if let Some(user) = claude.next().flatten() {
+        loaded.settings.merge(user);
     }
     loaded.rule_roots = RuleRoots {
         allow: loaded.settings.permissions.allow.len(),
@@ -289,16 +311,11 @@ pub fn load(home: &Home, cwd: &Path, trust: Option<bool>) -> Loaded {
     for name in ["settings.json", "settings.local.json"] {
         let path = root.join(PROJECT_DIR).join(name);
         // The user's own folder can be the project, for example in `~`.
-        if path == user_layers[0] {
-            continue;
-        }
-        found.extend(read(&path, &mut loaded.warnings));
-    }
-    if claude_settings {
-        for name in [".claude/settings.json", ".claude/settings.local.json"] {
-            found.extend(read_claude_layer(&root.join(name), &mut loaded.warnings));
+        if path != own_file {
+            found.extend(read_layer(&path, trusted, &mut loaded.warnings));
         }
     }
+    found.extend(claude.flatten());
     for layer in found {
         project.merge(layer);
     }
@@ -332,7 +349,9 @@ fn risks(project: &Settings) -> Vec<String> {
     let mut risks = Vec::new();
     for (event, hooks) in &project.hooks {
         for hook in hooks.iter().flat_map(|hook| &hook.hooks) {
-            risks.push(format!("runs a command at {event}: {}", hook.command));
+            let args = hook.args.iter().flatten().map(String::as_str);
+            let line: Vec<&str> = std::iter::once(hook.command.as_str()).chain(args).collect();
+            risks.push(format!("runs a command at {event}: {}", line.join(" ")));
         }
     }
     for (name, server) in project.mcp_servers.iter().filter(|(_, server)| !server.disabled) {
@@ -408,48 +427,55 @@ fn read_json(path: &Path, warnings: &mut Vec<String>) -> Option<Value> {
     }
 }
 
-fn read_layer(path: &Path, warnings: &mut Vec<String>) -> Option<Settings> {
+/// Reads one of this harness's own files. `counts` is whether it takes effect as a whole.
+fn read_layer(path: &Path, counts: bool, warnings: &mut Vec<String>) -> Option<Settings> {
     let value = read_json(path, warnings)?;
-    if let Some(object) = value.as_object() {
-        for key in object.keys().filter(|key| !KNOWN_KEYS.contains(&key.as_str())) {
-            warnings.push(format!("{}: unknown setting \"{key}\"", paths::tilde(path)));
-        }
-    }
-    match serde_json::from_value::<Settings>(value) {
-        Ok(mut settings) => {
+    let name = paths::tilde(path);
+    match Settings::parse(value) {
+        Ok((mut settings, unknown)) => {
+            let unknown = unknown.iter().map(|key| format!("unknown setting \"{key}\""));
+            let problems = settings.problems(true).into_iter().filter(|_| counts);
+            warnings.extend(unknown.chain(problems).map(|text| format!("{name}: {text}")));
             let base = path.parent().unwrap_or(path);
             settings.extensions.iter_mut().for_each(|extension| extension.resolve(base));
             Some(settings)
         }
         Err(error) => {
-            warnings.push(format!("{} was ignored: {error}", paths::tilde(path)));
+            warnings.push(format!("{name} was ignored: {error}"));
             None
         }
     }
 }
 
+struct ClaudeLayer {
+    settings: Settings,
+    /// It turns off the hooks in all of Claude Code's files.
+    hooks_off: bool,
+}
+
 /// Reads only the parts of Claude Code's settings that mean the same here.
-fn read_claude_layer(path: &Path, warnings: &mut Vec<String>) -> Option<Settings> {
+fn read_claude_layer(path: &Path, counts: bool, warnings: &mut Vec<String>) -> Option<ClaudeLayer> {
     let mut value = read_json(path, warnings)?;
     let object = value.as_object_mut()?;
-    let mut permissions = object.remove("permissions").unwrap_or_default();
-    if let Some(permissions) = permissions.as_object_mut() {
-        permissions.retain(|key, _| matches!(key.as_str(), "allow" | "ask" | "deny"));
-    }
-    let mut kept = Map::new();
-    if permissions.is_object() {
-        kept.insert("permissions".into(), permissions);
-    }
-    if let Some(hooks) = object.remove("hooks") {
-        kept.insert("hooks".into(), hooks);
-    }
-    match serde_json::from_value(Value::Object(kept)) {
-        Ok(settings) => Some(settings),
-        Err(error) => {
-            warnings.push(format!("{} was ignored: {error}", paths::tilde(path)));
-            None
+    let hooks_off = counts && object.get("disableAllHooks") == Some(&Value::Bool(true));
+    let mut settings = Settings::default();
+    let name = paths::tilde(path);
+    // One by one, so that hooks in a shape from the future do not cost the user their rules.
+    for key in ["permissions", "hooks"] {
+        let Some(mut part) = object.remove(key) else { continue };
+        if let Some(permissions) = part.as_object_mut().filter(|_| key == "permissions") {
+            permissions.retain(|key, _| matches!(key.as_str(), "allow" | "ask" | "deny"));
+        }
+        match serde_json::from_value(Value::Object(Map::from_iter([(key.to_owned(), part)]))) {
+            Ok(part) => settings.merge(part),
+            Err(error) => warnings.push(format!("{name}: the {key} were ignored: {error}")),
         }
     }
+    if counts && !hooks_off {
+        let problems = settings.problems(false);
+        warnings.extend(problems.into_iter().map(|text| format!("{name}: {text}")));
+    }
+    Some(ClaudeLayer { settings, hooks_off })
 }
 
 fn read_mcp_json(
@@ -675,9 +701,70 @@ mod tests {
         write_atomic(&f.home.join("settings.json"), b"{ nope").unwrap();
         let loaded = load(&f.home, &f.project, None);
         assert!(loaded.warnings[0].contains("not valid JSON"), "{:?}", loaded.warnings);
-        write(&f.home.join("settings.json"), json!({"modle": "x"}));
-        let loaded = load(&f.home, &f.project, None);
-        assert!(loaded.warnings[0].contains("unknown setting \"modle\""));
+        let settings = json!({
+            "$schema": "x",
+            "modle": "x",
+            "permissions": {"denny": ["Read(.env)"]},
+            "compaction": {"auto": true, "at": 1},
+            "providers": {"mine": {"api": "gemini", "baseURL": "http://x"}},
+            "hooks": {
+                "Stop": [{"hooks": [{"command": "x", "statusMessage": "x", "cmd": "y"}]}],
+                "Stopped": [],
+            },
+        });
+        write(&f.home.join("settings.json"), settings);
+        let warnings = load(&f.home, &f.project, None).warnings;
+        let expected = [
+            "unknown setting \"modle\"",
+            "unknown setting \"permissions.denny\"",
+            "unknown setting \"compaction.at\"",
+            "unknown setting \"providers.mine.baseURL\"",
+            "unknown setting \"hooks.Stop.0.hooks.0.cmd\"",
+            "there is no hook event \"Stopped\"",
+            "the provider mine has the unknown api \"gemini\"",
+        ];
+        assert_eq!(warnings.len(), expected.len(), "{warnings:?}");
+        for text in expected {
+            assert!(warnings.iter().any(|warning| warning.contains(text)), "{text}: {warnings:?}");
+        }
+    }
+
+    #[test]
+    fn claude_codes_files_count_if_the_user_wants_that() {
+        let f = fixture();
+        let hook = |command: &str| json!([{"hooks": [{"type": "command", "command": command}]}]);
+        let theirs = json!({
+            "permissions": {"deny": ["Read(.env)"], "defaultMode": "plan"},
+            "hooks": {"Stop": hook("theirs"), "ConfigChange": hook("x")},
+            "model": "opus",
+        });
+        write(&f.project.join(".claude/settings.json"), theirs);
+        let loaded = load(&f.home, &f.project, Some(true));
+        assert!(loaded.settings.hooks.is_empty() && loaded.settings.permissions.deny.is_empty());
+
+        let ours = json!({"compat": {"claudeSettings": true}, "hooks": {"Stop": hook("ours")}});
+        write(&f.home.join("settings.json"), ours);
+        // This machine may have settings of Claude Code as well, so there can be more than these.
+        let commands = |loaded: &Loaded| -> Vec<String> {
+            let hooks = loaded.settings.hooks.get("Stop").into_iter().flatten();
+            hooks.flat_map(|config| &config.hooks).map(|hook| hook.command.clone()).collect()
+        };
+        let loaded = load(&f.home, &f.project, Some(true));
+        assert!(commands(&loaded).ends_with(&["theirs".to_owned()]));
+        assert!(loaded.settings.permissions.deny.contains(&"Read(.env)".to_owned()));
+        assert_eq!(loaded.settings.permission_mode, None);
+        assert!(!commands(&load(&f.home, &f.project, Some(false))).contains(&"theirs".to_owned()));
+
+        // Hooks in a new shape leave the rules alone, and one file can turn off those of all.
+        let local = json!({"disableAllHooks": true, "permissions": {"deny": ["Read(b)"]}});
+        write(&f.project.join(".claude/settings.local.json"), local);
+        assert_eq!(commands(&load(&f.home, &f.project, Some(true))), ["ours"]);
+        let odd = json!({"hooks": "?", "permissions": {"deny": ["Read(c)"]}});
+        write(&f.project.join(".claude/settings.json"), odd);
+        let loaded = load(&f.home, &f.project, Some(true));
+        let denied = &loaded.settings.permissions.deny;
+        assert!(denied.ends_with(&["Read(c)".to_owned(), "Read(b)".to_owned()]), "{denied:?}");
+        assert!(loaded.warnings.iter().any(|text| text.contains("the hooks were ignored")));
     }
 
     #[test]

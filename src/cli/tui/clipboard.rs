@@ -6,7 +6,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use tokio::{io::AsyncWriteExt, process::Command};
 
 use crate::{
-    proc::{capture, which},
+    proc::{Rest, capture, which},
     tools::files::decode_image,
     types::ImageSource,
 };
@@ -131,7 +131,8 @@ pub async fn paste() -> Result<Option<Content>, String> {
         command
     };
     command.env_remove("PSModulePath");
-    let output = capture(command, None, TIMEOUT).await.map_err(|error| error.to_string())?;
+    let output = capture(command, None, TIMEOUT, Rest::Stop).await;
+    let output = output.map_err(|error| error.to_string())?;
     if output.code == Some(127) {
         return Err("Install wl-clipboard or xclip to paste images.".into());
     }

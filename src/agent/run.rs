@@ -3,12 +3,12 @@
 use std::{panic::AssertUnwindSafe, sync::Arc, time::Duration};
 
 use futures_util::FutureExt;
-use serde_json::Map;
+use serde_json::{Map, json};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    AgentEvent, Inner, Level, Outcome, RunHandle, State, UserInput,
+    AgentEvent, Inner, Level, Outcome, RunHandle, State, UserInput, last_reply,
     prompt::{self, Facts},
 };
 use crate::{
@@ -32,6 +32,9 @@ const FRONT_END: &str = "front_end";
 /// How long the first message waits for MCP servers that are still starting.
 const MCP_WAIT: Duration = Duration::from_secs(5);
 const CUT_OFF: &str = "Your reply was cut off because it reached the output limit. Go on exactly where it stopped, without repeating anything.";
+
+/// How often in a row hooks can keep the agent from stopping, before it calls another tool.
+const MAX_STOP_BLOCKS: u32 = 8;
 
 /// What became of a message from the user. For several messages, the highest one counts.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
@@ -89,8 +92,8 @@ impl Inner {
                 steering
             };
             let wakes = self.kind.is_none() && self.frontend.wakes_up();
-            let job_ended = state.ended_jobs.iter().any(|job| !job.end_seen());
-            if !next.is_empty() || (job_ended && wakes) {
+            let has_news = state.is_urgent || state.ended_jobs.iter().any(|job| !job.end_seen());
+            if !next.is_empty() || (has_news && wakes) {
                 self.emit_queue(&state);
                 return Some(next);
             }
@@ -121,7 +124,9 @@ impl Inner {
         let mut cut_offs = 0;
         let mut pauses = 0;
         let mut failed_schemas = 0;
+        // How often in a row hooks did not let the agent stop, and whether they ever did not.
         let mut stop_blocks = 0;
+        let mut stop_active = false;
         let mut compacted = false;
         loop {
             if cancel.is_cancelled() {
@@ -199,6 +204,7 @@ impl Inner {
                 if let Some(outcome) = batch.outcome {
                     return outcome;
                 }
+                stop_blocks = 0;
                 self.steer().await;
                 continue;
             }
@@ -217,11 +223,24 @@ impl Inner {
             if self.steer().await {
                 continue;
             }
-            match self.stop_hook(stop_blocks).await {
-                Ok(true) => stop_blocks += 1,
-                Ok(false) => return Outcome::Done,
+            let reasons = match self.stop_hook(stop_active).await {
+                Ok(reasons) => reasons,
                 Err(reason) => return Outcome::Stopped { reason },
+            };
+            if reasons.is_empty() {
+                return Outcome::Done;
             }
+            if stop_blocks >= MAX_STOP_BLOCKS {
+                let text = format!(
+                    "A hook did not let the agent stop {MAX_STOP_BLOCKS} times in a row, so it was ignored."
+                );
+                self.notice(Level::Warning, text);
+                return Outcome::Done;
+            }
+            stop_blocks += 1;
+            stop_active = true;
+            let text = format!("A hook wants you to go on: {}", reasons.join("\n"));
+            self.record_message(Message::user_from(Origin::System, text));
         }
     }
 
@@ -232,6 +251,7 @@ impl Inner {
         }
         let context = lock(&self.session).context();
         if context.prefix.is_some() {
+            self.add_start_context(&context.messages);
             return;
         }
         let (model, effort) = (self.model(), lock(&self.state).effort);
@@ -271,14 +291,25 @@ impl Inner {
         };
         let text = prompt::context_message(&facts).await;
         self.record_message(Message::user_from(Origin::Context, text));
+        self.add_start_context(&[]);
+    }
+
+    /// Adds what hooks said at the start of the session, unless the model has heard it before.
+    fn add_start_context(&self, known: &[Message]) {
         let from_hooks = std::mem::take(&mut lock(&self.state).start_context);
         for text in from_hooks {
-            self.record_message(Message::user_from(Origin::System, text));
+            let is_known = |message: &Message| {
+                matches!(message, Message::User { origin: Origin::System, .. })
+                    && message.text() == text
+            };
+            if !known.iter().any(is_known) {
+                self.record_message(Message::user_from(Origin::System, text));
+            }
         }
     }
 
     /// Adds messages from the user. Returns whether at least one got through.
-    async fn admit_all(&self, messages: Vec<UserInput>) -> Admitted {
+    async fn admit_all(self: &Arc<Self>, messages: Vec<UserInput>) -> Admitted {
         let mut result = Admitted::Handled;
         for message in messages {
             result = result.max(self.admit(message).await);
@@ -286,7 +317,7 @@ impl Inner {
         result
     }
 
-    async fn admit(&self, input: UserInput) -> Admitted {
+    async fn admit(self: &Arc<Self>, input: UserInput) -> Admitted {
         let mut context = Vec::new();
         let mut content = input.content;
         if self.kind.is_none() && input.origin.is_human() {
@@ -294,6 +325,7 @@ impl Inner {
             let mut text = texts.join("\n");
             let payload = Map::from_iter([("prompt".to_owned(), text.clone().into())]);
             let mut outcome = self.hook(Event::UserPromptSubmit, "", payload).await;
+            self.set_title(outcome.title.take());
             let mut interceptors = self.shared.interceptors.iter();
             loop {
                 for message in outcome.messages {
@@ -352,7 +384,7 @@ impl Inner {
     }
 
     /// Sends the messages that arrived while the agent worked. Returns whether there were any.
-    async fn steer(&self) -> bool {
+    async fn steer(self: &Arc<Self>) -> bool {
         let messages: Vec<UserInput> = {
             let mut state = lock(&self.state);
             let messages = state.steering.drain(..).collect();
@@ -380,6 +412,7 @@ impl Inner {
         }
         let (jobs, more, context) = {
             let mut state = lock(&self.state);
+            state.is_urgent = false;
             (
                 std::mem::take(&mut state.ended_jobs),
                 std::mem::take(&mut state.notes),
@@ -533,27 +566,33 @@ impl Inner {
         self.emit(AgentEvent::Usage { context_tokens, context_limit, total });
     }
 
-    /// Asks the `Stop` hooks. Returns `true` if the agent has to go on.
-    async fn stop_hook(&self, blocks: u32) -> Result<bool, String> {
+    /// Asks the `Stop` hooks. Returns why the agent has to go on, or an error if the whole run has
+    /// to end here.
+    async fn stop_hook(self: &Arc<Self>, is_active: bool) -> Result<Vec<String>, String> {
         let event = if self.kind.is_some() { Event::SubagentStop } else { Event::Stop };
-        let payload = Map::from_iter([("stop_hook_active".to_owned(), (blocks > 0).into())]);
-        let outcome = self.hook(event, "", payload).await;
-        if let Some(reason) = outcome.stop {
-            return Err(reason);
+        if !self.shared.hooks.has(event) {
+            return Ok(Vec::new());
         }
-        let Some(reason) = outcome.block else { return Ok(false) };
-        if blocks >= 5 {
-            self.notice(
-                Level::Warning,
-                "The stop hook blocked five times in a row, so it was ignored.",
-            );
-            return Ok(false);
+        let mut payload = Map::from_iter([("stop_hook_active".to_owned(), is_active.into())]);
+        {
+            let session = lock(&self.session);
+            payload.insert("last_assistant_message".into(), last_reply(&session).into());
+            if self.kind.is_some() {
+                payload.insert("agent_transcript_path".into(), json!(session.path()));
+            }
         }
-        self.record_message(Message::user_from(
-            Origin::System,
-            format!("A hook wants you to go on: {reason}"),
-        ));
-        Ok(true)
+        let jobs = self.jobs.list().into_iter().filter(|job| job.is_running());
+        let jobs = jobs.map(|job| {
+            let kind = if job.title.starts_with("agent_") { "subagent" } else { "shell" };
+            json!({"id": job.id, "type": kind, "status": "running", "description": job.title})
+        });
+        payload.insert("background_tasks".into(), jobs.collect());
+        let kind = self.kind.as_ref().map_or("", |kind| kind.name.as_str());
+        let outcome = self.hook(event, kind, payload).await;
+        match outcome.stop {
+            Some(reason) => Err(reason),
+            None => Ok(outcome.block.into_iter().chain(outcome.context).collect()),
+        }
     }
 
     /// Answers calls that must not run because the reply was not complete.

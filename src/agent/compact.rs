@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use serde_json::{Map, json};
+use serde_json::Map;
 use tokio_util::sync::CancellationToken;
 
 use super::{AgentEvent, Inner};
@@ -101,17 +101,22 @@ impl Inner {
         if !messages.iter().any(|message| matches!(message, Message::Assistant(_))) {
             return Err("there is nothing to summarize yet".into());
         }
+        // Scripts know two reasons: the user wants it, or there is no room any more.
+        let kind = if trigger == "manual" { "manual" } else { "auto" };
         let payload = Map::from_iter([
-            ("trigger".to_owned(), trigger.into()),
-            ("custom_instructions".to_owned(), json!(instructions)),
+            ("trigger".to_owned(), kind.into()),
+            ("custom_instructions".to_owned(), instructions.unwrap_or_default().into()),
         ]);
-        let outcome = self.hook(Event::PreCompact, trigger, payload).await;
-        if let Some(reason) = outcome.block {
+        let outcome = self.hook(Event::PreCompact, kind, payload).await;
+        if let Some(reason) = outcome.block.or(outcome.stop) {
             return Err(format!("a hook blocked it: {reason}"));
         }
+        let wishes: Vec<&str> =
+            instructions.into_iter().chain(outcome.context.iter().map(String::as_str)).collect();
+        let wishes = wishes.join("\n\n");
         self.emit(AgentEvent::CompactionStart { trigger: trigger.to_owned() });
         let tokens_before = self.context_tokens();
-        let result = self.summarize(trigger == "overflow", instructions, cancel).await;
+        let result = self.summarize(trigger == "overflow", &wishes, cancel).await;
         let error = match result {
             Ok((summary, usage)) => {
                 self.record(EntryKind::Compaction {
@@ -137,12 +142,12 @@ impl Inner {
     async fn summarize(
         &self,
         overflow: bool,
-        instructions: Option<&str>,
+        wishes: &str,
         cancel: &CancellationToken,
     ) -> Result<(String, Usage), String> {
         let mut prompt = PROMPT.to_owned();
-        if let Some(instructions) = instructions.filter(|text| !text.trim().is_empty()) {
-            prompt.push_str(&format!("\n\nThe user asks for this in particular: {instructions}"));
+        if !wishes.trim().is_empty() {
+            prompt.push_str(&format!("\n\nThe user asks for this in particular: {wishes}"));
         }
         let request = self.build_request();
         let transcript = transcript_request(&request, &prompt);
@@ -187,9 +192,7 @@ impl Inner {
     async fn start_over(self: &Arc<Self>, summary: &str, old: &[Message], trigger: &str) {
         self.new_context_state();
         if self.kind.is_none() {
-            let payload = Map::from_iter([("source".to_owned(), "compact".into())]);
-            let outcome = self.hook(Event::SessionStart, "compact", payload).await;
-            lock(&self.state).start_context = outcome.context;
+            self.session_started("compact").await;
         }
         self.open_context().await;
         let mut text = format!(
@@ -289,6 +292,8 @@ fn transcript(messages: &[Message], max: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
     use crate::types::{AssistantMessage, ToolResult};
 

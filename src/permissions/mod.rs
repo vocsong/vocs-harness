@@ -396,6 +396,22 @@ impl Engine {
         }
     }
 
+    /// Whether a rule is about a call, for hooks that are limited to certain calls. In doubt it is,
+    /// because such a hook can be a guard.
+    pub fn is_about(&self, rule: &str, tool: &str, access: &Access) -> bool {
+        let Ok(rule) = Rule::parse(rule, &self.base) else { return true };
+        let named = match access {
+            Access::Shell { command, posix } => {
+                if rule.covers(tool) && (!posix || rule.could_mean(command)) {
+                    return true;
+                }
+                self.named_files(command)
+            }
+            _ => Named::default(),
+        };
+        self.applies(&rule, tool, access, &named)
+    }
+
     fn fits_plan(&self, access: &Access) -> bool {
         // Subagents inherit plan mode, so starting one is safe.
         matches!(access, Access::Agent { .. }) || access.is_read_only()
@@ -964,6 +980,38 @@ mod tests {
         ] {
             assert_eq!(f.shell(text), Decision::Allow, "{text}");
         }
+    }
+
+    #[test]
+    fn a_hook_can_be_about_certain_calls() {
+        let f = fixture(Mode::Default, &[], &[], &[]);
+        let shell = |rule: &str, command: &str| {
+            let access = Access::Shell { command: command.into(), posix: true };
+            f.engine.is_about(rule, "bash", &access)
+        };
+        // These are the examples in Claude Code's reference.
+        for (rule, command, expected) in [
+            ("Bash(git *)", "FOO=bar git push", true),
+            ("Bash(git *)", "npm test && git push", true),
+            ("Bash(rm *)", "echo $(rm -rf /)", true),
+            ("Bash(rm *)", "echo $(date)", false),
+            ("Bash(git push *)", "echo $(date)", true),
+            ("Bash(git push *)", "$GIT push", true),
+            ("Bash(git push:*)", "git status", false),
+            ("Bash", "ls", true),
+            ("Edit(*.ts)", "ls", false),
+            // A rule that cannot be read could be meant for this.
+            ("Bash(rm", "ls", true),
+        ] {
+            assert_eq!(shell(rule, command), expected, "{rule}: {command}");
+        }
+        let edit = |rule: &str, path: &str| {
+            let path = paths::resolve(&f.cwd, path);
+            f.engine.is_about(rule, "edit", &Access::Edit(vec![path]))
+        };
+        assert!(edit("Edit(*.ts)", "src/a.ts") && !edit("Edit(*.ts)", "src/a.rs"));
+        assert!(edit("Edit(src/**)", "src/a.ts") && !edit("Edit(src/**)", "lib/src/a.ts"));
+        assert!(!edit("Bash(git *)", "a.ts") && edit("Edit", "a.ts"));
     }
 
     #[test]

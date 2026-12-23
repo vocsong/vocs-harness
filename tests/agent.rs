@@ -283,63 +283,6 @@ async fn questions_reach_the_user() {
 }
 
 #[tokio::test]
-async fn claude_code_hooks_can_block_and_add() {
-    let world = World::new([
-        Reply::new([bash("echo rm -rf build")]),
-        Reply::text("Stopping."),
-        Reply::text("Now I am done."),
-    ])
-    .await;
-    // Written as for Claude Code: exit code 2 blocks, and stderr says why.
-    world.write(
-        "guard.sh",
-        "input=$(cat)\ncase \"$input\" in *'rm -rf'*) echo 'No deleting here' >&2; exit 2;; esac\n",
-    );
-    world.write(
-        "stop.sh",
-        "if [ -e stopped ]; then exit 0; fi\ntouch stopped\necho '{\"decision\":\"block\",\"reason\":\"run the tests\"}'\n",
-    );
-    let hook = |command: &str| json!([{"hooks": [{"type": "command", "command": command}]}]);
-    let mut before = hook("bash guard.sh");
-    before[0]["matcher"] = "Bash".into();
-    let world = world.set(
-        "hooks",
-        json!({
-            "PreToolUse": before,
-            "UserPromptSubmit": hook("echo 'It is Monday.'"),
-            "Stop": hook("bash stop.sh"),
-        }),
-    );
-    let agent = world.free_agent().await;
-    assert_eq!(agent.prompt("clean up").await, Outcome::Done);
-    assert!(world.api.calls()[0].transcript().contains("It is Monday."));
-    assert!(world.input(1).contains("A hook blocked this call: No deleting here"));
-    assert!(world.input(2).contains("A hook wants you to go on: run the tests"));
-    assert_eq!(answer(&agent), "Now I am done.");
-    world.check_history();
-}
-
-#[tokio::test]
-async fn a_hook_can_answer_for_the_user_but_not_against_a_rule() {
-    let world = World::new([
-        Reply::new([bash("touch one")]),
-        Reply::new([bash("touch two")]),
-        Reply::text("done"),
-    ])
-    .await;
-    let answer = json!({"hookSpecificOutput": {"permissionDecision": "allow"}}).to_string();
-    let hook = json!({"type": "command", "command": format!("echo '{answer}'")});
-    let world = world
-        .set("hooks", json!({"PreToolUse": [{"hooks": [hook]}]}))
-        .set("permissions", json!({"ask": ["Bash(touch two)"]}));
-    let person = Person::will_say([Approval::Decline { feedback: None, stop: false }]);
-    let agent = world.agent_with(&person, Mode::Default).await;
-    agent.prompt("go").await;
-    assert_eq!(person.asked(), ["touch two"]);
-    assert!(world.path("one").exists() && !world.path("two").exists());
-}
-
-#[tokio::test]
 async fn rewinding_restores_files_unless_someone_else_changed_them() {
     let world = World::new([
         Reply::new([write_call("a.txt", "agent 1\n"), write_call("new.txt", "agent\n")]),

@@ -35,6 +35,7 @@ pulldown-cmark = "0.13.6"
 rand = "0.10.5"
 regex = "1.13.2"
 serde = { version = "1.0.230", features = ["derive"] }
+serde_ignored = "0.1.14"
 serde_json = { version = "1.0.157", features = ["preserve_order", "float_roundtrip"] }
 sha2 = "0.11.3"
 similar = "3.3.0"

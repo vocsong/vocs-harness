@@ -4,7 +4,7 @@
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use serde_json::{Map, Value, json};
@@ -20,7 +20,7 @@ use crate::{
     provider::anthropic::INVALID_JSON,
     session::EntryKind,
     tools::{Tool, ToolBox, ToolContext, ToolOutput, in_brief, schema},
-    types::{ResultContent, ToolCall, ToolResult},
+    types::{ResultContent, ToolCall, ToolResult, join_text},
     util::first_line,
 };
 
@@ -40,12 +40,37 @@ pub(super) struct Batch {
     pub visited: Vec<PathBuf>,
 }
 
-/// A call that may run.
+/// A call that can run, and may once it has been checked.
 struct Ready {
     call: ToolCall,
     tool: Arc<dyn Tool>,
+    /// What permission rules and hooks know the tool as.
+    name: String,
     access: Access,
     title: String,
+    /// What hooks want the model to know along with the result.
+    context: Vec<String>,
+}
+
+impl Ready {
+    fn new(tool: Arc<dyn Tool>, call: ToolCall, cwd: &Path) -> Result<Self, String> {
+        Ok(Self {
+            name: tool.permission_name(&call.input),
+            access: tool.access(&call.input, cwd)?,
+            title: tool.title(&call.input, cwd),
+            context: Vec::new(),
+            tool,
+            call,
+        })
+    }
+
+    /// The same call with the input that a hook wants it to have.
+    fn with_input(self, input: Value, cwd: &Path) -> Result<Self, String> {
+        let input = checked_input(&*self.tool, input).map_err(|error| {
+            format!("A hook changed the input, and now it is not valid. {error}")
+        })?;
+        Self::new(self.tool, ToolCall { input, ..self.call }, cwd)
+    }
 }
 
 /// Why a call does not run.
@@ -54,6 +79,20 @@ struct Refused {
     answer: String,
     /// Set if the run ends as well.
     outcome: Option<Outcome>,
+}
+
+impl Refused {
+    /// What a hook or an extension does not let through.
+    fn by_hook(verdict: &hooks::Outcome) -> Option<Self> {
+        if let Some(reason) = &verdict.stop {
+            return Some(Self {
+                answer: "Not run, because a hook ended the run.".into(),
+                outcome: Some(Outcome::Stopped { reason: reason.clone() }),
+            });
+        }
+        let reason = verdict.block.as_ref()?;
+        Some(format!("A hook blocked this call: {reason}").into())
+    }
 }
 
 impl From<String> for Refused {
@@ -143,7 +182,7 @@ impl Inner {
     ) -> Batch {
         let mut batch = Batch::default();
         let mut results: Vec<Option<ToolResult>> = vec![None; calls.len()];
-        let mut ends_run = false;
+        let mut end = None;
         let mut running = JoinSet::new();
         let mut started: Vec<(Footprint, watch::Receiver<()>)> = Vec::new();
         for (index, call) in calls.iter().enumerate() {
@@ -186,11 +225,11 @@ impl Inner {
             }
         }
 
-        let mut collect = async |running: &mut JoinSet<(usize, (ToolResult, bool))>| {
+        let mut collect = async |running: &mut JoinSet<(usize, (ToolResult, Option<Outcome>))>| {
             while let Some(finished) = running.join_next().await {
-                if let Ok((index, (result, ends))) = finished {
+                if let Ok((index, (result, outcome))) = finished {
                     results[index] = Some(result);
-                    ends_run |= ends;
+                    end = end.take().or(outcome);
                 }
             }
         };
@@ -205,8 +244,8 @@ impl Inner {
         }
         if cancel.is_cancelled() {
             batch.outcome = Some(Outcome::Aborted);
-        } else if ends_run {
-            batch.outcome.get_or_insert(Outcome::Declined);
+        } else {
+            batch.outcome = batch.outcome.or(end);
         }
         for change in self.files.take_changes() {
             self.record_change(change);
@@ -259,89 +298,123 @@ impl Inner {
         }
         call.name = tool.spec().name;
         call.input = checked_input(&**tool, call.input)?;
-        let mut access = tool.access(&call.input, &self.cwd)?;
+        let ready = Ready::new(tool.clone(), call, &self.cwd)?;
 
         let mut verdict = tokio::select! {
-            verdict = self.before_tool(&**tool, &call) => verdict,
+            verdict = self.before_tool(&ready) => verdict,
             () = cancel.cancelled() => return Err(STOPPED.to_owned().into()),
         };
-        if let Some(input) = verdict.updated_input.take() {
-            call.input = checked_input(&**tool, input).map_err(|error| {
-                format!("A hook changed the input, and now it is not valid. {error}")
-            })?;
-            access = tool.access(&call.input, &self.cwd)?;
-        }
-        if let Some(reason) = verdict.stop {
-            return Err(Refused {
-                answer: "Not run, because a hook ended the run.".into(),
-                outcome: Some(Outcome::Stopped { reason }),
-            });
-        }
-        if let Some(reason) = verdict.block {
-            return Err(format!("A hook blocked this call: {reason}").into());
-        }
-
-        let name = tool.permission_name(&call.input);
-        let title = tool.title(&call.input, &self.cwd);
-        let ask = match (self.engine.check(&name, &access), verdict.permission) {
-            (Decision::Deny(reason), _) => return Err(reason.into()),
-            // A hook can answer for the user, unless a rule says that the user wants to be asked.
-            (Decision::Ask(ask), Some(Permission::Allow)) if !ask.by_rule => None,
-            (Decision::Ask(ask), _) => Some(ask),
-            (Decision::Allow, Some(Permission::Ask)) => {
-                Some(Ask::new("was held back by a hook", None))
+        let context = std::mem::take(&mut verdict.context);
+        match self.permit(ready, verdict, cancel).await {
+            Ok(ready) => Ok(Ready { context, ..ready }),
+            Err(Refused { answer, outcome }) => {
+                let parts = std::iter::once(answer).chain(context.iter().map(|text| added(text)));
+                Err(Refused { answer: parts.collect::<Vec<_>>().join("\n\n"), outcome })
             }
-            (Decision::Allow, _) => None,
-        };
-        if let Some(ask) = ask {
-            self.approve(&call, &title, ask, cancel).await?;
         }
-        Ok(Ready { call, tool: tool.clone(), access, title })
     }
 
     /// Asks the user's hooks and then the interceptors. Each sees what the one before it changed.
-    async fn before_tool(&self, tool: &dyn Tool, call: &ToolCall) -> hooks::Outcome {
-        let name = tool.permission_name(&call.input);
-        let mut verdict = self.hook(Event::PreToolUse, &name, self.tool_payload(&name, call)).await;
-        let mut call = call.clone();
-        if let Some(input) = verdict.updated_input.take() {
-            call.input = hooks::own_input(&call.name, &call.input, input);
-            verdict.updated_input = Some(call.input.clone());
+    async fn before_tool(self: &Arc<Self>, ready: &Ready) -> hooks::Outcome {
+        let mut call = ready.call.clone();
+        let mut payload = self.tool_payload(ready);
+        payload.insert("tool_use_id".into(), call.id.clone().into());
+        let mut verdict = self.tool_hook(Event::PreToolUse, ready, payload).await;
+        if let Some(input) = &mut verdict.updated_input {
+            *input = hooks::own_input(&call.name, &call.input, input.take());
+            call.input = input.clone();
         }
         for interceptor in &self.shared.interceptors {
             if verdict.block.is_some() || verdict.stop.is_some() {
                 break;
             }
-            let other = interceptor.before_tool(&call).await;
-            for message in other.messages {
+            let mut other = interceptor.before_tool(&call).await;
+            for message in other.messages.drain(..) {
                 self.notice(Level::Info, message);
             }
-            if let Some(input) = other.updated_input {
+            if let Some(input) = &other.updated_input {
                 call.input = input.clone();
-                verdict.updated_input = Some(input);
             }
-            verdict.permission = verdict.permission.max(other.permission);
-            verdict.block = other.block;
-            verdict.stop = other.stop;
+            verdict.add(other);
         }
         verdict
     }
 
-    fn tool_payload(&self, name: &str, call: &ToolCall) -> Map<String, Value> {
+    /// Applies what the hooks said and the user's rules, and asks for approval if that takes it.
+    async fn permit(
+        self: &Arc<Self>,
+        mut ready: Ready,
+        verdict: hooks::Outcome,
+        cancel: &CancellationToken,
+    ) -> Result<Ready, Refused> {
+        if let Some(refused) = Refused::by_hook(&verdict) {
+            return Err(refused);
+        }
+        if let Some(input) = verdict.updated_input {
+            ready = ready.with_input(input, &self.cwd)?;
+        }
+        match (self.engine.check(&ready.name, &ready.access), verdict.permission) {
+            (Decision::Deny(reason), _) => Err(reason.into()),
+            // A hook can answer for the user, unless a rule says that the user wants to be asked.
+            (Decision::Ask(ask), Some(Permission::Allow)) if !ask.by_rule => Ok(ready),
+            (Decision::Ask(ask), _) => self.approve(ready, ask, cancel).await,
+            (Decision::Allow, Some(Permission::Ask)) => {
+                let mut reason = "was held back by a hook".to_owned();
+                if let Some(why) = verdict.reason {
+                    reason.push_str(&format!(" ({why})"));
+                }
+                self.approve(ready, Ask::new(reason, None), cancel).await
+            }
+            (Decision::Allow, _) => Ok(ready),
+        }
+    }
+
+    /// What hooks for tools get to know about a call.
+    fn tool_payload(&self, ready: &Ready) -> Map<String, Value> {
+        let Ready { call, name, .. } = ready;
         Map::from_iter([
             ("tool_name".to_owned(), claude_tool(name).into()),
             ("tool_input".to_owned(), hooks::claude_input(&call.name, &call.input, &self.cwd)),
-            ("tool_use_id".to_owned(), call.id.clone().into()),
         ])
     }
 
+    async fn tool_hook(
+        self: &Arc<Self>,
+        event: Event,
+        ready: &Ready,
+        payload: Map<String, Value>,
+    ) -> hooks::Outcome {
+        let Ready { name, access, .. } = ready;
+        self.run_hooks(event, name, payload, &|rule| self.engine.is_about(rule, name, access)).await
+    }
+
+    /// Lets hooks answer for the user, or asks.
     async fn approve(
         self: &Arc<Self>,
-        call: &ToolCall,
-        title: &str,
-        ask: Ask,
+        mut ready: Ready,
+        mut ask: Ask,
         cancel: &CancellationToken,
-    ) -> Result<(), Refused> {
+    ) -> Result<Ready, Refused> {
+        let mut payload = self.tool_payload(&ready);
+        payload.insert("permission_suggestions".into(), hooks::suggestions(&ask.suggestions));
+        let verdict = tokio::select! {
+            verdict = self.tool_hook(Event::PermissionRequest, &ready, payload) => verdict,
+            () = cancel.cancelled() => return Err(STOPPED.to_owned().into()),
+        };
+        if let Some(refused) = Refused::by_hook(&verdict) {
+            return Err(refused);
+        }
+        if verdict.permission == Some(Permission::Allow) && !ask.by_rule {
+            let Some(input) = verdict.updated_input else { return Ok(ready) };
+            let input = hooks::own_input(&ready.call.name, &ready.call.input, input);
+            ready = ready.with_input(input, &self.cwd)?;
+            match self.engine.check(&ready.name, &ready.access) {
+                Decision::Deny(reason) => return Err(reason.into()),
+                Decision::Ask(other) if other.by_rule => ask = other,
+                _ => return Ok(ready),
+            }
+        }
+
         if !self.frontend.can_ask() {
             return Err(format!(
                 "Not allowed: this {}, which needs approval, and nobody is there to give it. Find another way, or say what you could not do.",
@@ -349,13 +422,14 @@ impl Inner {
             )
             .into());
         }
+        let Ready { call, title, .. } = &ready;
         self.notify(
             "permission_prompt",
             format!("Approval needed: {} {}", call.name, first_line(title, 100)),
         );
         let request = ApprovalRequest {
             call: call.clone(),
-            title: title.to_owned(),
+            title: title.clone(),
             reason: ask.reason,
             suggestions: ask.suggestions,
             agent: self.kind.as_ref().map(|kind| kind.name.clone()),
@@ -365,7 +439,7 @@ impl Inner {
             () = cancel.cancelled() => return Err(STOPPED.to_owned().into()),
         };
         match approval {
-            Approval::Once => Ok(()),
+            Approval::Once => Ok(ready),
             Approval::Always { rules, scope } => {
                 for rule in rules {
                     let saved = self.engine.allow(&rule).and_then(|()| match scope {
@@ -381,7 +455,7 @@ impl Inner {
                         );
                     }
                 }
-                Ok(())
+                Ok(ready)
             }
             Approval::Decline { feedback, stop } => {
                 let answer = match feedback {
@@ -393,61 +467,85 @@ impl Inner {
         }
     }
 
+    /// Also returns how the run ends, if it has to.
     async fn run_one(
         self: &Arc<Self>,
         ready: Ready,
         before: Vec<watch::Receiver<()>>,
         cancel: &CancellationToken,
-    ) -> (ToolResult, bool) {
+    ) -> (ToolResult, Option<Outcome>) {
         for mut other in before {
             // Ends with an error once the other call is done, which is what we wait for.
             while other.changed().await.is_ok() {}
         }
-        let Ready { call, tool, title, .. } = ready;
+        let call = &ready.call;
         if cancel.is_cancelled() {
-            return (self.answer(&call, ToolOutput::error(STOPPED)), false);
+            return (self.answer(call, ToolOutput::error(STOPPED)), None);
         }
         self.emit(AgentEvent::ToolStart {
             id: call.id.clone(),
             name: call.name.clone(),
-            title,
+            title: ready.title.clone(),
             input: call.input.clone(),
         });
         let cx = self.tool_context(&call.id, cancel);
-        let mut output = tool.run(call.input.clone(), &cx).await;
+        let started = Instant::now();
+        let mut output = ready.tool.run(call.input.clone(), &cx).await;
+        let took = started.elapsed();
         for change in self.files.take_changes() {
             self.record_change(change);
         }
-        self.after_tool(&*tool, &call, &mut output, &cx).await;
-        let ends_run = output.ends_run;
+        let mut end = output.ends_run.then_some(Outcome::Declined);
+        if let Some(reason) = self.after_tool(&ready, &mut output, &cx, took).await {
+            end.get_or_insert(Outcome::Stopped { reason });
+        }
         let result = result(&call.id, &call.name, output);
         self.emit(AgentEvent::ToolEnd { id: call.id.clone(), result: result.clone() });
-        (result, ends_run)
+        (result, end)
     }
 
+    /// Lets interceptors and hooks see a result and change it. Returns why the run has to end, if
+    /// one of them wants that.
     async fn after_tool(
-        &self,
-        tool: &dyn Tool,
-        call: &ToolCall,
+        self: &Arc<Self>,
+        ready: &Ready,
         output: &mut ToolOutput,
         cx: &ToolContext,
-    ) {
+        took: Duration,
+    ) -> Option<String> {
         for interceptor in &self.shared.interceptors {
-            interceptor.after_tool(call, output, cx).await;
+            interceptor.after_tool(&ready.call, output, cx).await;
         }
-        if !self.shared.hooks.has(Event::PostToolUse) {
-            return;
+        let event = if output.is_error { Event::PostToolUseFailure } else { Event::PostToolUse };
+        let mut outcome = hooks::Outcome::default();
+        if self.shared.hooks.has(event) {
+            let mut payload = self.tool_payload(ready);
+            let text = join_text(&output.content);
+            if output.is_error {
+                payload.insert("error".into(), text.into());
+                payload.insert("is_interrupt".into(), cx.cancel.is_cancelled().into());
+            } else {
+                let response =
+                    hooks::claude_response(&ready.call.name, &payload["tool_input"], &text);
+                payload.insert("tool_response".into(), response);
+            }
+            payload.insert("tool_use_id".into(), ready.call.id.clone().into());
+            payload.insert("duration_ms".into(), json!(took.as_millis() as u64));
+            outcome = self.tool_hook(event, ready, payload).await;
         }
-        let name = tool.permission_name(&call.input);
-        let mut payload = self.tool_payload(&name, call);
-        let text = crate::types::join_text(&output.content);
-        payload
-            .insert("tool_response".into(), json!({"content": text, "is_error": output.is_error}));
-        let outcome = self.hook(Event::PostToolUse, &name, payload).await;
-        for text in outcome.block.into_iter().chain(outcome.context) {
-            output.content.push(ResultContent::text(format!("[A hook of the user adds]\n{text}")));
+        if let Some(text) = outcome.output {
+            output.content.retain(|part| !matches!(part, ResultContent::Text { .. }));
+            output.content.insert(0, ResultContent::text(text));
         }
+        let more = ready.context.iter().chain(&outcome.block).chain(&outcome.context);
+        output.content.extend(more.map(|text| ResultContent::text(added(text))));
+        outcome.stop
     }
+}
+
+/// What a hook adds to a result.
+fn added(text: &str) -> String {
+    format!("[A hook of the user adds]\n{text}")
 }
 
 /// How a call is shown that was not checked, for example because it did not run.

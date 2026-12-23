@@ -7,14 +7,15 @@ use std::{
 
 use async_trait::async_trait;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
 
 use super::{
     Agent, AgentEvent, Inner, Level, Outcome, Parts, PlanReview, Question, UserInput, When,
-    resources::AgentKind,
+    last_reply, resources::AgentKind,
 };
 use crate::{
+    hooks::Event,
     permissions::{Access, Mode},
     session::{EntryKind, Session},
     tools::{
@@ -22,7 +23,7 @@ use crate::{
         output::{Collector, shorten},
         parse, text_arg,
     },
-    types::{Message, ToolSpec},
+    types::ToolSpec,
     util::{first_line, lock, plural, random_id},
 };
 
@@ -180,7 +181,7 @@ impl Inner {
         let parent = lock(&self.session).id().to_owned();
         let session = Session::create(dir.as_deref(), &self.cwd, Some(parent));
         let path = session.path().map(Path::to_owned);
-        let child = self.child(kind.clone(), session, model);
+        let child = self.child(&id, kind.clone(), session, model);
         self.record(EntryKind::Agent {
             agent: id.clone(),
             kind: kind.name,
@@ -191,7 +192,13 @@ impl Inner {
         Ok((id, child))
     }
 
-    fn child(self: &Arc<Self>, kind: AgentKind, session: Session, model: Option<&str>) -> Agent {
+    fn child(
+        self: &Arc<Self>,
+        name: &str,
+        kind: AgentKind,
+        session: Session,
+        model: Option<&str>,
+    ) -> Agent {
         let settings = &self.shared.settings.subagents;
         let own = (self.model(), lock(&self.state).effort);
         let wanted = model.or(kind.model.as_deref()).or(settings.model.as_deref());
@@ -232,6 +239,7 @@ impl Inner {
             wanted_tools: kind.tools.clone(),
             excluded_tools: Vec::new(),
             kind: Some(kind),
+            name: name.to_owned(),
             parent: Arc::downgrade(self),
             model,
             effort,
@@ -257,7 +265,7 @@ impl Inner {
         let resources = lock(&self.shared.resources).clone();
         let kind = resources.agent(&kind).cloned().ok_or_else(gone)?;
         let session = path.and_then(|path| Session::open(&path).ok()).ok_or_else(gone)?;
-        let child = self.child(kind, session, None);
+        let child = self.child(id, kind, session, None);
         child.inner.open_session("resume").await.map_err(|error| format!("{error:#}"))?;
         lock(&self.children).insert(id.to_owned(), child.clone());
         Ok(child)
@@ -280,6 +288,8 @@ impl Inner {
         let kind = child.inner.kind.as_ref().map_or("general", |kind| &kind.name).to_owned();
         let before = child.session().total_usage();
         let mut events = child.subscribe();
+        let start = child.inner.hook(Event::SubagentStart, &kind, Map::new()).await;
+        lock(&child.inner.state).more_context.extend(start.context);
         child.send(UserInput::from(args.prompt.as_str()), When::Later);
         let mut calls = 0;
         let mut stopping = false;
@@ -317,13 +327,7 @@ impl Inner {
         self.record(EntryKind::Spend { source: format!("subagent {id}"), usage });
         self.emit_usage();
 
-        let answer =
-            child.session().context().messages.iter().rev().find_map(|message| match message {
-                Message::Assistant(reply) => Some(reply.text()),
-                _ => None,
-            });
-        let answer = answer.unwrap_or_default();
-        let answer = shorten(answer.trim(), &self.logs, "answer");
+        let answer = shorten(last_reply(&child.session()).trim(), &self.logs, "answer");
         let problem = match outcome {
             Outcome::Done => None,
             Outcome::Aborted => Some("The user stopped it before it was finished.".to_owned()),

@@ -7,7 +7,7 @@ use std::{path::Path, time::Duration};
 
 use super::resources::{Instructions, Resources, Skill};
 use crate::{
-    proc::{self, Shell},
+    proc::{self, Rest, Shell},
     util::{ellipsize, plural},
 };
 
@@ -90,7 +90,7 @@ async fn git_state(cwd: &Path) -> String {
     command.args(["status", "--porcelain=v1", "--branch"]).current_dir(cwd);
     // Do not take a lock that could disturb a git command that the user runs.
     command.env("GIT_OPTIONAL_LOCKS", "0");
-    let result = proc::capture(command, None, Duration::from_secs(3)).await;
+    let result = proc::capture(command, None, Duration::from_secs(3), Rest::Stop).await;
     let Some(status) = result.ok().filter(|result| result.code == Some(0)) else {
         return "not a repository".into();
     };

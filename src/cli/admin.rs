@@ -269,12 +269,12 @@ pub fn config(action: Option<ConfigAction>) -> anyhow::Result<u8> {
 /// Fails if the settings could not be loaded with this value.
 fn check_setting(key: &[&str], value: &Value) -> anyhow::Result<()> {
     let nested = key.iter().rev().fold(value.clone(), |value, part| json!({*part: value}));
-    if !config::KNOWN_KEYS.contains(&key[0]) {
-        bail!("there is no setting \"{}\"", key[0]);
+    let (_, unknown) = Settings::parse(nested)
+        .map_err(|error| anyhow::anyhow!("{} cannot have this value: {error}", key.join(".")))?;
+    if let Some(name) = unknown.first() {
+        bail!("there is no setting \"{name}\"");
     }
-    serde_json::from_value::<Settings>(nested)
-        .map(drop)
-        .map_err(|error| anyhow::anyhow!("{} cannot have this value: {error}", key.join(".")))
+    Ok(())
 }
 
 pub fn doctor() -> anyhow::Result<u8> {
@@ -413,6 +413,7 @@ mod tests {
         assert!(check_setting(&["compaction", "atTokens"], &json!(1000)).is_ok());
         assert!(check_setting(&["compaction", "atTokens"], &json!("many")).is_err());
         assert!(check_setting(&["modle"], &json!("opus")).is_err());
+        assert!(check_setting(&["compaction", "at"], &json!(1000)).is_err());
         assert!(check_setting(&["permissionMode"], &json!("sometimes")).is_err());
     }
 

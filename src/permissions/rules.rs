@@ -33,7 +33,7 @@ pub fn claude_tool(name: &str) -> &str {
         "grep" => "Grep",
         "glob" => "Glob",
         "web_fetch" => "WebFetch",
-        "agent" => "Task",
+        "agent" => "Agent",
         "ask_user" => "AskUserQuestion",
         "exit_plan" => "ExitPlanMode",
         other => other,
@@ -84,7 +84,7 @@ impl Rule {
 
     /// Whether the rule is about this tool. `Read` covers all tools that read files, and `Edit`
     /// all tools that change them.
-    fn covers(&self, tool: &str) -> bool {
+    pub fn covers(&self, tool: &str) -> bool {
         match (self.tool.as_str(), tool) {
             ("read", "read" | "grep" | "glob") | ("edit" | "write", "edit" | "write") => true,
             (rule, tool) if rule.starts_with("mcp__") => covers_name(rule, tool),
@@ -157,6 +157,18 @@ impl Rule {
         matches_line(spec, text.trim())
             || Script::parse(text).commands.iter().any(is_meant)
             || Script::pieces(text).iter().any(is_meant)
+    }
+
+    /// Whether the rule could be about a command line that shows its commands only when it runs.
+    /// A rule for a program with certain arguments could, because the arguments can be anywhere.
+    pub fn could_mean(&self, text: &str) -> bool {
+        let is_specific = self.spec.as_deref().is_some_and(|spec| {
+            let spec = spec.strip_suffix('*').unwrap_or(spec);
+            spec.trim_end_matches([':', ' ']).contains(' ')
+        });
+        let script = Script::parse(text);
+        let is_open = |command: &Command| command.expands.variable || !command.open.is_empty();
+        self.tool == "bash" && is_specific && (script.opaque || script.commands.iter().any(is_open))
     }
 
     /// Whether the rule allows a command line that is exactly what it says.
