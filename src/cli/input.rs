@@ -11,7 +11,7 @@ use anyhow::{Context as _, bail};
 
 use crate::{
     agent::UserInput,
-    paths,
+    paths, read,
     tools::{
         files::{image, image_type},
         output::{MAX_BYTES, MAX_LINES, clean, head},
@@ -53,15 +53,15 @@ pub fn piped(needed: bool) -> anyhow::Result<Option<String>> {
 
 /// Attaches a file: an image as such, and anything else as text.
 pub fn attach(path: &Path, shown: &str) -> anyhow::Result<Block> {
-    let bytes = std::fs::read(path).with_context(|| format!("cannot read {shown}"))?;
+    let bytes = read::bytes(path).with_context(|| format!("cannot read {shown}"))?;
     if image_type(&bytes).is_some() {
         let source = image(&bytes).map_err(|error| anyhow::anyhow!("{shown}: {error}"))?;
         return Ok(Block::Image { source });
     }
-    if bytes.contains(&0) {
+    let Some((text, _)) = read::decode(&bytes) else {
         bail!("{shown} is neither text nor an image");
-    }
-    Ok(file(&String::from_utf8_lossy(&bytes), shown))
+    };
+    Ok(file(&text, shown))
 }
 
 /// The text of a file as a part of a prompt.

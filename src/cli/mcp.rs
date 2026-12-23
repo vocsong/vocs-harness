@@ -16,6 +16,7 @@ use crate::{
     config::{self, Loaded},
     mcp::{Host, Servers, State},
     paths::{self, Home},
+    read,
     util::first_line,
 };
 
@@ -92,7 +93,7 @@ fn file(project: bool) -> anyhow::Result<PathBuf> {
 }
 
 fn has_server(path: &std::path::Path, name: &str) -> bool {
-    let text = std::fs::read_to_string(path).unwrap_or_default();
+    let text = read::text(path).map(|(text, _)| text).unwrap_or_default();
     let value: Value = serde_json::from_str(&text).unwrap_or_default();
     value["mcpServers"].get(name).is_some()
 }

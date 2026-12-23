@@ -2,12 +2,21 @@
 
 use std::{
     collections::BTreeMap,
+    fmt,
+    marker::PhantomData,
     path::{Path, PathBuf},
 };
 
 use anyhow::Context as _;
-use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{
+        MapAccess, SeqAccess, Visitor,
+        value::{MapAccessDeserializer, SeqAccessDeserializer},
+    },
+};
+use serde_json::{Value, json};
+use serde_path_to_error::Track;
 
 use crate::{
     git,
@@ -15,6 +24,7 @@ use crate::{
     mcp::ServerConfig,
     paths::{self, Home, PROJECT_DIR},
     permissions::Mode,
+    read,
     types::Effort,
     util::write_atomic,
 };
@@ -26,12 +36,15 @@ pub struct Settings {
     pub model: Option<String>,
     pub effort: Option<Effort>,
     pub permission_mode: Option<Mode>,
+    #[serde(deserialize_with = "object")]
     pub permissions: PermissionSettings,
     pub hooks: BTreeMap<String, Vec<HookConfig>>,
     pub mcp_servers: BTreeMap<String, ServerConfig>,
     pub extensions: Vec<ExtensionConfig>,
     pub providers: BTreeMap<String, ProviderConfig>,
+    #[serde(deserialize_with = "object")]
     pub compaction: CompactionSettings,
+    #[serde(deserialize_with = "object")]
     pub subagents: SubagentSettings,
     /// How long the provider keeps the prompt cache: `5m` or `1h`.
     pub cache_ttl: Option<CacheTtl>,
@@ -45,6 +58,7 @@ pub struct Settings {
     /// The tools to offer: names, or the presets `default` and `minimal`.
     pub tools: Option<Vec<String>>,
     pub env: BTreeMap<String, String>,
+    #[serde(deserialize_with = "object")]
     pub compat: CompatSettings,
     /// Other keys for the actions of the interface. Projects cannot set them.
     pub keys: BTreeMap<String, KeyList>,
@@ -54,7 +68,7 @@ pub struct Settings {
 
 /// The keys for an action: one, several or none.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(untagged)]
+#[serde(untagged, expecting = "expected a key or a list of keys")]
 pub enum KeyList {
     One(String),
     Several(Vec<String>),
@@ -63,10 +77,53 @@ pub enum KeyList {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct PermissionSettings {
+    #[serde(deserialize_with = "one_or_more")]
     pub allow: Vec<String>,
+    #[serde(deserialize_with = "one_or_more")]
     pub ask: Vec<String>,
+    #[serde(deserialize_with = "one_or_more")]
     pub deny: Vec<String>,
+    #[serde(deserialize_with = "one_or_more")]
     pub additional_directories: Vec<String>,
+}
+
+/// Takes nothing but an object. By itself, serde also takes a list, whose items are the fields in
+/// their order, and `"permissions": ["Bash(rm:*)"]` would allow that.
+fn object<'de, D: Deserializer<'de>, T: Deserialize<'de>>(input: D) -> Result<T, D::Error> {
+    struct Object<T>(PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> Visitor<'de> for Object<T> {
+        type Value = T;
+
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("an object")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+            T::deserialize(MapAccessDeserializer::new(map))
+        }
+    }
+    input.deserialize_map(Object(PhantomData))
+}
+
+/// Takes a single text for a list, so that a rule counts even without its brackets.
+fn one_or_more<'de, D: Deserializer<'de>>(input: D) -> Result<Vec<String>, D::Error> {
+    struct Texts;
+    impl<'de> Visitor<'de> for Texts {
+        type Value = Vec<String>;
+
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("a list of texts")
+        }
+
+        fn visit_str<E>(self, text: &str) -> Result<Self::Value, E> {
+            Ok(vec![text.to_owned()])
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, list: A) -> Result<Self::Value, A::Error> {
+            Deserialize::deserialize(SeqAccessDeserializer::new(list))
+        }
+    }
+    input.deserialize_any(Texts)
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -95,7 +152,7 @@ pub enum CacheTtl {
 
 /// An extension: a path to a script or program, or a full command.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(untagged)]
+#[serde(untagged, expecting = "expected a path or an object with a command")]
 pub enum ExtensionConfig {
     Path(String),
     Command {
@@ -176,26 +233,53 @@ pub struct CompatSettings {
 }
 
 impl Settings {
-    /// Reads settings. Also returns the names that mean nothing, such as `permissions.denny`.
-    pub fn parse(value: Value) -> serde_json::Result<(Self, Vec<String>)> {
-        let mut unknown = Vec::new();
-        let settings = serde_ignored::deserialize(value, |path| {
-            // Values that can be missing add a question mark to the path.
-            let path = path.to_string();
-            let path = path.split('.').filter(|part| *part != "?").collect::<Vec<_>>().join(".");
-            // Claude Code only uses these for its display and in skills.
-            let is_fine = path == "$schema"
-                || (path.starts_with("hooks.")
-                    && (path.ends_with(".statusMessage") || path.ends_with(".once")));
-            if !is_fine {
-                unknown.push(path);
+    /// Reads settings from JSON. A value of the wrong type is left out, so that one mistake does
+    /// not switch off everything else, above all the rules and hooks that protect the user.
+    pub fn parse(mut value: Value) -> Parsed {
+        let mut removed: Vec<Vec<Segment>> = Vec::new();
+        let mut wrong = Vec::new();
+        if !value.is_object() {
+            wrong.push(("everything".into(), "expected an object".into()));
+            return Parsed { wrong, ..Parsed::default() };
+        }
+        loop {
+            let mut unknown = Vec::new();
+            let mut track = Track::new();
+            let input = serde_path_to_error::Deserializer::new(&value, &mut track);
+            let result = serde_ignored::deserialize(input, |path| {
+                // Values that can be missing add a question mark to the path.
+                let path = path.to_string();
+                let path: Vec<&str> = path.split('.').filter(|part| *part != "?").collect();
+                // Claude Code only uses these for its display and in skills.
+                let is_fine = matches!(
+                    path[..],
+                    ["$schema"] | ["hooks", .., "statusMessage"] | ["hooks", .., "once"]
+                );
+                if !is_fine {
+                    unknown.push(path.join("."));
+                }
+            });
+            let error = match result {
+                Ok(settings) => return Parsed { settings, wrong, unknown },
+                Err(error) => error,
+            };
+            let mut path: Vec<Segment> = track.path().iter().map_while(Segment::from).collect();
+            let mut reason = error.to_string();
+            // Half of a server could be one that the user had switched off.
+            if path.first() == Some(&Segment::Key("mcpServers".into())) && path.len() > 2 {
+                reason = format!("{}: {reason}", join(&path.split_off(2)));
             }
-        })?;
-        Ok((settings, unknown))
+            if !remove(&mut value, &path) {
+                wrong.push(("everything".into(), reason));
+                return Parsed { wrong, ..Parsed::default() };
+            }
+            wrong.push((join(&original(&path, &removed)), reason));
+            removed.push(path);
+        }
     }
 
     /// What will not work as it is written. `own` is whether it was written for this harness.
-    fn problems(&self, own: bool) -> Vec<String> {
+    pub fn problems(&self, own: bool) -> Vec<String> {
         let mut problems = hooks::problems(&self.hooks, own);
         for (name, provider) in &self.providers {
             if let Some(api) = provider.api.as_deref().filter(|api| !APIS.contains(api)) {
@@ -319,10 +403,8 @@ pub fn load(home: &Home, cwd: &Path, trust: Option<bool>) -> Loaded {
     for layer in found {
         project.merge(layer);
     }
-    if let Some(servers) = read_mcp_json(&root.join(".mcp.json"), &mut loaded.warnings) {
-        for (name, server) in servers {
-            project.mcp_servers.entry(name).or_insert(server);
-        }
+    for (name, server) in read_mcp_json(&root.join(".mcp.json"), &mut loaded.warnings) {
+        project.mcp_servers.entry(name).or_insert(server);
     }
     // These are up to the user alone.
     project.keys.clear();
@@ -413,38 +495,106 @@ fn risks(project: &Settings) -> Vec<String> {
 }
 
 fn read_json(path: &Path, warnings: &mut Vec<String>) -> Option<Value> {
-    let text = std::fs::read_to_string(path).ok()?;
-    let text = text.trim_start_matches('\u{feff}');
+    let text = read::optional(path, warnings)?;
     if text.trim().is_empty() {
         return None;
     }
-    match serde_json::from_str(text) {
+    match serde_json::from_str(&text) {
         Ok(value) => Some(value),
         Err(error) => {
-            warnings.push(format!("{} is not valid JSON: {error}", paths::tilde(path)));
+            let name = paths::tilde(path);
+            warnings.push(format!("{name} has no effect, because it is not valid JSON: {error}"));
             None
         }
     }
 }
 
-/// Reads one of this harness's own files. `counts` is whether it takes effect as a whole.
-fn read_layer(path: &Path, counts: bool, warnings: &mut Vec<String>) -> Option<Settings> {
-    let value = read_json(path, warnings)?;
-    let name = paths::tilde(path);
-    match Settings::parse(value) {
-        Ok((mut settings, unknown)) => {
-            let unknown = unknown.iter().map(|key| format!("unknown setting \"{key}\""));
-            let problems = settings.problems(true).into_iter().filter(|_| counts);
-            warnings.extend(unknown.chain(problems).map(|text| format!("{name}: {text}")));
-            let base = path.parent().unwrap_or(path);
-            settings.extensions.iter_mut().for_each(|extension| extension.resolve(base));
-            Some(settings)
-        }
-        Err(error) => {
-            warnings.push(format!("{name} was ignored: {error}"));
-            None
+/// What one file has to say.
+#[derive(Debug, Default)]
+pub struct Parsed {
+    pub settings: Settings,
+    /// The values that were left out because of their type, and why.
+    pub wrong: Vec<(String, String)>,
+    /// The names that mean nothing, such as `permissions.denny`.
+    pub unknown: Vec<String>,
+}
+
+impl Parsed {
+    fn left_out(&self) -> impl Iterator<Item = String> {
+        self.wrong.iter().map(|(path, reason)| format!("\"{path}\" was left out: {reason}"))
+    }
+}
+
+/// A step from a value to one inside it.
+#[derive(Debug, Clone, PartialEq)]
+enum Segment {
+    Key(String),
+    Index(usize),
+}
+
+impl Segment {
+    fn from(segment: &serde_path_to_error::Segment) -> Option<Self> {
+        match segment {
+            serde_path_to_error::Segment::Map { key } => Some(Self::Key(key.clone())),
+            serde_path_to_error::Segment::Seq { index } => Some(Self::Index(*index)),
+            _ => None,
         }
     }
+}
+
+fn join(path: &[Segment]) -> String {
+    let names = path.iter().map(|segment| match segment {
+        Segment::Key(key) => key.clone(),
+        Segment::Index(index) => index.to_string(),
+    });
+    names.collect::<Vec<_>>().join(".")
+}
+
+fn remove(value: &mut Value, path: &[Segment]) -> bool {
+    let Some((last, parents)) = path.split_last() else { return false };
+    let parent = parents.iter().try_fold(value, |value, segment| match segment {
+        Segment::Key(key) => value.get_mut(key),
+        Segment::Index(index) => value.get_mut(index),
+    });
+    match (parent, last) {
+        (Some(Value::Object(map)), Segment::Key(key)) => map.shift_remove(key).is_some(),
+        (Some(Value::Array(list)), Segment::Index(index)) if *index < list.len() => {
+            list.remove(*index);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// The path as it is in the file, where nothing was removed yet.
+fn original(path: &[Segment], removed: &[Vec<Segment>]) -> Vec<Segment> {
+    let mut path = path.to_vec();
+    for earlier in removed.iter().rev() {
+        if let Some((Segment::Index(gone), parents)) = earlier.split_last()
+            && path.starts_with(parents)
+            && let Some(Segment::Index(index)) = path.get_mut(parents.len())
+            && *index >= *gone
+        {
+            *index += 1;
+        }
+    }
+    path
+}
+
+/// Reads one of this harness's own files. `counts` is whether it takes effect as a whole.
+fn read_layer(path: &Path, counts: bool, warnings: &mut Vec<String>) -> Option<Settings> {
+    let parsed = Settings::parse(read_json(path, warnings)?);
+    let unknown = parsed.unknown.iter().map(|name| format!("unknown setting \"{name}\""));
+    let mut problems: Vec<String> = parsed.left_out().chain(unknown).collect();
+    let mut settings = parsed.settings;
+    if counts {
+        problems.extend(settings.problems(true));
+    }
+    let name = paths::tilde(path);
+    warnings.extend(problems.into_iter().map(|text| format!("{name}: {text}")));
+    let base = path.parent().unwrap_or(path);
+    settings.extensions.iter_mut().for_each(|extension| extension.resolve(base));
+    Some(settings)
 }
 
 struct ClaudeLayer {
@@ -456,47 +606,40 @@ struct ClaudeLayer {
 /// Reads only the parts of Claude Code's settings that mean the same here.
 fn read_claude_layer(path: &Path, counts: bool, warnings: &mut Vec<String>) -> Option<ClaudeLayer> {
     let mut value = read_json(path, warnings)?;
-    let object = value.as_object_mut()?;
-    let hooks_off = counts && object.get("disableAllHooks") == Some(&Value::Bool(true));
-    let mut settings = Settings::default();
-    let name = paths::tilde(path);
-    // One by one, so that hooks in a shape from the future do not cost the user their rules.
-    for key in ["permissions", "hooks"] {
-        let Some(mut part) = object.remove(key) else { continue };
-        if let Some(permissions) = part.as_object_mut().filter(|_| key == "permissions") {
-            permissions.retain(|key, _| matches!(key.as_str(), "allow" | "ask" | "deny"));
-        }
-        match serde_json::from_value(Value::Object(Map::from_iter([(key.to_owned(), part)]))) {
-            Ok(part) => settings.merge(part),
-            Err(error) => warnings.push(format!("{name}: the {key} were ignored: {error}")),
-        }
-    }
+    let hooks_off = counts && value.get("disableAllHooks") == Some(&Value::Bool(true));
+    keep(Some(&mut value), &["permissions", "hooks"]);
+    keep(value.get_mut("permissions"), &["allow", "ask", "deny"]);
+    let parsed = Settings::parse(value);
+    let mut problems: Vec<String> = parsed.left_out().collect();
     if counts && !hooks_off {
-        let problems = settings.problems(false);
-        warnings.extend(problems.into_iter().map(|text| format!("{name}: {text}")));
+        problems.extend(parsed.settings.problems(false));
     }
-    Some(ClaudeLayer { settings, hooks_off })
+    let name = paths::tilde(path);
+    warnings.extend(problems.into_iter().map(|text| format!("{name}: {text}")));
+    Some(ClaudeLayer { settings: parsed.settings, hooks_off })
 }
 
-fn read_mcp_json(
-    path: &Path,
-    warnings: &mut Vec<String>,
-) -> Option<BTreeMap<String, ServerConfig>> {
-    let mut value = read_json(path, warnings)?;
-    let servers = value.get_mut("mcpServers")?.take();
-    match serde_json::from_value(servers) {
-        Ok(servers) => Some(servers),
-        Err(error) => {
-            warnings.push(format!("{} was ignored: {error}", paths::tilde(path)));
-            None
-        }
+/// Reads the servers from a `.mcp.json`, which other programs use as well.
+fn read_mcp_json(path: &Path, warnings: &mut Vec<String>) -> BTreeMap<String, ServerConfig> {
+    let Some(mut value) = read_json(path, warnings) else { return BTreeMap::new() };
+    keep(Some(&mut value), &["mcpServers"]);
+    let parsed = Settings::parse(value);
+    let name = paths::tilde(path);
+    warnings.extend(parsed.left_out().map(|text| format!("{name}: {text}")));
+    parsed.settings.mcp_servers
+}
+
+/// Takes everything out of an object except for these names.
+fn keep(value: Option<&mut Value>, names: &[&str]) {
+    if let Some(object) = value.and_then(Value::as_object_mut) {
+        object.retain(|name, _| names.contains(&name.as_str()));
     }
 }
 
 /// Changes one value in a settings file and keeps the rest as it is. `None` removes the value.
 pub fn update(path: &Path, key: &[&str], value: Option<Value>) -> anyhow::Result<()> {
-    let mut root = match std::fs::read_to_string(path) {
-        Ok(text) if !text.trim().is_empty() => serde_json::from_str(&text)
+    let mut root = match read::text(path) {
+        Ok((text, _)) if !text.trim().is_empty() => serde_json::from_str(&text)
             .with_context(|| format!("{} is not valid JSON", path.display()))?,
         Ok(_) => json!({}),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => json!({}),
@@ -525,9 +668,9 @@ pub fn update(path: &Path, key: &[&str], value: Option<Value>) -> anyhow::Result
 
 /// Adds an allow rule to a settings file.
 pub fn add_allow_rule(path: &Path, rule: &str) -> anyhow::Result<()> {
-    let mut rules: Vec<Value> = std::fs::read_to_string(path)
+    let mut rules: Vec<Value> = read::text(path)
         .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|(text, _)| serde_json::from_str::<Value>(&text).ok())
         .and_then(|value| value.pointer("/permissions/allow")?.as_array().cloned())
         .unwrap_or_default();
     if rules.iter().any(|existing| existing == rule) {
@@ -709,6 +852,7 @@ mod tests {
             "providers": {"mine": {"api": "gemini", "baseURL": "http://x"}},
             "hooks": {
                 "Stop": [{"hooks": [{"command": "x", "statusMessage": "x", "cmd": "y"}]}],
+                "PreToolUse": [{"hooks": [{"type": "command"}]}],
                 "Stopped": [],
             },
         });
@@ -721,12 +865,84 @@ mod tests {
             "unknown setting \"providers.mine.baseURL\"",
             "unknown setting \"hooks.Stop.0.hooks.0.cmd\"",
             "there is no hook event \"Stopped\"",
+            "a PreToolUse hook has no command",
             "the provider mine has the unknown api \"gemini\"",
         ];
         assert_eq!(warnings.len(), expected.len(), "{warnings:?}");
         for text in expected {
             assert!(warnings.iter().any(|warning| warning.contains(text)), "{text}: {warnings:?}");
         }
+    }
+
+    #[test]
+    fn a_wrong_value_costs_only_itself() {
+        let f = fixture();
+        let guard = json!({"type": "command", "command": "guard", "timeout": "10"});
+        let settings = json!({
+            "maxRetries": "5",
+            "effort": "extreme",
+            "bell": false,
+            "permissions": {"deny": ["Read(a)", 1, "Read(b)", {}, "Read(c)"], "ask": "Bash(git push:*)"},
+            "hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [guard]}], "Stop": 5},
+            "mcpServers": {
+                "good": {"command": "x"},
+                "off": {"command": "y", "disabled": "true"},
+            },
+            "extensions": ["a", {"name": "b"}],
+        });
+        write(&f.home.join("settings.json"), settings);
+        write(&f.project.join(".mcp.json"), json!({"mcpServers": {"c": 1, "d": {"command": "z"}}}));
+        let Loaded { settings, warnings, .. } = load(&f.home, &f.project, Some(true));
+        let expected = [
+            "\"effort\" was left out: unknown variant `extreme`",
+            "\"permissions.deny.1\" was left out: invalid type: integer `1`, expected a string",
+            "\"permissions.deny.3\" was left out: invalid type: map, expected a string",
+            "\"hooks.PreToolUse.0.hooks.0.timeout\" was left out: invalid type: string \"10\"",
+            "\"hooks.Stop\" was left out: invalid type: integer `5`",
+            "\"mcpServers.off\" was left out: disabled: invalid type: string \"true\"",
+            "\"extensions.1\" was left out: expected a path or an object with a command",
+            "\"maxRetries\" was left out: invalid type: string \"5\", expected u32",
+            "\"mcpServers.c\" was left out",
+        ];
+        assert_eq!(warnings.len(), expected.len(), "{warnings:#?}");
+        for text in expected {
+            assert!(warnings.iter().any(|warning| warning.contains(text)), "{text}: {warnings:#?}");
+        }
+        assert_eq!(settings.permissions.deny, ["Read(a)", "Read(b)", "Read(c)"]);
+        assert_eq!(settings.permissions.ask, ["Bash(git push:*)"]);
+        assert_eq!(settings.hooks["PreToolUse"][0].hooks[0].command, "guard");
+        assert_eq!(settings.mcp_servers.keys().collect::<Vec<_>>(), ["d", "good"]);
+        assert_eq!((settings.bell, settings.max_retries), (Some(false), None));
+
+        // A list is not an object with its fields in this order.
+        let wrong = |value: Value| {
+            let Parsed { settings, wrong, .. } = Settings::parse(value);
+            assert!(settings.model.is_none() && settings.permissions.allow.is_empty());
+            wrong
+        };
+        let expected = "expected an object";
+        assert_eq!(wrong(json!(["model"])), [("everything".to_owned(), expected.to_owned())]);
+        let problem = "invalid type: sequence, expected an object";
+        let rules = wrong(json!({"permissions": ["Bash(rm:*)"]}));
+        assert_eq!(rules, [("permissions".to_owned(), problem.to_owned())]);
+    }
+
+    #[test]
+    fn settings_can_have_other_encodings() {
+        let f = fixture();
+        let text = "\u{feff}{\"model\": \"é\"}";
+        let utf16: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        for bytes in [text.as_bytes(), &utf16] {
+            write_atomic(&f.home.join("settings.json"), bytes).unwrap();
+            let loaded = load(&f.home, &f.project, None);
+            assert_eq!(loaded.settings.model.as_deref(), Some("é"), "{:?}", loaded.warnings);
+            assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+        }
+        let latin = b"{\"model\": \"\xe9\", \"permissions\": {\"deny\": [\"Read(a)\"]}}";
+        write_atomic(&f.home.join("settings.json"), latin).unwrap();
+        let loaded = load(&f.home, &f.project, None);
+        assert_eq!(loaded.settings.permissions.deny, ["Read(a)"]);
+        assert!(loaded.warnings[0].contains("is not UTF-8"), "{:?}", loaded.warnings);
     }
 
     #[test]
@@ -764,7 +980,7 @@ mod tests {
         let loaded = load(&f.home, &f.project, Some(true));
         let denied = &loaded.settings.permissions.deny;
         assert!(denied.ends_with(&["Read(c)".to_owned(), "Read(b)".to_owned()]), "{denied:?}");
-        assert!(loaded.warnings.iter().any(|text| text.contains("the hooks were ignored")));
+        assert!(loaded.warnings.iter().any(|text| text.contains("\"hooks\" was left out")));
     }
 
     #[test]

@@ -6,7 +6,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::util::random_id;
+use crate::{
+    read,
+    util::{format_size, random_id},
+};
 
 pub const MAX_LINES: usize = 2000;
 pub const MAX_BYTES: usize = 50 * 1024;
@@ -111,11 +114,14 @@ pub struct Collector {
     newlines: usize,
     log: PathBuf,
     file: Option<File>,
+    /// The file stops here, because a command such as `yes` would fill the disk.
+    max_log: usize,
 }
 
 impl Collector {
     pub fn new(log: PathBuf) -> Self {
-        Self { recent: Vec::new(), bytes: 0, newlines: 0, log, file: None }
+        let max_log = read::MAX_SIZE;
+        Self { recent: Vec::new(), bytes: 0, newlines: 0, log, file: None, max_log }
     }
 
     /// Writes the log from the start, for output that others want to follow.
@@ -136,12 +142,13 @@ impl Collector {
     }
 
     pub fn push(&mut self, chunk: &[u8]) {
+        let room = self.max_log.saturating_sub(self.bytes);
         self.bytes += chunk.len();
         self.newlines += chunk.iter().filter(|byte| **byte == b'\n').count();
         self.recent.extend_from_slice(chunk);
         match &mut self.file {
             Some(file) => {
-                let _ = file.write_all(chunk);
+                let _ = file.write_all(&chunk[..chunk.len().min(room)]);
             }
             None if self.bytes > MAX_BYTES || self.newlines > MAX_LINES => {
                 let _ = self.open();
@@ -178,6 +185,9 @@ impl Collector {
             format!("lines {}-{total} of {total}", (total + 1).saturating_sub(part.lines).max(1))
         };
         let full = match self.log() {
+            Some(log) if self.bytes > self.max_log => {
+                format!("The first {}: {}", format_size(self.max_log as u64), log.display())
+            }
             Some(log) => format!("Full output: {}", log.display()),
             None => "The full output could not be saved".into(),
         };
@@ -289,6 +299,23 @@ mod tests {
         assert!(note.starts_with("[Showing lines 28001-30000 of 30000. Full output: "), "{note}");
         let log = std::fs::read_to_string(collector.log().unwrap()).unwrap();
         assert!(log.starts_with("one\nline 2\n") && log.ends_with("line 30000\n"));
+    }
+
+    #[test]
+    fn a_log_has_a_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut collector = Collector::with_log(dir.path().join("a.log")).unwrap();
+        assert_eq!(collector.max_log, read::MAX_SIZE);
+        collector.max_log = 100 * 1024 + 1;
+        for _ in 0..200 {
+            collector.push(&b"y\n".repeat(512));
+        }
+        let (text, note) = collector.text();
+        assert!(text.ends_with("y\ny"));
+        let note = note.unwrap();
+        assert!(note.contains("of 102400. The first 100.0 KB: "), "{note}");
+        let log = std::fs::read(collector.log().unwrap()).unwrap();
+        assert_eq!(log.len(), collector.max_log);
     }
 
     #[test]

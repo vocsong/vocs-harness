@@ -15,8 +15,9 @@ use super::{
 use crate::{
     paths,
     permissions::Access,
+    read::{self, Encoding, decode},
     types::{ImageSource, ResultContent, ToolSpec},
-    util::plural,
+    util::{format_size, plural},
 };
 
 /// The API takes images of up to 5 MB after base64 encoding, which adds a third.
@@ -47,6 +48,9 @@ pub(super) fn io_error(action: &str, path: &str, error: &std::io::Error) -> Tool
     let reason = match error.kind() {
         std::io::ErrorKind::NotFound => "it does not exist".to_owned(),
         std::io::ErrorKind::PermissionDenied => "permission denied".to_owned(),
+        std::io::ErrorKind::FileTooLarge => format!(
+            "{error}. Use a command for a part of it, such as `grep`, `tail` or `sed -n '1000,1200p'`"
+        ),
         _ => error.to_string(),
     };
     ToolOutput::error(format!("Cannot {action} {path}: {reason}."))
@@ -163,30 +167,22 @@ impl Tool for Read {
         if let Some(kind) = image_type(&bytes) {
             return read_image(&bytes, kind, &args.path, cx.images);
         }
-        let Some((text, note)) = decode(&bytes) else {
+        let Some((text, encoding)) = decode(&bytes) else {
             return ToolOutput::error(format!(
                 "{} is a binary file ({}), so it is not shown.",
                 args.path,
-                size(bytes.len())
+                format_size(bytes.len() as u64)
             ));
         };
         match show_lines(&text, args.offset.unwrap_or(1), args.limit) {
             Ok((mut text, summary)) => {
-                if let Some(note) = note {
+                if let Some(note) = note(encoding) {
                     text.push_str(&format!("\n\n[{note}]"));
                 }
                 ToolOutput::text(text).with_summary(summary)
             }
             Err(error) => ToolOutput::error(error),
         }
-    }
-}
-
-pub(super) fn size(bytes: usize) -> String {
-    match bytes {
-        0..1024 => plural(bytes, "byte"),
-        1024..1_048_576 => format!("{:.1} KB", bytes as f64 / 1024.0),
-        _ => format!("{:.1} MB", bytes as f64 / 1_048_576.0),
     }
 }
 
@@ -231,31 +227,14 @@ fn show_lines(text: &str, offset: usize, limit: Option<usize>) -> Result<(String
     Ok((text, summary))
 }
 
-/// Decodes text, or returns `None` for a binary file. The note says what was lost.
-fn decode(bytes: &[u8]) -> Option<(String, Option<&'static str>)> {
-    let utf16 = |bytes: &[u8], read: fn([u8; 2]) -> u16| {
-        let units = bytes.as_chunks::<2>().0.iter().map(|pair| read(*pair));
-        char::decode_utf16(units).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)).collect()
-    };
-    match bytes {
-        [0xff, 0xfe, rest @ ..] => {
-            return Some((utf16(rest, u16::from_le_bytes), Some("The file is UTF-16.")));
+/// What a model should know about a file that is not UTF-8.
+fn note(encoding: Encoding) -> Option<&'static str> {
+    match encoding {
+        Encoding::Utf8 => None,
+        Encoding::Utf16 => Some("The file is UTF-16."),
+        Encoding::Unknown => {
+            Some("The file is not UTF-8. Characters that could not be read are shown as \u{fffd}.")
         }
-        [0xfe, 0xff, rest @ ..] => {
-            return Some((utf16(rest, u16::from_be_bytes), Some("The file is UTF-16.")));
-        }
-        _ => {}
-    }
-    if bytes[..bytes.len().min(8192)].contains(&0) {
-        return None;
-    }
-    let text = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
-    match std::str::from_utf8(text) {
-        Ok(text) => Some((text.to_owned(), None)),
-        Err(_) => Some((
-            String::from_utf8_lossy(text).into_owned(),
-            Some("The file is not UTF-8. Characters that could not be read are shown as \u{fffd}."),
-        )),
     }
 }
 
@@ -317,8 +296,8 @@ pub fn image(bytes: &[u8]) -> Result<ImageSource, String> {
     if bytes.len() > MAX_IMAGE {
         return Err(format!(
             "the image has {}, and at most {} can be shown; scale it down first",
-            size(bytes.len()),
-            size(MAX_IMAGE)
+            format_size(bytes.len() as u64),
+            format_size(MAX_IMAGE as u64)
         ));
     }
     if let Some((width, height)) = dimensions(bytes)
@@ -345,12 +324,15 @@ fn read_image(bytes: &[u8], kind: &str, path: &str, can_see: bool) -> ToolOutput
     match image(bytes) {
         Ok(source) => ToolOutput {
             content: vec![
-                ResultContent::text(format!("{path} ({kind}, {})", size(bytes.len()))),
+                ResultContent::text(format!(
+                    "{path} ({kind}, {})",
+                    format_size(bytes.len() as u64)
+                )),
                 ResultContent::Image { source },
             ],
             ..ToolOutput::default()
         }
-        .with_summary(format!("image, {}", size(bytes.len()))),
+        .with_summary(format!("image, {}", format_size(bytes.len() as u64))),
         Err(reason) => ToolOutput::error(format!("Cannot show {path}: {reason}.")),
     }
 }
@@ -438,7 +420,7 @@ impl Tool for Write {
             return ToolOutput::error(format!("{} is a folder.", args.path));
         }
         let _lock = cx.files.lock(&path).await;
-        let before = match std::fs::read(&path) {
+        let before = match read::bytes(&path) {
             Ok(bytes) => Some(bytes),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return io_error("replace", &args.path, &error),

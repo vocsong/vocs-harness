@@ -11,7 +11,8 @@ vh config path
 ```
 
 It checks the name and the value before it saves them. In files that you edit yourself, unknown names
-and values that cannot work are reported when `vh` starts.
+and values that cannot work are reported when `vh` starts. Such a value is left out, and the rest of
+the file still counts.
 
 ## Where they are
 
@@ -115,6 +116,6 @@ Commands that the agent runs get `VH=1`, so that your scripts can tell.
 ## What else is in the folder
 
 `~/.vocs-harness` also has `sessions/`, `checkpoints/` (files as they were before the agent changed
-them, for 60 days), `logs/` (long output, for 14 days), `docs/` (these pages, for the agent),
-`trust.json`, `history.jsonl` (your prompts) and, if you make them, `AGENTS.md`, `skills/`,
-`commands/`, `agents/` and `extensions/`.
+them, for 60 days), `logs/` (long output, up to 64 MB of each command, for 14 days), `docs/` (these
+pages, for the agent), `trust.json`, `history.jsonl` (your prompts) and, if you make them,
+`AGENTS.md`, `skills/`, `commands/`, `agents/` and `extensions/`.

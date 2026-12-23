@@ -37,17 +37,26 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// Writes a file through a temporary neighbour, so a crash never leaves half of it.
+/// Writes a file through a temporary neighbour, so a crash never leaves half of it. A link stays a
+/// link, and who may read the file stays the same.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    let path = &std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(format!(".{}.tmp", random_id(8)));
     let temp = path.with_file_name(name);
-    let result = std::fs::File::create(&temp)
-        .and_then(|mut file| file.write_all(bytes).and_then(|()| file.sync_all()))
-        .and_then(|()| std::fs::rename(&temp, path));
+    let write = |mut file: std::fs::File| {
+        #[cfg(unix)]
+        if let Ok(about) = std::fs::metadata(path) {
+            file.set_permissions(about.permissions())?;
+        }
+        file.write_all(bytes)?;
+        file.sync_all()
+    };
+    let result =
+        std::fs::File::create(&temp).and_then(write).and_then(|()| std::fs::rename(&temp, path));
     if result.is_err() {
         let _ = std::fs::remove_file(&temp);
     }
@@ -68,6 +77,25 @@ pub fn ellipsize(text: &str, max: usize) -> String {
 pub fn first_line(text: &str, max: usize) -> String {
     let line = text.lines().find(|line| !line.trim().is_empty());
     ellipsize(line.unwrap_or("").trim(), max)
+}
+
+/// Creates a folder that only this user can look into, unless it exists already.
+pub fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(path)
+}
+
+/// Formats a file size: `12 bytes`, `3.4 KB`, `1.2 GB`.
+pub fn format_size(bytes: u64) -> String {
+    match bytes {
+        0..1024 => plural(bytes as usize, "byte"),
+        1024..1_048_576 => format!("{:.1} KB", bytes as f64 / 1024.0),
+        1_048_576..1_073_741_824 => format!("{:.1} MB", bytes as f64 / 1_048_576.0),
+        _ => format!("{:.1} GB", bytes as f64 / 1_073_741_824.0),
+    }
 }
 
 /// Formats a token count: `950`, `12.3k`, `1.2M`.
@@ -134,6 +162,10 @@ mod tests {
         assert_eq!(ellipsize("héllo", 4), "hél…");
         assert_eq!(first_line("\n  one\ntwo", 10), "one");
         assert_eq!(plural(2, "file"), "2 files");
+        assert_eq!(format_size(1), "1 byte");
+        assert_eq!(format_size(1536), "1.5 KB");
+        assert_eq!(format_size(5 << 20), "5.0 MB");
+        assert_eq!(format_size(3 << 30), "3.0 GB");
     }
 
     #[test]
@@ -153,5 +185,28 @@ mod tests {
         write_atomic(&path, b"two").unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"two");
         assert_eq!(std::fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_writes_keep_links_and_permissions() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let home = dir.path().join("home/deep");
+        create_private_dir(&home).unwrap();
+        assert_eq!(mode(&home), 0o700);
+
+        // As with dotfiles that are kept in a repository.
+        let real = dir.path().join("dotfiles.json");
+        std::fs::write(&real, "one").unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let link = home.join("settings.json");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        write_atomic(&link, b"two").unwrap();
+        assert_eq!(std::fs::read(&real).unwrap(), b"two");
+        assert_eq!(std::fs::read_link(&link).unwrap(), real);
+        assert_eq!(mode(&real), 0o600);
     }
 }

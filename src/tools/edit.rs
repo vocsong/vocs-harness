@@ -13,7 +13,7 @@ use super::{
     files::{cannot_open, diff, io_error, path_of, path_title, rename_path},
     parse,
 };
-use crate::{paths, permissions::Access, types::ToolSpec, util::plural};
+use crate::{paths, permissions::Access, read, types::ToolSpec, util::plural};
 
 pub struct EditTool;
 
@@ -107,7 +107,7 @@ impl Tool for EditTool {
         };
         let path = paths::resolve(&cx.cwd, &args.path);
         let _lock = cx.files.lock(&path).await;
-        let bytes = match std::fs::read(&path) {
+        let bytes = match read::bytes(&path) {
             Ok(bytes) => bytes,
             Err(error) => return cannot_open("edit", &args.path, &cx.cwd, &error),
         };

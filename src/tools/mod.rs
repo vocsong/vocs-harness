@@ -26,6 +26,7 @@ use crate::{
     paths,
     permissions::{Access, rules::canonical_tool},
     proc::Shell,
+    read,
     types::{ResultContent, ToolSpec},
     util::{ellipsize, first_line},
 };
@@ -148,7 +149,7 @@ pub fn preview(name: &str, input: &Value, cwd: &Path) -> Option<Result<Value, St
         // Nobody has agreed to contact another computer yet.
         return None;
     }
-    let old = std::fs::read(&path).ok();
+    let old = read::bytes(&path).ok();
     let before = String::from_utf8_lossy(old.as_deref().unwrap_or_default());
     let after = if name == "write" {
         Ok(text_arg(input, "content").to_owned())

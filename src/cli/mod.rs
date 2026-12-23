@@ -20,7 +20,7 @@ use std::{
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
-use crate::{permissions::Mode, types::Effort};
+use crate::{paths::Home, permissions::Mode, types::Effort, util::create_private_dir};
 
 #[derive(Parser)]
 #[command(
@@ -262,6 +262,9 @@ pub fn main() -> ExitCode {
 }
 
 async fn run(cli: Cli) -> anyhow::Result<u8> {
+    // Conversations and keys are nobody else's business. Whoever needs the folder reports that it
+    // is missing.
+    let _ = create_private_dir(&Home::from_env().0);
     match cli.command {
         None => start(cli.start).await,
         Some(Command::Rpc(args)) => rpc::run(&args).await,

@@ -24,13 +24,15 @@ mod tree;
 #[cfg(test)]
 pub(crate) use self::{commands::BUILT_IN, keys::ACTIONS};
 
+pub(super) use self::keys::Keys;
+
 use std::io::{self, Stdout};
 
 use tokio::sync::mpsc;
 
 use self::{
     app::{App, Begin},
-    keys::{Action, Keys},
+    keys::Action,
     menu::{Choice, Menu, Reply},
     pickers::{session_choices, trust_menu},
     screen::Screen,

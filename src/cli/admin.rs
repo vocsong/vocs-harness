@@ -5,16 +5,18 @@ use std::{path::PathBuf, time::SystemTime};
 use anyhow::{Context as _, bail};
 use serde_json::{Value, json};
 
-use super::{ConfigAction, say};
+use super::{ConfigAction, say, tui::Keys};
 use crate::{
     agent::resources::{Resources, Sources},
     config::{self, Settings, Trust},
     paths::{self, Home},
+    permissions::rules::{Base, Rule},
     proc::{Shell, ShellKind, which},
     provider::{
         Registry, anthropic,
         catalog::{DEFAULT_MODEL, Model},
     },
+    read,
     session::list,
     util::{ellipsize, format_tokens, plural},
 };
@@ -224,9 +226,12 @@ fn mask(value: &mut Value) {
 pub fn config(action: Option<ConfigAction>) -> anyhow::Result<u8> {
     let path = Home::from_env().join("settings.json");
     let read = || -> anyhow::Result<Value> {
-        match std::fs::read_to_string(&path) {
-            Ok(text) if !text.trim().is_empty() => serde_json::from_str(&text)
+        match read::text(&path) {
+            Ok((text, _)) if !text.trim().is_empty() => serde_json::from_str(&text)
                 .with_context(|| format!("{} is not valid JSON", path.display())),
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                Err(error).with_context(|| format!("cannot read {}", path.display()))
+            }
             _ => Ok(json!({})),
         }
     };
@@ -250,7 +255,9 @@ pub fn config(action: Option<ConfigAction>) -> anyhow::Result<u8> {
             let parts: Vec<&str> = key.split('.').collect();
             let plain = Value::String(value.clone());
             let candidates = [serde_json::from_str(&value).unwrap_or(plain.clone()), plain];
-            let checked = candidates.map(|value| check_setting(&parts, &value).map(|()| value));
+            let own = Settings::parse(read()?).settings;
+            let checked =
+                candidates.map(|value| check_setting(&own, &parts, &value).map(|()| value));
             let value = match checked {
                 [Ok(value), _] | [Err(_), Ok(value)] => value,
                 [Err(error), _] => return Err(error),
@@ -266,15 +273,28 @@ pub fn config(action: Option<ConfigAction>) -> anyhow::Result<u8> {
     Ok(0)
 }
 
-/// Fails if the settings could not be loaded with this value.
-fn check_setting(key: &[&str], value: &Value) -> anyhow::Result<()> {
+/// Fails if this value would have no effect. `own` are the settings that are there already.
+fn check_setting(own: &Settings, key: &[&str], value: &Value) -> anyhow::Result<()> {
     let nested = key.iter().rev().fold(value.clone(), |value, part| json!({*part: value}));
-    let (_, unknown) = Settings::parse(nested)
-        .map_err(|error| anyhow::anyhow!("{} cannot have this value: {error}", key.join(".")))?;
-    if let Some(name) = unknown.first() {
+    let parsed = Settings::parse(nested);
+    let new = &parsed.settings;
+    let mut problems: Vec<String> = parsed.wrong.into_iter().map(|(_, reason)| reason).collect();
+    if let (true, Some(name)) = (problems.is_empty(), parsed.unknown.first()) {
         bail!("there is no setting \"{name}\"");
     }
-    Ok(())
+    problems.extend(new.problems(true));
+    problems.extend(Keys::new(&new.keys).1);
+    let models = Registry::new(own);
+    let names = new.model.iter().chain(&new.subagents.model);
+    problems.extend(names.filter_map(|name| models.resolve(name).err()));
+    let base = Base { cwd: PathBuf::new(), root: PathBuf::new() };
+    let rules = new.permissions.allow.iter().chain(&new.permissions.ask);
+    let rules = rules.chain(&new.permissions.deny);
+    problems.extend(rules.filter_map(|rule| Rule::parse(rule, &base).err()));
+    match problems.first() {
+        Some(problem) => bail!("{} cannot have this value: {problem}", key.join(".")),
+        None => Ok(()),
+    }
 }
 
 pub fn doctor() -> anyhow::Result<u8> {
@@ -413,12 +433,43 @@ mod tests {
 
     #[test]
     fn settings_are_checked_before_they_are_saved() {
-        assert!(check_setting(&["model"], &json!("opus")).is_ok());
-        assert!(check_setting(&["compaction", "atTokens"], &json!(1000)).is_ok());
-        assert!(check_setting(&["compaction", "atTokens"], &json!("many")).is_err());
-        assert!(check_setting(&["modle"], &json!("opus")).is_err());
-        assert!(check_setting(&["compaction", "at"], &json!(1000)).is_err());
-        assert!(check_setting(&["permissionMode"], &json!("sometimes")).is_err());
+        let own = json!({"providers": {"mine": {"models": [{"id": "own-model"}]}}});
+        let own = Settings::parse(own).settings;
+        let check = |key: &str, value: Value| {
+            let key: Vec<&str> = key.split('.').collect();
+            check_setting(&own, &key, &value).map_err(|error| error.to_string())
+        };
+        for (key, value) in [
+            ("model", json!("opus:high")),
+            ("model", json!("own-model")),
+            ("model", json!("ollama/anything")),
+            ("compaction.atTokens", json!(1000)),
+            ("permissions.deny", json!("Read(.env)")),
+            ("keys.send", json!(["ctrl+enter", "f2"])),
+        ] {
+            assert_eq!(check(key, value), Ok(()), "{key}");
+        }
+        for (key, value, problem) in [
+            ("compaction.atTokens", json!("many"), "invalid type: string \"many\", expected u64"),
+            ("permissionMode", json!("sometimes"), "unknown variant `sometimes`"),
+            ("mcpServers.x.timeout", json!("1s"), "timeout: invalid type"),
+            ("model", json!("nosuchmodel"), "no model matches \"nosuchmodel\""),
+            ("subagents.model", json!("nosuchmodel"), "no model matches"),
+            ("keys.send", json!("ctrl+entr"), "\"ctrl+entr\" is not a key"),
+            ("keys.sent", json!("ctrl+enter"), "there is no key action \"sent\""),
+            ("permissions.allow", json!(["Bash("]), "Bash("),
+            ("hooks.Stop", json!([{"hooks": [{"type": "command"}]}]), "has no command"),
+            ("hooks.Stopped", json!([]), "there is no hook event"),
+            ("providers.x.api", json!("gemini"), "unknown api"),
+        ] {
+            let error = check(key, value).unwrap_err();
+            assert!(error.starts_with(&format!("{key} cannot have this value: ")), "{error}");
+            assert!(error.contains(problem), "{error}");
+        }
+        for (key, name) in [("modle", "modle"), ("compaction.at", "compaction.at")] {
+            let error = check(key, json!("opus")).unwrap_err();
+            assert_eq!(error, format!("there is no setting \"{name}\""));
+        }
     }
 
     #[test]

@@ -298,6 +298,8 @@ pub fn problems(config: &BTreeMap<String, Vec<HookConfig>>, own: bool) -> Vec<St
                         "a {event} hook has the type \"{}\", but only the type \"command\" runs here",
                         hook.kind
                     ));
+                } else if hook.command.trim().is_empty() {
+                    problems.push(format!("a {event} hook has no command, so it does nothing"));
                 }
                 let base = Base { cwd: PathBuf::new(), root: PathBuf::new() };
                 let rule = hook.condition.as_deref().map(|rule| Rule::parse(rule, &base));

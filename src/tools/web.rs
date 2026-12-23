@@ -10,14 +10,14 @@ use serde_json::{Value, json};
 
 use super::{
     Tool, ToolContext, ToolOutput,
-    files::{image, image_type, size},
+    files::{image, image_type},
     output::shorten,
     text_arg,
 };
 use crate::{
     permissions::Access,
     types::{ResultContent, ToolSpec},
-    util::random_id,
+    util::{format_size, random_id},
 };
 
 const MAX_DOWNLOAD: usize = 20 * 1024 * 1024;
@@ -154,7 +154,7 @@ async fn fetch(url: Url, cx: &ToolContext) -> Result<ToolOutput, String> {
     while let Some(chunk) = chunks.next().await {
         body.extend_from_slice(&chunk.map_err(explain)?);
         if body.len() > MAX_DOWNLOAD {
-            return Err(format!("{url} is larger than {}.", size(MAX_DOWNLOAD)));
+            return Err(format!("{url} is larger than {}.", format_size(MAX_DOWNLOAD as u64)));
         }
     }
     let mut output = show(&address, &kind, &body, cx)?;
@@ -185,7 +185,7 @@ fn show(url: &Url, kind: &str, body: &[u8], cx: &ToolContext) -> Result<ToolOutp
         let path = save(format!("web-{}.{extension}", random_id(8)), body)?;
         return Ok(ToolOutput::text(format!(
             "{url} is not text ({kind}, {}). It was saved as {path}.",
-            size(body.len())
+            format_size(body.len() as u64)
         )));
     }
     let text = String::from_utf8_lossy(body);
@@ -196,7 +196,7 @@ fn show(url: &Url, kind: &str, body: &[u8], cx: &ToolContext) -> Result<ToolOutp
         return Ok(ToolOutput::text(format!("{url} has no readable text.")));
     }
     let shown = shorten(text, &cx.logs, "web");
-    Ok(ToolOutput::text(format!("{url}\n\n{shown}")).with_summary(size(text.len())))
+    Ok(ToolOutput::text(format!("{url}\n\n{shown}")).with_summary(format_size(text.len() as u64)))
 }
 
 fn to_markdown(html: &str) -> String {

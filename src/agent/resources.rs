@@ -9,6 +9,7 @@ use std::{
 
 use crate::{
     paths::{self, Home, PROJECT_DIR},
+    read,
     util::ellipsize,
 };
 
@@ -164,7 +165,7 @@ impl Resources {
     fn load_skills(&mut self, dir: &Path) {
         for path in list(dir) {
             let file = if path.is_dir() { path.join("SKILL.md") } else { continue };
-            let Ok(text) = std::fs::read_to_string(&file) else { continue };
+            let Some(text) = read::optional(&file, &mut self.warnings) else { continue };
             let (fields, _) = frontmatter(&text);
             let folder = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
             let name =
@@ -193,7 +194,7 @@ impl Resources {
             if path.extension().is_none_or(|extension| extension != "md") {
                 continue;
             }
-            let Ok(text) = std::fs::read_to_string(&path) else { continue };
+            let Some(text) = read::optional(&path, &mut self.warnings) else { continue };
             let (fields, body) = frontmatter(&text);
             let first = || body.lines().find(|line| !line.trim().is_empty()).unwrap_or("").trim();
             let description =
@@ -209,7 +210,7 @@ impl Resources {
             if path.extension().is_none_or(|extension| extension != "md") {
                 continue;
             }
-            let Ok(text) = std::fs::read_to_string(&path) else { continue };
+            let Some(text) = read::optional(&path, &mut self.warnings) else { continue };
             let (fields, body) = frontmatter(&text);
             let (Some(name), Some(description)) = (fields.get("name"), fields.get("description"))
             else {
@@ -255,16 +256,17 @@ impl Resources {
     /// Turns the name of a command or skill into the prompt that it stands for. `None` if there is
     /// neither with that name.
     pub fn expand(&self, name: &str, arguments: &str) -> Option<Result<String, String>> {
-        let read = |path: &Path| {
-            std::fs::read_to_string(path)
+        let load = |path: &Path| {
+            read::text(path)
+                .map(|(text, _)| text)
                 .map_err(|error| format!("Cannot read {}: {error}", paths::tilde(path)))
         };
         if let Some(command) = self.commands.iter().find(|command| command.name == name) {
-            return Some(read(&command.path).map(|text| fill(frontmatter(&text).1, arguments)));
+            return Some(load(&command.path).map(|text| fill(frontmatter(&text).1, arguments)));
         }
         let name = name.strip_prefix("skill:").unwrap_or(name);
         let skill = self.skills.iter().find(|skill| skill.name == name)?;
-        Some(read(&skill.path).map(|text| {
+        Some(load(&skill.path).map(|text| {
             let body = fill(frontmatter(&text).1, arguments);
             let dir = skill.path.parent().unwrap_or(&skill.path);
             format!(
@@ -288,7 +290,7 @@ struct Reader<'a> {
 impl Reader<'_> {
     fn instructions(&mut self, path: &Path) -> Option<Instructions> {
         let text = self.read(path)?;
-        let text = self.include(text.trim_start_matches('\u{feff}'), path.parent()?, 0);
+        let text = self.include(&text, path.parent()?, 0);
         let text = text.trim().to_owned();
         (!text.is_empty()).then(|| Instructions { path: path.to_owned(), text })
     }
@@ -306,7 +308,7 @@ impl Reader<'_> {
             }
             return None;
         }
-        std::fs::read_to_string(path).ok()
+        read::optional(path, &mut self.warnings)
     }
 
     /// Replaces lines that consist of `@path` with the content of that file.

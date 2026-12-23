@@ -11,6 +11,7 @@ use crate::{
     mcp::ServerConfig,
     paths,
     permissions::Mode,
+    read,
     tools::{files::decode_image, label, text_arg},
     types::{Block, Origin, ResultContent, ToolResult, Usage},
     util::{ellipsize, format_tokens},
@@ -216,7 +217,7 @@ fn proposed(name: &str, input: &Value, cwd: &Path) -> Vec<Value> {
         "write" => {
             // Nobody has agreed to contact another computer yet.
             let is_near = !paths::is_foreign(&path, cwd);
-            let old = is_near.then(|| std::fs::read_to_string(&path).ok()).flatten();
+            let old = is_near.then(|| read::text(&path).ok()).flatten().map(|(text, _)| text);
             vec![diff(&shown, old.as_deref(), text_arg(input, "content"))]
         }
         "edit" => {
