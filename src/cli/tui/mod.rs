@@ -5,6 +5,8 @@ pub(super) mod blocks;
 mod clipboard;
 mod commands;
 mod complete;
+#[cfg(windows)]
+mod console;
 mod dialogs;
 mod editor;
 pub(super) mod highlight;

@@ -5,7 +5,7 @@ use std::{
     io::{self, Write},
     path::PathBuf,
     sync::{Arc, Condvar, Mutex},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use anyhow::{Context as _, bail};
@@ -188,13 +188,20 @@ impl Gate {
 fn read(gate: &Gate, inputs: &mpsc::UnboundedSender<Input>) {
     let mut burst = Burst::default();
     let mut known = size();
+    #[cfg(windows)]
+    let waiting = super::console::Waiting::open();
     while gate.pass() {
+        #[cfg(windows)]
+        if let Some(text) = waiting.text(PASTED) {
+            burst.add_text(&text);
+            continue;
+        }
         let mut found = Vec::new();
         match event::poll(burst.patience().unwrap_or(LOOK_UP)) {
             Ok(true) => match event::read() {
                 Ok(Event::Key(key)) if key.kind == KeyEventKind::Release => {}
                 // Everywhere else the terminal says what was pasted.
-                Ok(Event::Key(key)) if cfg!(windows) => found = burst.add(key, Instant::now()),
+                Ok(Event::Key(key)) if cfg!(windows) => found = burst.add(key),
                 Ok(Event::Key(key)) => found.push(Input::Key(key)),
                 Ok(Event::Paste(text)) => found.push(Input::Paste(text)),
                 Ok(Event::FocusGained) => found.push(Input::Focus(true)),
@@ -202,7 +209,7 @@ fn read(gate: &Gate, inputs: &mpsc::UnboundedSender<Input>) {
                 Ok(_) => {}
                 Err(_) => found.push(Input::Closed),
             },
-            Ok(false) => found = burst.end(Instant::now()),
+            Ok(false) => found = burst.end(),
             Err(_) => found.push(Input::Closed),
         }
         // Not every console reports a new size.
@@ -224,8 +231,6 @@ fn read(gate: &Gate, inputs: &mpsc::UnboundedSender<Input>) {
 #[derive(Default)]
 struct Burst {
     keys: Vec<KeyEvent>,
-    /// When the last pasted text ended.
-    pasted: Option<Instant>,
 }
 
 /// So many characters at once were not typed.
@@ -236,48 +241,44 @@ impl Burst {
     fn patience(&self) -> Option<Duration> {
         let millis = match self.keys.len() {
             0 => return None,
-            // The last line of a pasted text can come late, and its end must not send the text.
-            1 if self.pasted.is_some() => 120,
             count if count < PASTED => 8,
-            _ => 60,
+            // A long text comes in pieces. Its last line end must not send it, and a person needs
+            // longer than this to press Enter.
+            _ => 80,
         };
         Some(Duration::from_millis(millis))
     }
 
-    fn add(&mut self, key: KeyEvent, now: Instant) -> Vec<Input> {
-        let is_long_ago = |pasted: Instant| now.duration_since(pasted) > Duration::from_millis(120);
-        if self.keys.is_empty() && self.pasted.is_some_and(is_long_ago) {
-            self.pasted = None;
-        }
-        let plain = key.modifiers.is_empty();
-        let breaks = matches!(key.code, KeyCode::Enter | KeyCode::Tab) && plain;
+    fn add(&mut self, key: KeyEvent) -> Vec<Input> {
+        let breaks = matches!(key.code, KeyCode::Enter | KeyCode::Tab) && key.modifiers.is_empty();
         if breaks || typed(&key).is_some() {
-            if self.keys.is_empty() && !breaks {
-                self.pasted = None;
-            }
             self.keys.push(key);
             return Vec::new();
         }
-        let mut found = self.end(now);
+        let mut found = self.end();
         found.push(Input::Key(key));
         found
     }
 
+    /// Adds text that has come in one piece.
+    #[cfg(any(windows, test))]
+    fn add_text(&mut self, text: &str) {
+        self.keys.extend(text.chars().map(|c| {
+            KeyEvent::from(match c {
+                '\n' => KeyCode::Enter,
+                '\t' => KeyCode::Tab,
+                c => KeyCode::Char(c),
+            })
+        }));
+    }
+
     /// No more keys came for a while.
-    fn end(&mut self, now: Instant) -> Vec<Input> {
+    fn end(&mut self) -> Vec<Input> {
         let keys = std::mem::take(&mut self.keys);
-        let is_enter = |key: &KeyEvent| key.code == KeyCode::Enter;
-        if let [key] = &keys[..]
-            && is_enter(key)
-            && self.pasted.take().is_some()
-        {
-            // The end of the last pasted line.
-            return Vec::new();
-        }
-        if keys.len() < PASTED && !(keys.len() > 1 && keys.iter().any(is_enter)) {
+        let has_enter = keys.iter().any(|key| key.code == KeyCode::Enter);
+        if keys.len() < PASTED && !(keys.len() > 1 && has_enter) {
             return keys.into_iter().map(Input::Key).collect();
         }
-        self.pasted = Some(now);
         let text = keys.iter().filter_map(|key| match key.code {
             KeyCode::Enter => Some('\n'),
             KeyCode::Tab => Some('\t'),
@@ -393,29 +394,26 @@ mod tests {
     use super::*;
 
     /// Feeds a text to a burst. A bar is a pause, and `\u{1}` is Ctrl+A.
-    fn heard(text: &str, pause: Duration) -> Vec<String> {
+    fn heard(text: &str, pause: u64) -> Vec<String> {
         let mut burst = Burst::default();
-        let mut now = Instant::now();
         let mut found = Vec::new();
         for c in text.chars() {
-            now += Duration::from_millis(1);
-            let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
             match c {
                 '|' => {
-                    if let Some(patience) = burst.patience().filter(|patience| *patience <= pause) {
-                        found.extend(burst.end(now + patience));
+                    if burst.patience().is_some_and(|patience| patience.as_millis() as u64 <= pause)
+                    {
+                        found.extend(burst.end());
                     }
-                    now += pause;
                 }
-                '\n' => found.extend(burst.add(key(KeyCode::Enter), now)),
+                '\n' => found.extend(burst.add(KeyCode::Enter.into())),
                 '\u{1}' => {
                     let key = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL);
-                    found.extend(burst.add(key, now));
+                    found.extend(burst.add(key));
                 }
-                c => found.extend(burst.add(key(KeyCode::Char(c)), now)),
+                c => found.extend(burst.add(KeyCode::Char(c).into())),
             }
         }
-        found.extend(burst.end(now));
+        found.extend(burst.end());
         let show = |input: Input| match input {
             Input::Paste(text) => format!("paste {text:?}"),
             Input::Key(key) => format!("{}", key.code),
@@ -426,24 +424,28 @@ mod tests {
 
     #[test]
     fn typed_keys_are_not_pasted_text() {
-        let typing = Duration::from_millis(30);
-        assert_eq!(heard("h|i|\n", typing), ["h", "i", "Enter"]);
+        assert_eq!(heard("h|i|\n", 30), ["h", "i", "Enter"]);
         // Two keys can be pressed at almost the same time.
-        assert_eq!(heard("hi|\u{1}", typing), ["h", "i", "a"]);
+        assert_eq!(heard("hi|\u{1}", 30), ["h", "i", "a"]);
     }
 
     #[test]
     fn pasted_text_is_one_input() {
-        let pause = Duration::from_millis(100);
-        assert_eq!(heard("hello world", pause), ["paste \"hello world\""]);
-        assert_eq!(heard("a\nb\n|", pause), ["paste \"a\\nb\\n\""]);
-        // Its last line end comes late, and does not send it.
-        assert_eq!(heard("one\ntwo|\n", pause), ["paste \"one\\ntwo\""]);
-        assert_eq!(heard("one\ntwo|\nthree", pause), ["paste \"one\\ntwo\"", "paste \"\\nthree\""]);
+        assert_eq!(heard("hello world", 30), ["paste \"hello world\""]);
+        // Its pieces come a little apart, also the last line end, which does not send it.
+        assert_eq!(heard("one\ntwo|\nthree|\n", 40), ["paste \"one\\ntwo\\nthree\\n\""]);
         // The user presses enter a moment later.
-        let later = Duration::from_millis(300);
-        assert_eq!(heard("one\ntwo|\n", later), ["paste \"one\\ntwo\"", "Enter"]);
-        assert_eq!(heard("abcd\u{1}", pause), ["paste \"abcd\"", "a"]);
+        assert_eq!(heard("one\ntwo|\n", 150), ["paste \"one\\ntwo\"", "Enter"]);
+        assert_eq!(heard("abcd\u{1}", 30), ["paste \"abcd\"", "a"]);
+        assert_eq!(heard("a\n", 30), ["paste \"a\\n\""]);
+    }
+
+    #[test]
+    fn text_that_was_waiting_is_no_typing() {
+        let mut burst = Burst::default();
+        burst.add(KeyCode::Char('o').into());
+        burst.add_text("ne\n\ttwo");
+        assert_eq!(burst.end(), [Input::Paste("one\n\ttwo".into())]);
     }
 
     #[test]
