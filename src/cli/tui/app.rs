@@ -249,8 +249,9 @@ impl App {
         self.spawn("Starting", true, work, Self::started);
     }
 
-    /// Runs until the user leaves. Returns the agent, which still has to be closed.
-    pub async fn run(mut self) -> anyhow::Result<Option<Agent>> {
+    /// Runs until the user leaves. Returns the agent, which still has to be closed, also after an
+    /// error.
+    pub async fn run(mut self) -> (Option<Agent>, anyhow::Result<()>) {
         let result = self.work().await;
         let (agent, failed) = (self.agent.take(), self.failed.take());
         for work in &self.work {
@@ -258,8 +259,7 @@ impl App {
         }
         // This gives the terminal back, so that errors can be read.
         drop(self);
-        result?;
-        failed.map_or(Ok(agent), Err)
+        (agent, result.map_err(anyhow::Error::from).and(failed.map_or(Ok(()), Err)))
     }
 
     async fn work(&mut self) -> io::Result<()> {

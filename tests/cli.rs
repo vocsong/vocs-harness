@@ -195,6 +195,35 @@ async fn a_killed_program_leaves_a_session_that_goes_on() {
     world.check_history();
 }
 
+#[tokio::test]
+async fn nothing_goes_on_when_nobody_reads_the_output() {
+    let command = "while sleep 0.1; do echo x >> alive.txt; done";
+    let job = json!({"command": command, "background": true});
+    for args in [&["-p", "--yolo", "--output-format", "stream-json", "go"][..], &["rpc", "--yolo"]]
+    {
+        let world = World::new([
+            Reply::call("bash", job.clone()),
+            Reply::text("It runs.").slowly(std::time::Duration::from_millis(100)),
+        ])
+        .await;
+        let mut child =
+            world.command(args).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        if args[0] == "rpc" {
+            stdin.write_all(b"{\"type\": \"prompt\", \"message\": \"go\"}\n").await.unwrap();
+        }
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        while !lines.next_line().await.unwrap().unwrap().contains("tool_start") {}
+        drop(lines);
+        let status = tokio::time::timeout(PATIENCE, child.wait()).await;
+        assert!(status.expect("it ends").unwrap().success(), "{args:?}");
+        let size = || std::fs::metadata(world.path("alive.txt")).map_or(0, |about| about.len());
+        let before = size();
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert_eq!(before, size(), "{args:?} left its job behind");
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn nothing_goes_on_after_a_signal() {

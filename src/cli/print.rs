@@ -12,7 +12,7 @@ use super::{
     say,
     setup::{NOT_TRUSTED, Setup},
     signals::Signals,
-    warn,
+    tell, warn,
 };
 use crate::{
     agent::{Agent, AgentEvent, Expanded, Forward, Level, Outcome, Unattended, UserInput, When},
@@ -39,9 +39,11 @@ pub async fn run(args: &StartArgs) -> anyhow::Result<u8> {
     };
 
     let stream = args.output_format == Format::StreamJson;
+    // Whoever reads the events can go away at any time.
+    let mut is_read = true;
     if stream {
         let session = agent.session();
-        say(json!({
+        is_read = tell(json!({
             "type": "session",
             "id": session.id(),
             "file": session.path(),
@@ -77,7 +79,7 @@ pub async fn run(args: &StartArgs) -> anyhow::Result<u8> {
     let mut turns = 0;
     let mut stopped = false;
     let mut ended = None;
-    loop {
+    while is_read {
         // In this order: once the agent is idle, all of its events are in the channel.
         let running = agent.is_running();
         let event = match events.try_recv() {
@@ -97,7 +99,7 @@ pub async fn run(args: &StartArgs) -> anyhow::Result<u8> {
         };
         turns += u32::from(matches!(event, AgentEvent::ReplyEnd { .. }));
         if stream && (args.partial || !is_partial(&event)) {
-            say(serde_json::to_string(&event)?);
+            is_read = tell(serde_json::to_string(&event)?);
         }
         report(&event, args.verbose, "");
         if let AgentEvent::RunEnd { outcome, .. } = event {
@@ -110,6 +112,9 @@ pub async fn run(args: &StartArgs) -> anyhow::Result<u8> {
         warn(format!("vh: {} stopped, because the program ends here.", plural(running, "job")));
     }
     close(&agent, &mut signals).await;
+    if !is_read {
+        return Ok(0);
+    }
     let (outcome, answer) = match ended {
         Some(outcome) => {
             if let Some(message) = message {

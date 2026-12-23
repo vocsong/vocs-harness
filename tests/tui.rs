@@ -5,6 +5,8 @@ mod support;
 use std::time::Duration;
 
 use serde_json::json;
+#[cfg(unix)]
+use support::PATIENCE;
 use support::{Reply, call, program::World, terminal::Terminal, text};
 
 /// The interface is ready for a prompt.
@@ -429,6 +431,65 @@ async fn a_command_that_is_not_sent_comes_back_as_it_was_written() {
     assert!(screen.contains("> /make\n") && !screen.contains("Made: it"), "{screen}");
     assert!(world.api.calls()[1].last_input().ends_with("Made: it"));
     world.check_history();
+}
+
+/// Whoever closes the window does not want a server to go on in there.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn closing_the_window_ends_everything() {
+    use std::{
+        io::Read,
+        os::{fd::FromRawFd, unix::process::CommandExt},
+        process::Stdio,
+    };
+
+    let command = "while sleep 0.1; do echo x >> alive.txt; done";
+    let world = World::new([
+        Reply::call("bash", json!({"command": command, "background": true})),
+        Reply::text("It runs."),
+    ])
+    .await;
+    let (mut window, mut inside) = (0, 0);
+    let size = libc::winsize { ws_row: 30, ws_col: 90, ws_xpixel: 0, ws_ypixel: 0 };
+    // SAFETY: these are valid places for the results, and the name and the settings can be missing.
+    // The program does not get the end that belongs to the window.
+    let result = unsafe {
+        let nothing = std::ptr::null_mut();
+        libc::openpty(&mut window, &mut inside, nothing, nothing.cast(), &size)
+            | libc::fcntl(window, libc::F_SETFD, libc::FD_CLOEXEC)
+    };
+    assert_eq!(result, 0);
+    // SAFETY: both were just opened, and nobody else has them.
+    let (mut window, inside) =
+        unsafe { (std::fs::File::from_raw_fd(window), std::fs::File::from_raw_fd(inside)) };
+    let mut program = world.command(&["--yolo", "go"]).into_std();
+    let stdio = || Stdio::from(inside.try_clone().unwrap());
+    program.stdin(stdio()).stdout(stdio()).stderr(stdio()).env("TERM", "xterm-256color");
+    // SAFETY: both calls are allowed between fork and exec. They make this its terminal.
+    unsafe {
+        program.pre_exec(|| {
+            libc::setsid();
+            libc::ioctl(0, libc::TIOCSCTTY as _, 0);
+            Ok(())
+        });
+    }
+    let mut child = program.spawn().unwrap();
+    drop(inside);
+    let alive = world.path("alive.txt");
+    let mut screen = support::terminal::parser(90, 30);
+    let mut bytes = [0; 4096];
+    while !screen.screen().contents().contains("It runs.") {
+        let count = window.read(&mut bytes).unwrap();
+        screen.process(&bytes[..count]);
+    }
+    support::appears(&alive).await;
+    drop(window);
+    let ended = tokio::task::spawn_blocking(move || child.wait().unwrap());
+    tokio::time::timeout(PATIENCE, ended).await.expect("it ends").unwrap();
+    let size = || std::fs::metadata(&alive).unwrap().len();
+    let before = size();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(before, size(), "the job goes on");
 }
 
 #[tokio::test]

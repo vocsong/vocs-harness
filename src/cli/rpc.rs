@@ -22,9 +22,10 @@ use tokio::{
 };
 
 use super::{
-    INTERRUPTED, RunArgs, export, say,
+    INTERRUPTED, RunArgs, export,
     setup::{NOT_TRUSTED, Setup},
     signals::Signals,
+    tell,
 };
 use crate::{
     agent::{
@@ -185,9 +186,11 @@ pub async fn run(args: &RunArgs) -> anyhow::Result<u8> {
     }
     let mut signals = Signals::listen();
     let (out, mut lines) = mpsc::unbounded_channel::<String>();
-    let writer = tokio::spawn(async move {
+    let mut writer = tokio::spawn(async move {
         while let Some(line) = lines.recv().await {
-            say(line);
+            if !tell(line) {
+                return;
+            }
         }
     });
     let remote = Arc::new(Remote { out, next: AtomicU64::new(1), open: Mutex::default() });
@@ -209,6 +212,11 @@ pub async fn run(args: &RunArgs) -> anyhow::Result<u8> {
         let read = tokio::select! {
             read = input.read_until(b'\n', &mut line) => read?,
             () = signals.next() => 0,
+            // Nobody reads what is written.
+            _ = &mut writer => {
+                agent.close().await;
+                return Ok(0);
+            }
         };
         if read == 0 {
             break;

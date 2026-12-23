@@ -34,6 +34,11 @@ fn number(value: u16) -> NonZero<u16> {
     NonZero::new(value).expect("not zero")
 }
 
+/// Keeps what a terminal of this size would show.
+pub fn parser(columns: u16, rows: u16) -> vt100::Parser {
+    vt100::Parser::new(number(rows), number(columns), 5000)
+}
+
 impl Terminal {
     /// Starts `vh` in a terminal with 90 columns and 40 rows.
     pub fn start(world: &World, args: &[&str]) -> Self {
@@ -53,7 +58,7 @@ impl Terminal {
 
         let mut output = pair.master.try_clone_reader().unwrap();
         let keys: Writer = Arc::new(Mutex::new(pair.master.take_writer().unwrap()));
-        let parser = Arc::new(Mutex::new(vt100::Parser::new(number(40), number(90), 5000)));
+        let parser = Arc::new(Mutex::new(parser(90, 40)));
         std::thread::spawn({
             let (keys, parser) = (keys.clone(), parser.clone());
             move || {

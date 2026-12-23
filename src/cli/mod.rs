@@ -315,13 +315,19 @@ fn confirms(question: &str) -> bool {
 }
 
 /// Writes a line to stdout. When nobody reads it any more, for example after `| head`, the program
-/// ends quietly.
+/// ends quietly. As long as an agent is there, [`tell`] is the right one: its commands have to end
+/// as well.
 fn say(line: impl std::fmt::Display) {
-    let mut out = std::io::stdout().lock();
-    let line = harmless(line.to_string(), out.is_terminal());
-    if writeln!(out, "{line}").and_then(|()| out.flush()).is_err() {
+    if !tell(line) {
         std::process::exit(0);
     }
+}
+
+/// Writes a line to stdout. Returns whether somebody can still read it.
+fn tell(line: impl std::fmt::Display) -> bool {
+    let mut out = std::io::stdout().lock();
+    let line = harmless(line.to_string(), out.is_terminal());
+    writeln!(out, "{line}").and_then(|()| out.flush()).is_ok()
 }
 
 /// Writes a line to stderr.

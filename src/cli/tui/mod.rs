@@ -210,15 +210,17 @@ pub(super) async fn run(args: &StartArgs) -> anyhow::Result<u8> {
     };
     let mut app = App::new(stage, begin);
     app.start(setup, run);
-    let Some(agent) = app.run().await? else { return Ok(0) };
+    let (agent, result) = app.run().await;
+    let Some(agent) = agent else { return result.map(|()| 0) };
     let id = {
         let session = agent.session();
         let is_worth_it = session.path().is_some() && !session.prompts().is_empty();
         is_worth_it.then(|| commands::short(session.id()).to_owned())
     };
     if let Some(id) = id {
-        super::say(format!("\nGo on with this session: vh -r {id}"));
+        // If the terminal was closed, nobody reads this, but the agent still has to end.
+        super::tell(format!("\nGo on with this session: vh -r {id}"));
     }
     agent.close().await;
-    Ok(0)
+    result.map(|()| 0)
 }
