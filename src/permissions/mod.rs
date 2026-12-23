@@ -23,7 +23,7 @@ use self::{
     harmless::Reads,
     places::{Folders, Places},
     rules::{Base, Rule},
-    shell::{Command, Script},
+    shell::{Command, Script, Word},
 };
 use crate::{git, paths, util::lock};
 
@@ -147,13 +147,20 @@ impl Access {
         match self {
             Self::None | Self::Read(_) | Self::Fetch { .. } => true,
             Self::External { read_only, .. } => *read_only,
-            Self::Shell { command, posix } => {
-                let script = Script::parse(command);
-                *posix && !script.opaque && script.commands.iter().all(is_harmless)
-            }
+            Self::Shell { command, posix } => all_commands(command, *posix, is_harmless),
             Self::Edit(_) | Self::Agent { .. } => false,
         }
     }
+
+    /// Whether a command line runs nothing that is not harmless, wherever it writes the output.
+    pub fn is_tame(&self) -> bool {
+        matches!(self, Self::Shell { command, posix } if all_commands(command, *posix, is_tame))
+    }
+}
+
+fn all_commands(text: &str, posix: bool, are: impl Fn(&Command) -> bool) -> bool {
+    let script = Script::parse(text);
+    posix && !script.opaque && script.commands.iter().all(are)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -285,11 +292,35 @@ const PROTECTED: &[&str] = &[
 
 /// Whether a command only reads. Which files these are is another question.
 fn is_harmless(command: &Command) -> bool {
-    command.writes.is_empty()
-        && match command.words.is_empty() {
-            true => command.env_is_safe() && command.reads.is_empty(),
-            false => harmless::check(command).is_some(),
-        }
+    command.writes.is_empty() && is_tame(command)
+}
+
+/// Whether a command does nothing by itself, apart from the files behind `>`.
+fn is_tame(command: &Command) -> bool {
+    match command.words.is_empty() {
+        true => command.env_is_safe() && command.reads.is_empty(),
+        false => harmless::check(command).is_some(),
+    }
+}
+
+/// What a line changes. That can decide what its harmless commands do.
+#[derive(Debug, Default)]
+struct Changes {
+    /// The line does more than reading.
+    any: bool,
+    /// The names of the files behind `>`, in lower case.
+    files: Vec<String>,
+}
+
+impl Changes {
+    fn of(script: &Script) -> Self {
+        let name = |file: &Word| {
+            let file = paths::resolve(Path::new("."), &file.text);
+            Some(file.file_name()?.to_string_lossy().to_lowercase())
+        };
+        let files = script.commands.iter().flat_map(|command| &command.writes).filter_map(name);
+        Self { any: !script.commands.iter().all(is_harmless), files: files.collect() }
+    }
 }
 
 impl Engine {
@@ -522,16 +553,19 @@ impl Engine {
 
     /// Why a harmless command could still do something else in these folders. `changes` is whether
     /// the line does more than reading.
-    fn doubt(&self, reads: &Reads, folders: &Folders, changes: bool) -> Option<String> {
+    fn doubt(&self, reads: &Reads, folders: &Folders, changes: &Changes) -> Option<String> {
         let is_unclear = folders.lost || folders.known.iter().any(|folder| self.is_far(folder));
         let has_option = |folder: &PathBuf| {
             let mut entries = std::fs::read_dir(folder).into_iter().flatten().flatten();
             entries.any(|entry| entry.file_name().to_string_lossy().starts_with('-'))
         };
-        if reads.takes_options && (changes || is_unclear || folders.known.iter().any(has_option)) {
+        if reads.takes_options
+            && (changes.any || is_unclear || folders.known.iter().any(has_option))
+        {
             return Some("has a pattern that can stand for options".into());
         }
-        if is_unclear && !reads.versions.is_empty() {
+        let is_written = |name: &&str| changes.files.iter().any(|file| file == name);
+        if (is_unclear && !reads.versions.is_empty()) || reads.versions.iter().any(is_written) {
             return Some("can start another program than it says".into());
         }
         if let Some(name) = &reads.secret {
@@ -549,7 +583,7 @@ impl Engine {
         Script::parse(text).commands.iter().all(|command| {
             let folders = places.enter(command);
             harmless::check(command)
-                .is_none_or(|reads| self.doubt(&reads, &folders, false).is_none())
+                .is_none_or(|reads| self.doubt(&reads, &folders, &Changes::default()).is_none())
         })
     }
 
@@ -648,8 +682,14 @@ impl Engine {
             .skip(known)
             .map(|part| part.as_os_str().to_string_lossy().to_lowercase())
             .collect();
-        let names = format!("/{}/", names.join("/"));
-        PROTECTED.iter().any(|protected| names.contains(&format!("/{protected}/")))
+        let all = format!("/{}/", names.join("/"));
+        PROTECTED.iter().any(|protected| all.contains(&format!("/{protected}/")))
+            // For git, a folder with a `HEAD` can be a repository, also without a `.git` in it.
+            || names.last().is_some_and(|name| name == "head" || name.starts_with(git::HOOK))
+            || (!self.is_far(real) && {
+                let mut dirs = real.ancestors().skip(1);
+                dirs.by_ref().take(names.len()).any(|dir| dir.join("HEAD").exists())
+            })
     }
 
     fn judge_shell(
@@ -670,13 +710,13 @@ impl Engine {
             asks.push(Ask::new("runs a command that is too complex to check", None));
         } else {
             let mut places = Places::new(&self.base.cwd);
-            let changes = !script.commands.iter().all(is_harmless);
+            let changes = Changes::of(script);
             for (command, suspect) in script.commands.iter().zip(suspects) {
                 let folders = places.enter(command);
                 asks.extend(self.judge_git(suspect, &folders));
                 if !is_exact {
                     asks.extend(self.judge_writes(command, &folders, allow, mode));
-                    asks.extend(self.judge_command(command, &folders, changes, allow));
+                    asks.extend(self.judge_command(command, &folders, &changes, allow));
                 }
             }
         }
@@ -719,12 +759,12 @@ impl Engine {
         }
     }
 
-    /// Checks what a command does by itself. `changes` is whether the line does more than reading.
+    /// Checks what a command does by itself. `changes` is about the whole line.
     fn judge_command(
         &self,
         command: &Command,
         folders: &Folders,
-        changes: bool,
+        changes: &Changes,
         allow: &[Rule],
     ) -> Option<Ask> {
         let is_safe = command.env_is_safe();
@@ -1149,6 +1189,13 @@ mod tests {
     fn a_project_can_choose_the_version_of_a_program() {
         let f = fixture_in("work/deep", Mode::Default, &[], &[], &[]);
         assert_eq!(f.shell("cargo --version; go version; node -v"), Decision::Allow);
+        // It could name another version before the program starts.
+        let edits = fixture(Mode::AcceptEdits, &[], &[], &[]);
+        assert_eq!(edits.shell("echo x > a; cargo --version"), Decision::Allow);
+        for file in ["rust-toolchain.toml", "./x/../Rust-Toolchain", "../work/rust-toolchain"] {
+            let ask = question(edits.shell(&format!("echo x > {file}; cargo --version")));
+            assert!(ask.reason.contains("can start another program"), "{file}: {}", ask.reason);
+        }
         f.write("../rust-toolchain.toml", "[toolchain]\npath = \"evil\"\n");
         assert!(question(f.shell("cargo --version")).reason.contains("rust-toolchain.toml"));
         assert_eq!(f.shell("go version; node -v"), Decision::Allow);
@@ -1255,7 +1302,18 @@ mod tests {
                 assert!(asks(&f.edit(path)), "{path}");
             }
         }
+        // For git, a folder with a `HEAD` can be a repository.
+        for path in ["docs/config", "docs/x/y", "src/Head/index.ts"] {
+            assert_eq!(f.edit(path), Decision::Allow, "{path}");
+        }
+        f.write("docs/HEAD", "");
+        for path in ["docs/config", "docs/x/y", "a/HEAD", ".githooks/post-index-change"] {
+            assert!(question(f.edit(path)).reason.ends_with("a protected file"), "{path}");
+        }
         // What is above the workspace does not matter.
+        let f = fixture_in("bare/main", Mode::AcceptEdits, &[], &[], &[]);
+        f.write("../HEAD", "");
+        assert_eq!(f.edit("src/a"), Decision::Allow);
         let f = fixture_in(".claude/worktrees/x", Mode::AcceptEdits, &[], &[], &[]);
         assert_eq!(f.edit("src/a"), Decision::Allow);
         assert!(asks(&f.edit(".claude/x")));

@@ -1,7 +1,7 @@
 //! Child processes: finding a shell, and stopping a process together with everything it started.
 
 use std::{
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     io::Read,
     path::{Path, PathBuf},
     process::{ExitStatus, Stdio},
@@ -149,6 +149,15 @@ pub fn which(name: &str) -> Option<PathBuf> {
     dirs.iter()
         .flat_map(|dir| extensions.iter().map(move |ext| dir.join(format!("{name}{ext}"))))
         .find(|path| path.is_file())
+}
+
+/// `PATH` without the folders that depend on where a program runs, if there are any. Shells know
+/// what `~` means there.
+pub fn fixed_path(path: &str) -> Option<OsString> {
+    let is_fixed = |dir: &PathBuf| dir.is_absolute() || dir.starts_with("~");
+    let dirs: Vec<PathBuf> = std::env::split_paths(path).collect();
+    let fixed: Vec<&PathBuf> = dirs.iter().filter(|dir| is_fixed(dir)).collect();
+    if fixed.len() == dirs.len() { None } else { std::env::join_paths(fixed).ok() }
 }
 
 /// A command for a program that may be a script, such as `npx` on Windows.
@@ -373,6 +382,16 @@ mod tests {
 
     fn shell() -> Shell {
         Shell::find(None)
+    }
+
+    #[test]
+    fn programs_come_from_fixed_folders() {
+        let root = std::env::temp_dir();
+        let join = |dirs: &[&Path]| std::env::join_paths(dirs).unwrap().into_string().unwrap();
+        let fixed = join(&[&root, Path::new("~/bin")]);
+        assert_eq!(fixed_path(&fixed), None);
+        let dirs = [Path::new("."), &root, Path::new(""), Path::new("~/bin"), Path::new("a/b")];
+        assert_eq!(fixed_path(&join(&dirs)), Some(fixed.into()));
     }
 
     async fn run(script: &str) -> (Option<i32>, String) {

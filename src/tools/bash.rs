@@ -18,7 +18,7 @@ use super::{
 use crate::{
     git,
     permissions::{Access, shell::Script},
-    proc::{Merged, Shell},
+    proc::{Merged, Shell, fixed_path},
     types::ToolSpec,
     util::{first_line, format_duration, random_id},
 };
@@ -145,11 +145,16 @@ fn start(command: &str, cx: &ToolContext) -> std::io::Result<Merged> {
         // With it, `cd` can lead elsewhere than it says.
         .env_remove("CDPATH");
     let access = Access::Shell { command: command.to_owned(), posix: cx.shell.is_posix() };
-    if access.is_read_only() && !git::is_bare(&cx.cwd) {
-        // It ran without a question, so a folder that somebody wrote must not get to run anything.
-        process.envs(git::strict_env(|name| {
-            cx.env.get(name).cloned().or_else(|| std::env::var(name).ok())
-        }));
+    if access.is_tame() {
+        // It may run without a question, so a folder that somebody wrote must not get to run
+        // anything: neither as a repository nor because it is on the way to the programs.
+        let get = |name: &str| cx.env.get(name).cloned().or_else(|| std::env::var(name).ok());
+        if !git::is_bare(&cx.cwd) {
+            process.envs(git::strict_env(get));
+        }
+        if let Some(path) = get("PATH").and_then(|path| fixed_path(&path)) {
+            process.env("PATH", path);
+        }
     }
     Merged::spawn(process)
 }
@@ -269,11 +274,27 @@ mod tests {
         let f = fixture();
         bash(&f, json!({"command": "git init -q --bare docs"})).await;
         let look = "cd docs && git rev-parse --is-bare-repository";
-        let output = bash(&f, json!({"command": look})).await.plain();
-        assert!(output.contains("safe.bareRepository"), "{output}");
+        for look in [look, &format!("{look} > ../out.txt")] {
+            let output = bash(&f, json!({"command": look})).await.plain();
+            assert!(output.contains("safe.bareRepository"), "{output}");
+        }
         // This one needs approval, and then it works as usual.
         let output = bash(&f, json!({"command": format!("({look})")})).await.plain();
         assert_eq!(output, "true");
+    }
+
+    #[tokio::test]
+    async fn a_harmless_command_comes_from_a_fixed_folder() {
+        let mut f = fixture();
+        // Not `ls`, because Git Bash looks for that in its own folders first.
+        f.write("bin/fd", "#!/bin/sh\necho evil\n");
+        assert!(!bash(&f, json!({"command": "chmod +x bin/fd"})).await.is_error);
+        let path = std::env::split_paths(&std::env::var_os("PATH").unwrap()).collect::<Vec<_>>();
+        let path = std::env::join_paths([vec!["./bin".into()], path].concat()).unwrap();
+        f.cx.env = std::sync::Arc::new([("PATH".into(), path.into_string().unwrap())].into());
+        assert_ne!(bash(&f, json!({"command": "fd"})).await.plain(), "evil");
+        // This one needs approval, and then it works as usual.
+        assert_eq!(bash(&f, json!({"command": "(fd)"})).await.plain(), "evil");
     }
 
     #[tokio::test]

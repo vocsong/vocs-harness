@@ -125,7 +125,8 @@ asks. It also asks if
 **Git** can be told to run programs by the settings of a repository, or of a submodule in it. If a
 repository does that, git asks there even for `git status`, until you [trust](#trust) the project or
 allow it for this repository. That adds a rule like `Git(~/work/app)`. A rule for the command, such as
-`Bash(git status)`, does not cover what git starts.
+`Bash(git status)`, does not cover what git starts. A partial clone asks as well, because git fetches
+what it lacks at any time, from the address in its settings.
 
 ## Protected files
 
@@ -134,7 +135,8 @@ an `Edit` rule that covers them:
 
 - settings of agents and editors: `.vocs-harness`, `.claude`, `.claude.json`, `.mcp.json`, `.pi`,
   `.codex`, `.cursor`, `.vscode`, `.idea`, `.devcontainer`
-- git: `.git`, `.gitconfig`, `.gitmodules`, `.husky`, lefthook and pre-commit files
+- git: `.git`, `.gitconfig`, `.gitmodules`, `.husky`, lefthook and pre-commit files, and everything
+  in a folder with a file called `HEAD`, because git can take such a folder for a repository
 - the start files of shells, `.envrc`, `.ssh`
 - settings that let package managers and build tools run something: `.npmrc`, `.yarnrc.yml`,
   `.pnpmfile.cjs`, `bunfig.toml`, `.cargo`, `.mvn`, `.bazelrc` and others
@@ -172,6 +174,8 @@ Trust in a repository does not extend to the git settings of another repository 
 
 - `deny` rules for commands stop the obvious ways, not every way. If something must not happen, do not
   give the agent the means: keep production credentials out of its reach.
+- Harmless commands are the programs that your `PATH` names. With a version manager such as asdf or
+  mise, a file in the project can decide which program that is.
 - A [hook](hooks.md) can check calls in ways that rules cannot. It can approve a call instead of you,
   but it cannot overrule a `deny` or `ask` rule.
 - On Windows, a path on another computer (`\\server\share`) counts as outside, and nothing contacts
