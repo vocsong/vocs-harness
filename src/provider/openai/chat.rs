@@ -400,6 +400,7 @@ impl Reply {
             stop_reason,
             usage: read_usage(&self.usage, request),
             response_id: self.id,
+            container: None,
         }
     }
 }

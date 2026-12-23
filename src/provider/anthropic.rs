@@ -5,7 +5,7 @@
 //! earlier turns changed, and the prompt cache depends on it as well.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Mutex, atomic::AtomicBool, atomic::Ordering},
     time::Duration,
 };
@@ -17,6 +17,8 @@ use anthropic::{
     streaming::EventStream,
 };
 use async_trait::async_trait;
+use jiff::Timestamp;
+use serde::Deserialize as _;
 use serde_json::{Map, Value, json};
 
 use super::{
@@ -26,8 +28,8 @@ use super::{
 };
 use crate::{
     types::{
-        Api, AssistantMessage, Block, Effort, ImageSource, Message, ResultContent, StopReason,
-        ToolResult, Usage,
+        Api, AssistantMessage, Block, Container, Effort, ImageSource, Message, ResultContent,
+        StopReason, ToolResult, Usage,
     },
     util::{lock, sha256_hex},
 };
@@ -106,6 +108,8 @@ pub struct Anthropic {
     /// For conversations whose history no longer matches its thinking blocks: how many messages to
     /// send without them.
     without_thinking: Mutex<HashMap<String, usize>>,
+    /// Containers that the API does not know any more.
+    lost_containers: Mutex<HashSet<String>>,
     warned_about_history: AtomicBool,
 }
 
@@ -128,8 +132,22 @@ impl Anthropic {
                 web_search: true,
             }),
             without_thinking: Mutex::default(),
+            lost_containers: Mutex::default(),
             warned_about_history: AtomicBool::new(false),
         }
+    }
+
+    /// The container that has the files of the code that ran last, if it still exists.
+    fn container(&self, request: &Request) -> Option<String> {
+        let last = request.messages.iter().rev().find_map(|message| match message {
+            Message::Assistant(reply) if reply.provider == request.model.provider => {
+                reply.container.as_deref()
+            }
+            _ => None,
+        })?;
+        let end = last.expires_at.as_deref().and_then(|end| end.parse::<Timestamp>().ok());
+        let is_over = end.is_some_and(|end| end <= Timestamp::now());
+        (!is_over && !lock(&self.lost_containers).contains(&last.id)).then(|| last.id.clone())
     }
 
     fn client(&self) -> Result<Client, ProviderError> {
@@ -208,7 +226,10 @@ impl Provider for Anthropic {
             let features = *lock(&self.features);
             let stripped =
                 lock(&self.without_thinking).get(&request.conversation).copied().unwrap_or(0);
-            let (body, betas) = render(request, features, stripped);
+            let (mut body, betas) = render(request, features, stripped);
+            if let Some(id) = self.container(request) {
+                body["container"] = id.into();
+            }
             let error = match self.send(&body, &betas, sink).await {
                 Ok(assembler) => {
                     if assembler.history_mismatch
@@ -226,6 +247,13 @@ impl Provider for Anthropic {
             if error.kind == ErrorKind::Auth {
                 // The user may log in again in another terminal.
                 *lock(&self.client) = None;
+            }
+            if let Some(id) = body["container"].as_str()
+                && matches!(error.kind, ErrorKind::Invalid | ErrorKind::NotFound)
+                && error.message.to_lowercase().contains("container")
+            {
+                lock(&self.lost_containers).insert(id.to_owned());
+                continue;
             }
             if error.kind != ErrorKind::Invalid {
                 return Err(error);
@@ -387,34 +415,34 @@ struct Renderer<'a> {
 
 impl Renderer<'_> {
     fn messages(&mut self, messages: &[Message], stripped: usize) {
+        let content = |(at, message): (usize, &Message)| match message {
+            Message::User { content, .. } => content.iter().filter_map(user_block).collect(),
+            Message::Assistant(message) => {
+                assistant_blocks(message, &messages[at + 1..], at < stripped)
+            }
+            Message::ToolResults { results } => results.iter().map(tool_result).collect(),
+            Message::Note { .. } | Message::Effort { .. } => Vec::new(),
+        };
+        let mut contents: Vec<Vec<Value>> = messages.iter().enumerate().map(content).collect();
+        let is_sent = |at: usize| is_aside(&messages[at]) || !contents[at].is_empty();
+        let sent: Vec<bool> = (0..messages.len()).map(is_sent).collect();
         let mut at = 0;
         while at < messages.len() {
-            match &messages[at] {
-                Message::Note { .. } | Message::Effort { .. } => {
-                    let len = messages[at..].iter().take_while(|message| is_aside(message)).count();
-                    let next = messages[at + len..].iter().find(|message| !is_nothing(message));
-                    let before_reply = matches!(next, None | Some(Message::Assistant(_)));
-                    let previous = messages[..at].iter().rfind(|message| !is_nothing(message));
-                    self.asides(&messages[at..at + len], previous, before_reply);
-                    at += len;
-                    continue;
-                }
-                Message::User { content, .. } => {
-                    let content: Vec<Value> = content.iter().filter_map(user_block).collect();
-                    if !content.is_empty() {
-                        self.wire.push(json!({"role": "user", "content": content}));
-                    }
-                }
-                Message::Assistant(message) => {
-                    let content = assistant_blocks(message, at < stripped);
-                    if !content.is_empty() {
-                        self.wire.push(json!({"role": "assistant", "content": content}));
-                    }
-                }
-                Message::ToolResults { results } => {
-                    let content: Vec<Value> = results.iter().map(tool_result).collect();
-                    self.wire.push(json!({"role": "user", "content": content}));
-                }
+            if is_aside(&messages[at]) {
+                let len = messages[at..].iter().take_while(|message| is_aside(message)).count();
+                let next = (at + len..messages.len()).find(|at| sent[*at]);
+                let before_reply =
+                    next.is_none_or(|at| matches!(messages[at], Message::Assistant(_)));
+                let previous = (0..at).rfind(|at| sent[*at]).map(|at| &messages[at]);
+                self.asides(&messages[at..at + len], previous, before_reply);
+                at += len;
+                continue;
+            }
+            if sent[at] {
+                let is_reply = matches!(messages[at], Message::Assistant(_));
+                let role = if is_reply { "assistant" } else { "user" };
+                let content = std::mem::take(&mut contents[at]);
+                self.wire.push(json!({"role": role, "content": content}));
             }
             at += 1;
         }
@@ -466,15 +494,6 @@ fn is_aside(message: &Message) -> bool {
     matches!(message, Message::Note { .. } | Message::Effort { .. })
 }
 
-/// Whether nothing is sent for the message.
-fn is_nothing(message: &Message) -> bool {
-    match message {
-        Message::Assistant(message) => assistant_blocks(message, false).is_empty(),
-        Message::User { content, .. } => content.iter().all(|block| user_block(block).is_none()),
-        _ => false,
-    }
-}
-
 /// Marks text in a user message as coming from the harness.
 pub(super) fn reminder(text: &str) -> String {
     format!("<system-reminder>\n{text}\n</system-reminder>")
@@ -493,11 +512,19 @@ fn image(source: &ImageSource) -> Value {
     json!({"type": "image", "source": source})
 }
 
-fn assistant_blocks(message: &AssistantMessage, without_thinking: bool) -> Vec<Value> {
+/// The blocks of a reply as they go back to the API. `later` is what follows it.
+fn assistant_blocks(
+    message: &AssistantMessage,
+    later: &[Message],
+    without_thinking: bool,
+) -> Vec<Value> {
     let own = message.api == Api::Anthropic;
-    message
+    let lost = lost_calls(message, later);
+    let is_lost = |id: Option<&str>| id.is_some_and(|id| lost.contains(&id));
+    let mut blocks: Vec<Value> = message
         .content
         .iter()
+        .filter(|block| !is_lost(block.server_call()) && !is_lost(block.answered_call()))
         .filter_map(|block| match block {
             // The API rejects blank text.
             Block::Text { text, .. } if text.trim().is_empty() => None,
@@ -511,7 +538,42 @@ fn assistant_blocks(message: &AssistantMessage, without_thinking: bool) -> Vec<V
             block if own => serde_json::to_value(block).ok(),
             _ => None,
         })
-        .collect()
+        .collect();
+    // The API rejects a reply that ends with thinking.
+    let is_thinking =
+        |block: &mut Value| block["type"].as_str().is_some_and(|kind| kind.ends_with("thinking"));
+    while blocks.pop_if(is_thinking).is_some() {}
+    blocks
+}
+
+/// The API's own calls in a reply that will never have a result, because the reply was cut off or
+/// the user stopped it, and what came from them. The API accepts a call without a result only at
+/// the end of the conversation, where it runs it.
+fn lost_calls<'a>(message: &'a AssistantMessage, later: &[Message]) -> Vec<&'a str> {
+    let open: Vec<&str> = message.open_server_calls().collect();
+    let mut follow = later.iter();
+    let is_last = follow.all(|message| matches!(message, Message::ToolResults { .. }));
+    if open.is_empty() || (is_last && message.goes_on()) {
+        return Vec::new();
+    }
+    let has_result = |id: &str| {
+        later.iter().any(|message| match message {
+            Message::Assistant(reply) => {
+                reply.content.iter().any(|block| block.answered_call() == Some(id))
+            }
+            _ => false,
+        })
+    };
+    let mut lost = Vec::new();
+    for block in &message.content {
+        let Some(id) = block.server_call() else { continue };
+        // Code comes before the calls that it makes.
+        let is_part = block.caller().is_some_and(|code| lost.contains(&code));
+        if is_part || (open.contains(&id) && !has_result(id)) {
+            lost.push(id);
+        }
+    }
+    lost
 }
 
 fn tool_result(result: &ToolResult) -> Value {
@@ -567,6 +629,7 @@ struct Assembler {
     /// The input of tool calls, which arrives as pieces of JSON text.
     inputs: HashMap<usize, String>,
     usage: Map<String, Value>,
+    container: Option<Box<Container>>,
     stop_reason: Option<String>,
     stop_details: Option<Value>,
     /// The message was complete.
@@ -583,6 +646,7 @@ impl Assembler {
                 let message = &event["message"];
                 self.id = message["id"].as_str().map(str::to_owned);
                 self.model = message["model"].as_str().map(str::to_owned);
+                self.set_container(&message["container"]);
                 self.add_usage(&message["usage"]);
                 self.check_history(&message["input_transformations"]);
             }
@@ -624,6 +688,7 @@ impl Assembler {
                 if let Some(reason) = event["delta"]["stop_reason"].as_str() {
                     self.stop_reason = Some(reason.to_owned());
                 }
+                self.set_container(&event["delta"]["container"]);
                 let details = &event["delta"]["stop_details"];
                 if !details.is_null() {
                     self.stop_details = Some(details.clone());
@@ -680,6 +745,12 @@ impl Assembler {
         }
     }
 
+    fn set_container(&mut self, container: &Value) {
+        if let Ok(container) = Container::deserialize(container) {
+            self.container = Some(Box::new(container));
+        }
+    }
+
     fn add_usage(&mut self, usage: &Value) {
         // Later values are totals, not increments.
         for (key, value) in usage.as_object().into_iter().flatten() {
@@ -732,6 +803,7 @@ impl Assembler {
             stop_reason,
             usage: read_usage(&usage, requested),
             response_id: self.id,
+            container: self.container,
         }
     }
 }

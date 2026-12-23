@@ -12,7 +12,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     Agent, AgentEvent, Inner, Level, Outcome, Parts, PlanReview, Question, UserInput, When,
-    last_reply, resources::AgentKind,
+    resources::AgentKind,
 };
 use crate::{
     hooks::Event,
@@ -328,7 +328,7 @@ impl Inner {
         self.emit_usage();
 
         let logs = lock(&self.logs).clone();
-        let answer = shorten(last_reply(&child.session()).trim(), &logs, "answer");
+        let answer = shorten(child.answer().trim(), &logs, "answer");
         let problem = match outcome {
             Outcome::Done => None,
             Outcome::Aborted => Some("The user stopped it before it was finished.".to_owned()),

@@ -7,4 +7,4 @@ pub mod program;
 pub mod terminal;
 pub mod world;
 
-pub use mock_api::{Call, MockApi, Reply, call, text};
+pub use mock_api::{Call, MockApi, Reply, call, text, web_search};

@@ -14,7 +14,6 @@ use super::{
 };
 use crate::{
     agent::{Agent, AgentEvent, Expanded, Forward, Level, Outcome, Unattended, When},
-    types::Message,
     util::{first_line, plural},
 };
 
@@ -111,8 +110,7 @@ pub async fn run(args: &StartArgs) -> anyhow::Result<u8> {
             if let Some(message) = message {
                 eprintln!("vh: {message}");
             }
-            // Without a reply in this run, the last one answered something else.
-            (outcome, if turns > 0 { answer(&agent) } else { String::new() })
+            (outcome, agent.answer().trim().to_owned())
         }
         None => (Outcome::Done, message.unwrap_or_default()),
     };
@@ -134,16 +132,6 @@ pub async fn run(args: &StartArgs) -> anyhow::Result<u8> {
     };
     eprintln!("vh: {problem}");
     Ok(1)
-}
-
-/// The last reply. After a failure it can be from an earlier step.
-fn answer(agent: &Agent) -> String {
-    let messages = agent.session().context().messages;
-    let last = messages.iter().rev().find_map(|message| match message {
-        Message::Assistant(reply) => Some(reply.text()),
-        _ => None,
-    });
-    last.unwrap_or_default().trim().to_owned()
 }
 
 fn is_partial(event: &AgentEvent) -> bool {

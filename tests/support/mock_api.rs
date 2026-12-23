@@ -31,6 +31,8 @@ pub enum Reply {
         delay: Duration,
         /// Reports this many input tokens instead of an estimate.
         input_tokens: Option<u64>,
+        /// Where the API ran code for this reply.
+        container: Value,
     },
     Error {
         status: u16,
@@ -52,6 +54,23 @@ pub fn call(name: &str, input: Value) -> Value {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     json!({"type": "tool_use", "id": format!("toolu_{id:04}"), "name": name, "input": input})
+}
+
+/// A web search that the API runs itself, and its result.
+pub fn web_search(query: &str) -> [Value; 2] {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let id = format!("srvtoolu_{:04}", NEXT.fetch_add(1, Ordering::Relaxed));
+    let input = json!({"query": query});
+    let page = json!({
+        "type": "web_search_result",
+        "url": "https://example.com",
+        "title": query,
+        "encrypted_content": "abc",
+    });
+    [
+        json!({"type": "server_tool_use", "id": id, "name": "web_search", "input": input}),
+        json!({"type": "web_search_tool_result", "tool_use_id": id, "content": [page]}),
+    ]
 }
 
 impl Reply {
@@ -77,6 +96,7 @@ impl Reply {
             stop_details: Value::Null,
             delay: Duration::ZERO,
             input_tokens: None,
+            container: Value::Null,
         }
     }
 
@@ -99,6 +119,15 @@ impl Reply {
     pub fn with_input_tokens(mut self, tokens: u64) -> Self {
         if let Self::Message { input_tokens, .. } = &mut self {
             *input_tokens = Some(tokens);
+        }
+        self
+    }
+
+    /// The API ran code in this container, which lasts for some hours.
+    pub fn in_container(mut self, id: &str, hours: i64) -> Self {
+        if let Self::Message { container, .. } = &mut self {
+            let end = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(hours);
+            *container = json!({"id": id, "expires_at": end.to_string()});
         }
         self
     }
@@ -354,14 +383,16 @@ async fn serve(mut stream: TcpStream, shared: &Mutex<State>) -> std::io::Result<
         "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream; charset=utf-8\r\nrequest-id: req_mock_{number}\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n"
     );
     stream.write_all(head.as_bytes()).await?;
-    let (blocks, stop_reason, stop_details, delay, input_tokens, complete) = match &reply {
-        Reply::Message { blocks, stop_reason, stop_details, delay, input_tokens } => {
-            (blocks.clone(), *stop_reason, stop_details.clone(), *delay, *input_tokens, true)
-        }
+    let (whole, complete) = match &reply {
         Reply::CutOff(blocks) | Reply::Hang(blocks) => {
-            (blocks.clone(), "end_turn", Value::Null, Duration::ZERO, None, false)
+            (Reply::ending(blocks.clone(), "end_turn"), false)
         }
-        Reply::Error { .. } => unreachable!("answered above"),
+        reply => (reply.clone(), true),
+    };
+    let Reply::Message { blocks, stop_reason, stop_details, delay, input_tokens, container } =
+        whole
+    else {
+        unreachable!("answered above");
     };
     let blocks = sign(&call, blocks);
     let total = input_tokens.unwrap_or_else(|| tokens(&call.body));
@@ -391,7 +422,12 @@ async fn serve(mut stream: TcpStream, shared: &Mutex<State>) -> std::io::Result<
         let output: u64 = blocks.iter().map(tokens).sum();
         events.push(json!({
             "type": "message_delta",
-            "delta": {"stop_reason": stop_reason, "stop_sequence": null, "stop_details": stop_details},
+            "delta": {
+                "stop_reason": stop_reason,
+                "stop_sequence": null,
+                "stop_details": stop_details,
+                "container": container,
+            },
             "usage": {"output_tokens": output.max(1)},
         }));
         events.push(json!({"type": "message_stop"}));
@@ -560,6 +596,7 @@ fn check(call: &Call) -> Result<Vec<Value>, String> {
         "thinking",
         "output_config",
         "fallbacks",
+        "container",
     ];
     let body = &call.body;
     let betas = call.header("anthropic-beta").unwrap_or("");
@@ -580,9 +617,14 @@ fn check(call: &Call) -> Result<Vec<Value>, String> {
     if !binding.is_null() && !betas.contains("thinking-binding-controls-2026-08-01") {
         return Err("thinking.block_binding: Extra inputs are not permitted".into());
     }
+    if !matches!(body["container"], Value::Null | Value::String(_)) {
+        return Err("container: Input should be a valid string".into());
+    }
     let messages = call.messages();
     let mut history = Vec::new();
     let mut open_calls: Vec<&str> = Vec::new();
+    // Calls that the API runs itself.
+    let mut open_searches: Vec<String> = Vec::new();
     for (index, message) in messages.iter().enumerate() {
         let role = message["role"].as_str().unwrap_or("");
         let previous = index.checked_sub(1).map(|at| messages[at]["role"].as_str().unwrap_or(""));
@@ -606,6 +648,16 @@ fn check(call: &Call) -> Result<Vec<Value>, String> {
                     "messages.{index}.content.{at}: text content blocks must contain non-whitespace text"
                 ));
             }
+        }
+        if role == "assistant" {
+            open_searches = check_own_calls(&blocks, &open_searches)
+                .map_err(|problem| format!("messages.{index}: {problem}"))?;
+        } else if !open_searches.is_empty()
+            && (role != "user" || blocks.iter().any(|block| block["type"] != "tool_result"))
+        {
+            return Err(format!(
+                "messages.{index}: while {open_searches:?} is unfinished, only `tool_result` blocks may follow"
+            ));
         }
         match role {
             "system" => {
@@ -686,12 +738,51 @@ fn check(call: &Call) -> Result<Vec<Value>, String> {
     if !open_calls.is_empty() {
         return Err("the last `tool_use` has no `tool_result`".into());
     }
-    if messages
-        .iter()
-        .rfind(|message| message["role"] != "system")
-        .is_none_or(|message| message["role"] != "user")
-    {
+    let last = messages.iter().rfind(|message| message["role"] != "system");
+    // The API goes on with a reply that stopped in the middle of its own work.
+    let goes_on =
+        last.and_then(|message| message["content"].as_array()?.last()).is_some_and(|block| {
+            let kind = block["type"].as_str().unwrap_or("");
+            kind.ends_with("_tool_use") || kind.ends_with("_tool_result")
+        });
+    if !goes_on && last.is_none_or(|message| message["role"] != "user") {
         return Err("This model does not support assistant message prefill. The conversation must end with a user message.".into());
     }
     Ok(history)
+}
+
+/// Checks the calls in a reply that the API ran itself. `open` are those of the reply before that
+/// had no result yet. Returns those that have none now.
+fn check_own_calls(blocks: &[Value], open: &[String]) -> Result<Vec<String>, String> {
+    let text = |value: &Value| value.as_str().unwrap_or("").to_owned();
+    if blocks.last().is_some_and(|block| block["type"] == "thinking") {
+        return Err("The final block in an assistant message cannot be `thinking`.".into());
+    }
+    let mut open = open.to_vec();
+    let mut known = Vec::new();
+    let mut had_result = open.is_empty();
+    for block in blocks {
+        let caller = text(&block["caller"]["tool_id"]);
+        if !caller.is_empty() && !known.contains(&caller) && !open.contains(&caller) {
+            return Err(format!("`caller` names {caller}, which is not there"));
+        }
+        let kind = text(&block["type"]);
+        if kind == "server_tool_use" {
+            let id = text(&block["id"]);
+            known.push(id.clone());
+            open.push(id);
+        } else if kind.ends_with("_tool_result") {
+            let id = text(&block["tool_use_id"]);
+            let count = open.len();
+            open.retain(|call| *call != id);
+            if open.len() == count {
+                return Err(format!("the result of {id} has no call"));
+            }
+            had_result = true;
+        }
+    }
+    if !had_result {
+        return Err(format!("{open:?} was found without a result"));
+    }
+    Ok(open)
 }

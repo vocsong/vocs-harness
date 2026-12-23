@@ -56,7 +56,7 @@ use crate::{
         Tool, ToolBox, ToolContext,
         jobs::{Job, Jobs},
     },
-    types::{Effort, Message, Origin, Usage},
+    types::{self, Effort, Message, Origin, Usage},
     util::{first_line, lock, random_id},
 };
 
@@ -170,6 +170,8 @@ struct State {
     visited: HashSet<PathBuf>,
     save_failed: bool,
     failed_compactions: u32,
+    /// Whether the last request gave a reply that is part of the conversation.
+    has_reply: bool,
     /// Stops the commands that the user runs.
     user_commands: CancellationToken,
 }
@@ -720,15 +722,29 @@ impl Agent {
         self.inner.engine.rules()
     }
 
-    /// The text of the last reply that has one.
+    /// What the last run ended with. This is empty if its last reply was refused, broken or empty.
+    pub fn answer(&self) -> String {
+        self.inner.last_answer()
+    }
+
+    /// The last answer that has any text.
     pub fn last_answer(&self) -> Option<String> {
         let session = self.session();
-        session.current_path().iter().rev().find_map(|entry| match &entry.kind {
-            EntryKind::Message { message: Message::Assistant(reply) } => {
-                Some(reply.text().trim().to_owned()).filter(|text| !text.is_empty())
-            }
-            _ => None,
-        })
+        let messages: Vec<&Message> = session
+            .current_path()
+            .into_iter()
+            .filter_map(|entry| match &entry.kind {
+                EntryKind::Message { message: Message::Assistant(reply) }
+                    if reply.text().trim().is_empty() =>
+                {
+                    None
+                }
+                EntryKind::Message { message } => Some(message),
+                _ => None,
+            })
+            .collect();
+        let answer = types::last_answer(messages);
+        Some(answer.trim().to_owned()).filter(|text| !text.is_empty())
     }
 
     /// Names the session.
@@ -1014,15 +1030,6 @@ fn clean_up(home: &Home) {
 }
 
 /// The text of the last reply.
-fn last_reply(session: &Session) -> String {
-    let messages = session.context().messages;
-    let reply = messages.iter().rev().find_map(|message| match message {
-        Message::Assistant(reply) => Some(reply.text()),
-        _ => None,
-    });
-    reply.unwrap_or_default()
-}
-
 struct Parts {
     shared: Arc<Shared>,
     cwd: PathBuf,

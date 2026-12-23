@@ -11,7 +11,7 @@ use std::{
 
 use serde_json::{Value, json};
 use support::{
-    Call, MockApi, Reply, call, text,
+    Call, MockApi, Reply, call, text, web_search,
     world::{Person, World, answer, bash, prompt_entry, until, write_call},
 };
 use vocs_harness::{
@@ -359,6 +359,120 @@ async fn nothing_runs_from_a_refused_or_cut_off_reply() {
 }
 
 #[tokio::test]
+async fn nothing_comes_between_a_search_and_its_result() {
+    let [search, found] = web_search("serde release notes");
+    let [again, found_again] = web_search("serde license");
+    let wait = bash("until [ -e go ]; do sleep 0.1; done");
+    let world = World::new([
+        Reply::ending(vec![text("Searching."), search], "pause_turn").in_container("c_1", 1),
+        Reply::new([found, again, call("read", json!({"path": "sub/lib.rs"})), wait]),
+        Reply::new([found_again, text("Here is what I found.")]),
+        Reply::text("Only the stable ones."),
+        Reply::text("You are welcome."),
+    ])
+    .await;
+    std::fs::create_dir(world.path("sub")).unwrap();
+    world.write("sub/AGENTS.md", "Use tabs here.");
+    world.write("sub/lib.rs", "fn main() {}\n");
+    let agent = world.free_agent().await;
+    let mut events = agent.subscribe();
+    agent.send("does sub/lib.rs fit the new serde?", When::Later);
+    let waits =
+        |event: &AgentEvent| matches!(event, AgentEvent::ToolStart { name, .. } if name == "bash");
+    until(&mut events, waits).await;
+    agent.send("only stable versions", When::Steer);
+    world.write("go", "");
+    assert_eq!(agent.wait().await, Outcome::Done);
+    agent.prompt("thanks").await;
+    world.check_history();
+
+    let calls = world.api.calls();
+    assert_eq!(calls[1].messages().last().unwrap()["role"], "assistant");
+    for (request, comes_later) in [(2, false), (3, true)] {
+        let transcript = calls[request].transcript();
+        assert_eq!(transcript.contains("Use tabs here."), comes_later, "{transcript}");
+        assert_eq!(transcript.contains("only stable versions"), comes_later, "{transcript}");
+    }
+    // The files of its searches are where they were.
+    let containers: Vec<_> = calls.iter().map(|call| call.body["container"].as_str()).collect();
+    assert_eq!(containers, [None, Some("c_1"), Some("c_1"), Some("c_1"), Some("c_1")]);
+}
+
+#[tokio::test]
+async fn a_search_without_a_result_is_left_out() {
+    let [search, _] = web_search("one");
+    let code =
+        json!({"type": "server_tool_use", "id": "code_1", "name": "code_execution", "input": {}});
+    let [mut inner, mut inner_found] = web_search("two");
+    for block in [&mut inner, &mut inner_found] {
+        block["caller"] = json!({"type": "code_execution_20260120", "tool_id": "code_1"});
+    }
+    let start = text("Searching.");
+    let stuck = [
+        // The user stops a paused reply, one that also runs a command, and one whose code searches.
+        (vec![start.clone(), search.clone()], "pause_turn"),
+        (vec![start.clone(), search.clone(), bash("sleep 60")], "tool_use"),
+        (vec![start.clone(), code, inner, inner_found], "pause_turn"),
+        // This one is cut off. A search that had no text before it leaves nothing.
+        (vec![start, search.clone()], "max_tokens"),
+        (vec![search], "max_tokens"),
+    ];
+    for (blocks, stop_reason) in stuck {
+        let stops = stop_reason != "max_tokens";
+        let mut first = Some(Reply::ending(blocks, stop_reason));
+        let replies = move |call: &Call| match first.take() {
+            Some(reply) => reply,
+            None if call.messages().last().unwrap()["role"] == "assistant" => {
+                Reply::Hang(Vec::new())
+            }
+            None => Reply::text("Fine."),
+        };
+        let world = World::with(MockApi::start(replies).await);
+        let agent = world.free_agent().await;
+        let mut events = agent.subscribe();
+        agent.send("research", When::Later);
+        if stops {
+            until(&mut events, |event| matches!(event, AgentEvent::ReplyEnd { .. })).await;
+            agent.abort();
+        }
+        agent.wait().await;
+        assert_eq!(agent.prompt("go on").await, Outcome::Done);
+        let path = agent.session().path().unwrap().to_owned();
+        agent.close().await;
+        drop(agent);
+        let session = Session::open(&path).unwrap();
+        let agent = Agent::start(world.options(session)).await.unwrap();
+        assert_eq!(agent.prompt("and on").await, Outcome::Done);
+        assert_eq!(answer(&agent), "Fine.");
+        let last = world.api.calls().last().unwrap().body["messages"].to_string();
+        assert!(!last.contains("server_tool_use") && !last.contains("_tool_result\""), "{last}");
+        world.check_history();
+    }
+}
+
+#[tokio::test]
+async fn a_reply_that_never_ends_is_given_up() {
+    let mut found = None;
+    let endless = move |_: &Call| {
+        let [search, result] = web_search("more");
+        let blocks = found.replace(result).into_iter().chain([text("Part."), search]);
+        Reply::ending(blocks.collect(), "pause_turn")
+    };
+    let world = World::with(MockApi::start(endless).await);
+    let outcome = world.free_agent().await.prompt("research").await;
+    let gave_up = |outcome: &Outcome, why: &str| matches!(outcome, Outcome::Stopped { reason } if reason.contains(why));
+    assert!(gave_up(&outcome, "still searching"), "{outcome:?}");
+    assert_eq!(world.api.calls().len(), 11);
+
+    let long = |_: &Call| Reply::ending(vec![text("and then")], "max_tokens");
+    let world = World::with(MockApi::start(long).await);
+    let outcome = world.free_agent().await.prompt("tell me").await;
+    assert!(gave_up(&outcome, "output limit"), "{outcome:?}");
+    assert_eq!(world.api.calls().len(), 4);
+    world.check_history();
+}
+
+#[tokio::test]
 async fn a_full_context_is_summarized_once_and_the_work_goes_on() {
     let world = World::new([
         Reply::new([bash("echo step one")]).with_input_tokens(60_000),
@@ -448,7 +562,9 @@ fn by_topic(call: &Call) -> Reply {
         (true, "look at B") => meet("B", "A"),
         (true, "what was it?") if transcript.contains("found A") => Reply::text("still A"),
         (true, "A") => Reply::text("found A"),
-        (true, "B") => Reply::text("found B"),
+        // What a subagent tells is not only the last part of it.
+        (true, "B") => Reply::ending(vec![text("found ")], "max_tokens"),
+        (true, rest) if rest.contains("was cut off") => Reply::text("B"),
         (false, "ask both") => {
             Reply::new([agent("look at A", json!({})), agent("look at B", json!({}))])
         }

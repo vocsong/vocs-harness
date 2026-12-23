@@ -9,7 +9,7 @@ use support::{
     Reply, call,
     mcp_server::run_if_asked,
     program::{World, json_lines, stderr, stdout},
-    text,
+    text, web_search,
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
@@ -77,6 +77,26 @@ async fn the_exit_code_says_whether_it_worked() {
     let unknown = world.run(&["-p", "-m", "no-such-model", "hi"]).await;
     assert_eq!(unknown.status.code(), Some(1));
     assert!(stderr(&unknown).contains("no-such-model"), "{}", stderr(&unknown));
+}
+
+#[tokio::test]
+async fn an_answer_in_several_parts_is_printed_whole() {
+    let [search, found] = web_search("serde");
+    let world = World::new([
+        Reply::ending(vec![text("The first half ")], "max_tokens"),
+        Reply::ending(vec![text("and the second."), search], "pause_turn"),
+        Reply::new([found, text("And a source.")]),
+        Reply::new([text("I will look."), bash("echo 1")]),
+        Reply::new([]),
+    ])
+    .await;
+    let output = world.run(&["-p", "tell me"]).await;
+    assert_eq!(stdout(&output), "The first half and the second.\n\nAnd a source.\n");
+    // An empty reply is no answer, and what came before it is none either.
+    let output = world.run(&["-p", "go"]).await;
+    assert_eq!((output.status.code(), stdout(&output).as_str()), (Some(0), ""));
+    assert!(stderr(&output).contains("The model sent an empty reply."), "{}", stderr(&output));
+    world.check_history();
 }
 
 #[tokio::test]

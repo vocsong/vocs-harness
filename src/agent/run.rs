@@ -8,7 +8,7 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    AgentEvent, Inner, Level, Outcome, RunHandle, State, UserInput, last_reply,
+    AgentEvent, Inner, Level, Outcome, RunHandle, State, UserInput,
     prompt::{self, Facts},
 };
 use crate::{
@@ -17,7 +17,7 @@ use crate::{
     permissions::Mode,
     provider::{Delta, ErrorKind, ProviderError, Request, StreamEvent, stream_with_retries},
     session::{EntryKind, Prefix},
-    types::{AssistantMessage, Block, Message, Origin, StopReason, ToolCall},
+    types::{self, AssistantMessage, Block, Message, Origin, StopReason, ToolCall},
     util::lock,
 };
 
@@ -36,6 +36,11 @@ const CUT_OFF: &str = "Your reply was cut off because it reached the output limi
 
 /// How often in a row hooks can keep the agent from stopping, before it calls another tool.
 const MAX_STOP_BLOCKS: u32 = 8;
+
+/// How often in a row a reply goes on after a pause that the provider made in its own work, and
+/// after it reached the output limit.
+const MAX_PAUSES: u32 = 10;
+const MAX_CUT_OFFS: u32 = 3;
 
 /// What became of a message from the user. For several messages, the highest one counts.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
@@ -56,6 +61,7 @@ impl Inner {
     pub(super) fn start_run(self: &Arc<Self>, state: &mut State, first: Vec<UserInput>) {
         let cancel = CancellationToken::new();
         let (sender, outcome) = watch::channel(None);
+        state.has_reply = false;
         state.run = Some(RunHandle { cancel: cancel.clone(), outcome });
         let inner = self.clone();
         tokio::spawn(async move {
@@ -129,6 +135,10 @@ impl Inner {
         let mut stop_blocks = 0;
         let mut stop_active = false;
         let mut compacted = false;
+        // The provider still works on a call of its own, and only results may come before the
+        // end of that. Everything else that there is to say waits.
+        let mut goes_on = false;
+        let mut visited = Vec::new();
         loop {
             if cancel.is_cancelled() {
                 return Outcome::Aborted;
@@ -136,14 +146,16 @@ impl Inner {
             if self.max_turns.is_some_and(|max| turns >= max) {
                 return Outcome::Limit { turns };
             }
-            if !compacted && self.is_full() {
-                // If it fails, the request below may still fit.
-                compacted = self.compact("auto", None, cancel).await.is_ok();
-                if cancel.is_cancelled() {
-                    return Outcome::Aborted;
+            if !goes_on {
+                if !compacted && self.is_full() {
+                    // If it fails, the request below may still fit.
+                    compacted = self.compact("auto", None, cancel).await.is_ok();
+                    if cancel.is_cancelled() {
+                        return Outcome::Aborted;
+                    }
                 }
+                self.flush_notes();
             }
-            self.flush_notes();
             turns += 1;
             let reply = match self.request(cancel).await {
                 Ok(reply) => reply,
@@ -188,12 +200,20 @@ impl Inner {
             }
             let stop = reply.stop_reason.clone();
             let calls = reply.tool_calls();
+            goes_on = reply.goes_on();
             if calls.is_empty() && reply.is_empty() {
                 self.discard(&reply, "The model sent an empty reply.");
+                self.notice(Level::Warning, "The model sent an empty reply.");
+                goes_on = false;
             } else {
                 self.keep(reply);
             }
+            let in_a_row = |count: u32, is_one: bool| if is_one { count + 1 } else { 0 };
+            pauses = in_a_row(pauses, stop == StopReason::PauseTurn);
+            let is_cut_off = matches!(stop, StopReason::MaxTokens | StopReason::ContextExceeded);
+            cut_offs = in_a_row(cut_offs, is_cut_off);
 
+            let mut outcome = None;
             if !calls.is_empty() {
                 let batch = if stop == StopReason::ToolUse {
                     self.run_calls(&calls, cancel).await
@@ -201,25 +221,38 @@ impl Inner {
                     self.refuse_calls(&calls, &stop)
                 };
                 self.record_message(Message::ToolResults { results: batch.results });
-                self.attach_instructions(&batch.visited);
-                if let Some(outcome) = batch.outcome {
-                    return outcome;
-                }
+                visited.extend(batch.visited);
+                outcome = batch.outcome;
                 stop_blocks = 0;
+            }
+            if !goes_on || outcome.is_some() {
+                self.attach_instructions(&std::mem::take(&mut visited));
+            }
+            if let Some(outcome) = outcome {
+                return outcome;
+            }
+            if pauses > MAX_PAUSES {
+                let reason = "the model was still searching the web after a long time";
+                return Outcome::Stopped { reason: reason.into() };
+            }
+            if cut_offs > MAX_CUT_OFFS {
+                let reason =
+                    format!("the reply reached the output limit {cut_offs} times in a row");
+                return Outcome::Stopped { reason };
+            }
+            if goes_on {
+                continue;
+            }
+            if !calls.is_empty() {
                 self.steer().await;
                 continue;
             }
-            match stop {
-                StopReason::PauseTurn if pauses < 5 => {
-                    pauses += 1;
-                    continue;
-                }
-                StopReason::MaxTokens | StopReason::ContextExceeded if cut_offs < 3 => {
-                    cut_offs += 1;
-                    lock(&self.state).notes.push(CUT_OFF.into());
-                    continue;
-                }
-                _ => {}
+            if stop == StopReason::PauseTurn {
+                continue;
+            }
+            if is_cut_off {
+                lock(&self.state).notes.push(CUT_OFF.into());
+                continue;
             }
             if self.steer().await {
                 continue;
@@ -466,6 +499,7 @@ impl Inner {
     }
 
     async fn request(&self, cancel: &CancellationToken) -> Result<AssistantMessage, NoReply> {
+        lock(&self.state).has_reply = false;
         let request = self.build_request();
         let model = request.model.clone();
         self.emit(AgentEvent::ReplyStart { model: model.full_name() });
@@ -551,6 +585,7 @@ impl Inner {
     /// Adds a reply to the conversation.
     fn keep(&self, reply: AssistantMessage) {
         let entry = self.record_message(Message::Assistant(reply.clone()));
+        lock(&self.state).has_reply = true;
         self.emit(AgentEvent::ReplyEnd { entry, message: reply });
         self.emit_usage();
     }
@@ -560,6 +595,14 @@ impl Inner {
         self.record(EntryKind::Spend { source: "discarded reply".into(), usage: reply.usage });
         self.emit(AgentEvent::ReplyDiscarded { reason: reason.into() });
         self.emit_usage();
+    }
+
+    /// What the last run ended with.
+    pub(super) fn last_answer(&self) -> String {
+        if !lock(&self.state).has_reply {
+            return String::new();
+        }
+        types::last_answer(&lock(&self.session).context().messages)
     }
 
     pub(super) fn emit_usage(&self) {
@@ -576,10 +619,11 @@ impl Inner {
         if !self.shared.hooks.has(event) {
             return Ok(Vec::new());
         }
+        let answer = self.last_answer();
         let mut payload = Map::from_iter([("stop_hook_active".to_owned(), is_active.into())]);
         {
             let session = lock(&self.session);
-            payload.insert("last_assistant_message".into(), last_reply(&session).into());
+            payload.insert("last_assistant_message".into(), answer.into());
             if self.kind.is_some() {
                 payload.insert("agent_transcript_path".into(), json!(session.path()));
             }

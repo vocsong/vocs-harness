@@ -5,7 +5,7 @@ mod support;
 use std::{sync::Arc, time::Duration};
 
 use serde_json::json;
-use support::{MockApi, Reply, call, text};
+use support::{MockApi, Reply, call, text, web_search};
 use vocs_harness::{
     config::Settings,
     provider::{
@@ -206,6 +206,32 @@ async fn features_that_a_gateway_rejects_are_switched_off() {
     let mut chat = Chat::new(&api, "opus");
     assert_eq!(chat.turn().await.unwrap().text(), "ok");
     assert_eq!(chat.notices().len(), 1, "{:?}", chat.notices());
+}
+
+#[tokio::test]
+async fn a_container_is_used_as_long_as_it_exists() {
+    let paused = |id: &str, hours| {
+        let [search, found] = web_search("serde");
+        let first = Reply::ending(vec![search], "pause_turn").in_container(id, hours);
+        [first, Reply::new([found, text("done")])]
+    };
+    let gone = "container: Container `c_1` was not found.";
+    let [a, b] = paused("c_1", 1);
+    let [c, d] = paused("c_2", -1);
+    let error = Reply::error(400, "invalid_request_error", gone);
+    let api = MockApi::scripted([a, error, b, Reply::text("more"), c, d]).await;
+    let mut chat = Chat::new(&api, "opus");
+    chat.turn().await.unwrap();
+    assert_eq!(chat.turn().await.unwrap().text(), "done");
+    for prompt in ["go on", "search again"] {
+        chat.request.messages.push(Message::user(prompt));
+        chat.turn().await.unwrap();
+    }
+    chat.turn().await.unwrap();
+    let sent: Vec<_> = api.calls().iter().map(|call| call.body["container"].clone()).collect();
+    // The second one was over before it could be used again.
+    assert_eq!(json!(sent), json!([null, "c_1", null, null, null, null]));
+    assert_eq!(api.problems(), Vec::<String>::new());
 }
 
 #[tokio::test]

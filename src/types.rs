@@ -74,6 +74,27 @@ impl Block {
         }
     }
 
+    fn field(&self, name: &str) -> Option<&str> {
+        let Self::Other(value) = self else { return None };
+        value.get(name)?.as_str()
+    }
+
+    /// The id of a call that the provider runs itself, such as a web search.
+    pub fn server_call(&self) -> Option<&str> {
+        self.field("id").filter(|_| matches!(self.kind(), "server_tool_use" | "mcp_tool_use"))
+    }
+
+    /// The call that this part of a reply has the result of.
+    pub fn answered_call(&self) -> Option<&str> {
+        self.field("tool_use_id")
+    }
+
+    /// The code that this call came from, if the model did not make it directly.
+    pub fn caller(&self) -> Option<&str> {
+        let Self::Other(value) = self else { return None };
+        value.get("caller")?.get("tool_id")?.as_str()
+    }
+
     pub fn is_thinking(&self) -> bool {
         matches!(self.kind(), "thinking" | "redacted_thinking")
     }
@@ -253,6 +274,17 @@ pub struct AssistantMessage {
     /// Why the reply ended early, for a refusal or an error.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// Where the provider ran code for the reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container: Option<Box<Container>>,
+}
+
+/// A place at the provider that keeps the files of code that the model ran there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Container {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
 }
 
 impl AssistantMessage {
@@ -288,6 +320,25 @@ impl AssistantMessage {
             .collect()
     }
 
+    /// Calls that the provider runs itself and that have no result in this reply.
+    pub fn open_server_calls(&self) -> impl Iterator<Item = &str> {
+        let has_result = |id: &str| {
+            let mut results = self.content.iter().filter_map(Block::answered_call);
+            results.any(|answered| answered == id)
+        };
+        self.content.iter().filter_map(Block::server_call).filter(move |id| !has_result(id))
+    }
+
+    /// Whether the provider goes on with this reply when it gets the next request. Nothing but
+    /// tool results may come before that.
+    pub fn goes_on(&self) -> bool {
+        match self.stop_reason {
+            StopReason::PauseTurn => true,
+            StopReason::ToolUse => self.open_server_calls().next().is_some(),
+            _ => false,
+        }
+    }
+
     /// Whether the reply holds nothing worth keeping: no text, tool call or other visible block.
     pub fn is_empty(&self) -> bool {
         self.content.iter().all(|block| match block {
@@ -295,6 +346,35 @@ impl AssistantMessage {
             block => block.is_thinking() || block.kind() == "fallback",
         })
     }
+}
+
+/// The answer at the end of a conversation. If the last reply went on where another one was cut
+/// off or paused, they belong together.
+pub fn last_answer<'a, I>(messages: I) -> String
+where
+    I: IntoIterator<Item = &'a Message, IntoIter: DoubleEndedIterator>,
+{
+    let mut answer: Option<String> = None;
+    for message in messages.into_iter().rev() {
+        let reply = match message {
+            Message::Assistant(reply) => reply,
+            // What the harness says in between only asks for the rest.
+            Message::Note { .. } | Message::Effort { .. } => continue,
+            _ if answer.is_none() => continue,
+            _ => break,
+        };
+        let text = reply.text();
+        answer = Some(match (answer, &reply.stop_reason) {
+            (None, _) => text,
+            (Some(rest), StopReason::MaxTokens | StopReason::ContextExceeded) => text + &rest,
+            (Some(rest), StopReason::PauseTurn) if text.is_empty() || rest.is_empty() => {
+                text + &rest
+            }
+            (Some(rest), StopReason::PauseTurn) => format!("{text}\n\n{rest}"),
+            (Some(rest), _) => return rest,
+        });
+    }
+    answer.unwrap_or_default()
 }
 
 /// Why a reply ended.
