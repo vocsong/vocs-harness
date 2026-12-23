@@ -570,7 +570,8 @@ fn sounds_secret(name: &str) -> bool {
         "SECRET",
         "TOKEN",
     ];
-    const AT_THE_END: &[&str] = &["AUTH", "COOKIE", "DSN", "KEY", "KEYS", "PASS", "PAT", "_PWD"];
+    const AT_THE_END: &[&str] =
+        &["AUTH", "COOKIE", "DSN", "KEY", "KEYS", "PASS", "PAT", "_PWD", "SK"];
     let name = name.to_ascii_uppercase();
     let ends_with = |end: &str| {
         name.strip_suffix(end).is_some_and(|before| {

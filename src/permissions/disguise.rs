@@ -16,6 +16,10 @@ use crate::paths;
 const MAX_FORMS: usize = 64;
 /// More braces than this in one word are left alone.
 const MAX_BRACES: usize = 16;
+/// How deep commands inside of commands are looked at.
+const MAX_DEPTH: usize = 8;
+/// Stands for what a command inside of a word prints. Nobody gives a value to it.
+const UNKNOWN: &str = "${__vh_unknown}";
 
 /// Programs that start the command behind them, and how many words come before it.
 const LAUNCHERS: &[(&str, usize)] = &[
@@ -58,6 +62,22 @@ struct Plain<'a> {
 
 /// All commands of a line in their order, and behind them what else the text could hide.
 pub fn suspects(text: &str) -> Vec<Suspect> {
+    let mut found = suspects_in(text);
+    let mut todo = vec![(text.to_owned(), 0)];
+    while let Some((text, depth)) = todo.pop() {
+        let (folded, inner) = fold(&text);
+        if folded != text || depth > 0 {
+            let more = suspects_in(&folded);
+            found.extend(more.into_iter().map(|suspect| Suspect { is_guess: true, ..suspect }));
+        }
+        if depth < MAX_DEPTH {
+            todo.extend(inner.into_iter().map(|text| (text, depth + 1)));
+        }
+    }
+    found
+}
+
+fn suspects_in(text: &str) -> Vec<Suspect> {
     let Script { commands, opaque } = Script::parse(text);
     let mut values = Values::new();
     commands.iter().for_each(|command| learn(command, &mut values));
@@ -365,6 +385,108 @@ fn sequence(text: &str) -> Option<Vec<String>> {
     Some((from.min(to)..=from.max(to)).take(MAX_FORMS).map(String::from).collect())
 }
 
+/// Puts something unknown in the place of `$(…)`, `<(…)` and `` `…` ``, so that the words around it
+/// stay together, and returns what was in there. `$'…'` becomes a plain text in quotes.
+fn fold(text: &str) -> (String, Vec<String>) {
+    let (mut out, mut inner) = (String::with_capacity(text.len()), Vec::new());
+    let mut rest = text;
+    let mut in_quotes = false;
+    while let Some(c) = rest.chars().next() {
+        let after = &rest[c.len_utf8()..];
+        let mut skip = 0;
+        match (c, after.chars().next()) {
+            ('\\', Some(next)) => skip = next.len_utf8(),
+            ('\'', _) if !in_quotes => skip = after.find('\'').map_or(after.len(), |end| end + 1),
+            ('"', _) => in_quotes = !in_quotes,
+            ('$', Some('"')) if !in_quotes => {
+                rest = after;
+                continue;
+            }
+            ('$', Some('\'')) if !in_quotes => {
+                let end = quoted_length(&after[1..]);
+                let content = &after[1..=end];
+                // An escape such as `\x70` can be any character.
+                if content.contains('\\') {
+                    out.push_str(UNKNOWN);
+                } else {
+                    out.push_str(&format!("'{content}'"));
+                }
+                rest = after.get(end + 2..).unwrap_or_default();
+                continue;
+            }
+            ('$' | '<' | '>', Some('(')) if c == '$' || !in_quotes => {
+                if let Some(end) = bracket_length(&after[1..]) {
+                    inner.push(after[1..=end].to_owned());
+                    out.push_str(UNKNOWN);
+                    rest = &after[end + 2..];
+                    continue;
+                }
+            }
+            ('`', _) => {
+                let mut end = after.char_indices().scan(false, |escaped, (at, c)| {
+                    let ends = c == '`' && !*escaped;
+                    *escaped = c == '\\' && !*escaped;
+                    Some((at, ends))
+                });
+                if let Some((end, _)) = end.find(|(_, ends)| *ends) {
+                    inner.push(after[..end].replace("\\`", "`"));
+                    out.push_str(UNKNOWN);
+                    rest = &after[end + 1..];
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        out.push(c);
+        out.push_str(&after[..skip]);
+        rest = &after[skip..];
+    }
+    (out, inner)
+}
+
+/// How long the text in `$'…'` is, up to its end.
+fn quoted_length(text: &str) -> usize {
+    let mut escaped = false;
+    let end = text.find(|c: char| {
+        let ends = c == '\'' && !escaped;
+        escaped = c == '\\' && !escaped;
+        ends
+    });
+    end.unwrap_or(text.len())
+}
+
+/// How long the text in `(…)` is, up to its end. What is in quotes in there ends nothing.
+fn bracket_length(text: &str) -> Option<usize> {
+    // For every open bracket, whether there are open quotes in it.
+    let mut open = vec![false];
+    let mut chars = text.char_indices();
+    while let Some((at, c)) = chars.next() {
+        let in_quotes = open.last_mut()?;
+        match c {
+            '\\' => {
+                chars.next();
+            }
+            '\'' if !*in_quotes => {
+                chars.find(|(_, c)| *c == '\'')?;
+            }
+            '"' => *in_quotes = !*in_quotes,
+            '$' if *in_quotes && text[at + 1..].starts_with('(') => {
+                chars.next();
+                open.push(false);
+            }
+            '(' if !*in_quotes => open.push(false),
+            ')' if !*in_quotes => {
+                open.pop();
+                if open.is_empty() {
+                    return Some(at);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Everything in a text that could be a command, also in quotes and in structures that the parser
 /// does not know.
 fn pieces(text: &str, values: &Values) -> Vec<Command> {
@@ -612,6 +734,20 @@ mod tests {
                     "env -i A=1 git push",
                     "timeout -k 5 5 git push",
                     "timeout 5 nohup git push",
+                    "git -C $(pwd) push",
+                    "git -C \"$(pwd)\" push -u origin HEAD",
+                    "git --git-dir=$(git rev-parse --git-dir) push",
+                    "git -C `pwd` push",
+                    "git -C ${X:-$(pwd)} push",
+                    "git $(echo push)",
+                    "$(which git) push",
+                    "X=$(git -C $(cd \"a (b\" && pwd) push); echo $X",
+                    "echo \"$(git -C \"$(pwd)\" push)\"",
+                    "cat <(git -C $(pwd) push)",
+                    "git $'push'",
+                    "git $\"push\"",
+                    "git $'\\x70ush'",
+                    "bash -c $'cd a; git push'",
                     "find . -exec git push ;",
                     "echo x | xargs -n 1 git push",
                     "npm exec -- git push",
@@ -666,6 +802,11 @@ mod tests {
                     "git stash push",
                     "$X x",
                     "git pull",
+                    "$(which git) status",
+                    "git log $(git describe)..HEAD",
+                    "git -C $(pwd) pull",
+                    "git commit -m \"$(cat <<'EOF'\nStop the push: it's (too) early\nEOF\n)\"",
+                    "echo $(date) push",
                 ],
             ),
             ("git", &["git status", "git $X x"]),
@@ -728,6 +869,27 @@ mod tests {
         assert_eq!(folders("timeout 5 git -C a -C b status"), [["a", "b"]]);
         assert_eq!(folders("git status"), [Vec::<String>::new()]);
         assert!(folders("ls git").is_empty());
+    }
+
+    #[test]
+    fn folds_what_only_the_shell_knows() {
+        let plain = |text: &str| {
+            let (folded, inner) = fold(text);
+            (folded.replace(UNKNOWN, "?"), inner)
+        };
+        for (text, folded, inner) in [
+            ("a $(b \"$(c ')')\" (d)) e", "a ? e", &["b \"$(c ')')\" (d)"][..]),
+            ("a \"x $(b) y\" '$(c)' \\$(d)", "a \"x ? y\" '$(c)' \\$(d)", &["b"]),
+            ("a `b \\`c\\`` \"`d`\" <(e) >(f)", "a ? \"?\" ? ?", &["b `c`", "d", "e", "f"]),
+            ("a $'b' $'c\\'d' $\"e\" \"$'f'\"", "a 'b' ? \"e\" \"$'f'\"", &[]),
+            ("a $(b", "a $(b", &[]),
+            ("a `b", "a `b", &[]),
+            ("a $'b", "a 'b'", &[]),
+            ("$", "$", &[]),
+        ] {
+            let inner: Vec<String> = inner.iter().map(|text| text.to_string()).collect();
+            assert_eq!(plain(text), (folded.to_owned(), inner), "{text}");
+        }
     }
 
     #[test]
