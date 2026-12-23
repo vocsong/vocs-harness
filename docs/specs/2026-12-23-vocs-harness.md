@@ -32,20 +32,24 @@ native binary called `vh`.
    Permission rules still see `mcp__server__tool`.
 9. **Permissions.** Claude Code's modes (`default`, `acceptEdits`, `plan`, `dontAsk`,
    `bypassPermissions`) and rule syntax (`Bash(npm test:*)`). Deny beats ask beats allow.
-10. **Hooks** use Claude Code's JSON contract, so existing hook scripts work. That covers command hooks for the twelve events that exist here, with `if`, `args`, `async` and `onFailure`. A hook that cannot work here, such as one of the type `http`, is named at the start and never skipped in silence.
+10. **Hooks** use Claude Code's JSON contract, so existing hook scripts work. That covers command
+    hooks for the twelve events that exist here, with `if`, `args`, `async` and `onFailure`. A hook
+    that cannot work here, such as one of the type `http`, is named at the start and never skipped in
+    silence.
 11. **Extensions are child processes** speaking JSON-RPC over stdio, in any language. They can add
     tools and commands, block or change tool calls, and prompt the user.
 12. **Project trust.** Hooks, MCP servers, extensions and allow rules from a project load only after
-    the user trusts that folder.
+    the user trusts that folder. The question lists what the project wants to do, in the interface and
+    in `vh trust`. Without trust, files of a project can only make things stricter.
 13. **Rewind** restores files changed by `write` and `edit`, and moves the conversation. Shell side
     effects are not tracked, and the UI says so.
 14. **TUI** draws inline and keeps the terminal's own scrollback. Finished output is printed once;
     only the live area at the bottom is redrawn.
 15. **Machine interfaces.** `-p` (text, json, stream-json), `rpc` (JSONL, shaped like pi's) and `acp`
     (Agent Client Protocol, for Vocs Code, Zed and others).
-16. **The manual is in the program.** Its pages are written to `~/.vocs-harness/docs`, and the agent knows
-    where they are, so it can answer questions about itself and set itself up. Tests compare the pages
-    with the code: every setting, command, key, option and event has to be described.
+16. **The manual is in the program.** Its pages are written to `~/.vocs-harness/docs`, and the agent
+    knows where they are, so it can answer questions about itself and set itself up. Tests compare the
+    pages with the code: every setting, command, key, option and event has to be described.
 17. **A harmless command is one that is understood.** The check follows `cd` through a line, knows
     what the shell makes of words, and asks when it cannot tell which file or program is meant. What is
     harmless is listed, down to the single option: a forgotten entry costs a question, not a file.
@@ -54,6 +58,15 @@ native binary called `vh`.
     harness reads those settings without git, also those of submodules, and neither it nor a harmless
     command runs git there until the user agrees, for the project or with a rule `Git(folder)` for that
     repository. Instruction files of such a project cannot include files from outside.
+19. **Only Enter answers a question.** Someone may be typing when a question appears, so no letter or
+    digit decides anything, and keys from before the question do not count.
+20. **Command, skill and agent files of Claude Code and pi work as they are.** What such a file sets,
+    its rules, model and effort, applies until the agent is done with that message. Commands in it
+    (`` !`git status` ``) need permission like those of the agent. A field that has no effect here is
+    named and never dropped in silence.
+21. **A file belongs to its user.** A rewind, a write and an edit never overwrite what somebody else
+    changed in the meantime, and an edit keeps the encoding and the typography of what it leaves
+    alone.
 
 ## Behaviour
 
@@ -83,6 +96,12 @@ native binary called `vh`.
 | A22 | The real ACP SDK as a client | It can start, prompt, approve, cancel and resume a session |
 | A23 | The TUI in a real pseudo-terminal | A prompt, a tool approval, streaming and exit all work |
 | A24 | A crash during a tool call | The session resumes with a valid history |
+| A25 | Somebody types while a question appears | Nothing is approved until they press Enter |
+| A26 | A command file with `allowed-tools`, `model` and `` !`command` `` | The command runs first, with permission, and what the file allows ends with that run |
+| A27 | An agent file with `disallowedTools` and `permissionMode: plan` | The subagent has no such tool and changes nothing |
+| A28 | `vh trust` in a project with hooks | It shows them and trusts nothing without a yes |
+| A29 | SIGTERM, SIGHUP or a closed connection | The commands and jobs of the agent end, too |
+| A30 | A settings file with one wrong value | Everything else in it applies, above all its `deny` rules, and the mistake is named |
 
 ## Test seams
 
@@ -99,15 +118,15 @@ native binary called `vh`.
 
 | id | slice | depends on | acceptance |
 | --- | --- | --- | --- |
-| S1 | Types, session tree, paths, settings | none | A24 |
+| S1 | Types, session tree, paths, settings | none | A24, A30 |
 | S2 | Providers, model catalog, retries, mock API | S1 | A14, A15 |
 | S3 | Tools and background jobs | S1 | A2–A5 |
 | S4 | Permissions, hooks, trust, checkpoints | S1 | A8–A13 |
-| S5 | Agent loop, prompt, compaction, resources, subagents | S2–S4 | A1, A6, A7, A16–A18 |
-| S6 | Command line, print, JSON and RPC modes | S5 | A21 |
+| S5 | Agent loop, prompt, compaction, resources, subagents | S2–S4 | A1, A6, A7, A16–A18, A26, A27 |
+| S6 | Command line, print, JSON and RPC modes | S5 | A21, A28, A29 |
 | S7 | ACP | S5 | A22 |
 | S8 | MCP and extensions | S5 | A19, A20 |
-| S9 | Terminal UI | S5 | A23 |
+| S9 | Terminal UI | S5 | A23, A25 |
 | S10 | HTML export, docs, CI | all | docs match behaviour |
 
 - [x] S1
