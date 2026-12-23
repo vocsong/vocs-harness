@@ -6,6 +6,7 @@ use std::{ops::Range, path::Path};
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use similar::{Algorithm, DiffTag, capture_diff_slices};
 use unicode_normalization::UnicodeNormalization;
 
 use super::{
@@ -138,7 +139,7 @@ impl Tool for EditTool {
         let mut message = format!("Edited {}: {}.", args.path, plural(edited.count, "replacement"));
         if edited.loose {
             message.push_str(
-                " Some oldText only matched after ignoring differences in quotes, dashes or spaces.",
+                " Some oldText only matched after ignoring differences in quotes, dashes or spaces. What the edit leaves unchanged kept its own.",
             );
         }
         if stale {
@@ -240,11 +241,72 @@ fn plain(c: char) -> impl Iterator<Item = char> {
     std::iter::once(c).nfkc()
 }
 
+/// In longer pieces, an edit is only compared line by line.
+const MAX_INSIDE: usize = 4_000;
+
+/// The new text of an edit for a place in the file that differs from the old text in typography.
+/// What the edit leaves as it was stays as the file has it. `None` if there is no telling which part
+/// belongs to which.
+fn in_style(found: &str, old: &str, new: &str, ends: impl Fn(&str) -> String) -> Option<String> {
+    let (here, there) = (View::loose(found), View::loose(old));
+    if here.text != there.text {
+        return None;
+    }
+    let at = |offset: usize| there.origin.partition_point(|origin| *origin < offset);
+    // The same part as the file has it.
+    let own = |part: Range<usize>| {
+        let (start, end) = (at(part.start), at(part.end));
+        if start >= end {
+            return "";
+        }
+        let last = here.origin[end - 1];
+        let rest = &found[last..];
+        let length = if rest.starts_with("\r\n") {
+            2
+        } else {
+            rest.chars().next().map_or(0, char::len_utf8)
+        };
+        &found[here.origin[start]..last + length]
+    };
+
+    let mut text = String::with_capacity(new.len());
+    let mut from = 0;
+    let (was, is): (Vec<&str>, Vec<&str>) =
+        (old.split_inclusive('\n').collect(), new.split_inclusive('\n').collect());
+    for op in capture_diff_slices(Algorithm::Myers, &was, &is) {
+        let (tag, was_lines, is_lines) = op.as_tag_tuple();
+        let (before, after) = (was[was_lines].concat(), is[is_lines].concat());
+        let end = from + before.len();
+        match tag {
+            // With the spaces at the end of the last line.
+            DiffTag::Equal if end == old.len() => text.push_str(&found[here.origin[at(from)]..]),
+            DiffTag::Equal => text.push_str(own(from..end)),
+            DiffTag::Replace if before.len().max(after.len()) <= MAX_INSIDE => {
+                let (was, is): (Vec<char>, Vec<char>) =
+                    (before.chars().collect(), after.chars().collect());
+                for op in capture_diff_slices(Algorithm::Myers, &was, &is) {
+                    let (tag, was_chars, is_chars) = op.as_tag_tuple();
+                    let end = from + was[was_chars].iter().map(|c| c.len_utf8()).sum::<usize>();
+                    match tag {
+                        DiffTag::Equal => text.push_str(own(from..end)),
+                        _ => text.push_str(&ends(&is[is_chars].iter().collect::<String>())),
+                    }
+                    from = end;
+                }
+            }
+            _ => text.push_str(&ends(&after)),
+        }
+        from = end;
+    }
+    (View::loose(&text).text == View::loose(new).text).then_some(text)
+}
+
 /// Makes all edits, or none of them.
 pub fn apply(original: &str, edits: &[Edit]) -> Result<Edited, String> {
     let exact = View::exact(original);
     let mut loose_view = None;
-    let mut loose = false;
+    // Which edits only match without typography.
+    let mut loose = vec![false; edits.len()];
     let mut replacements: Vec<(Range<usize>, usize)> = Vec::new();
     for (index, edit) in edits.iter().enumerate() {
         let name = || {
@@ -261,7 +323,7 @@ pub fn apply(original: &str, edits: &[Edit]) -> Result<Edited, String> {
         if found.is_empty() {
             let view = loose_view.get_or_insert_with(|| View::loose(original));
             found = view.find(&View::loose(&old).text);
-            loose |= !found.is_empty();
+            loose[index] = !found.is_empty();
         }
         match found.len() {
             0 => return Err(format!("{} was not found. {}", name(), hint(&exact.text, &old))),
@@ -294,16 +356,23 @@ pub fn apply(original: &str, edits: &[Edit]) -> Result<Edited, String> {
         }
     }
     let windows_lines = original.find('\n').is_some_and(|at| original[..at].ends_with('\r'));
+    let ends = |new: &str| if windows_lines { new.replace('\n', "\r\n") } else { new.to_owned() };
     let mut text = String::with_capacity(original.len());
     let mut done = 0;
     for (range, index) in &replacements {
         text.push_str(&original[done..range.start]);
-        let new = edits[*index].new_text.replace("\r\n", "\n");
-        text.push_str(&if windows_lines { new.replace('\n', "\r\n") } else { new });
+        let Edit { old_text, new_text, .. } = &edits[*index];
+        let new = new_text.replace("\r\n", "\n");
+        let styled = loose[*index]
+            .then(|| {
+                in_style(&original[range.clone()], &old_text.replace("\r\n", "\n"), &new, ends)
+            })
+            .flatten();
+        text.push_str(&styled.unwrap_or_else(|| ends(&new)));
         done = range.end;
     }
     text.push_str(&original[done..]);
-    Ok(Edited { text, count: replacements.len(), loose })
+    Ok(Edited { text, count: replacements.len(), loose: loose.contains(&true) })
 }
 
 fn line_of(text: &str, at: usize) -> usize {
@@ -376,6 +445,42 @@ mod tests {
         assert_eq!(result.text, "bye\nkeep \u{201c}this\u{201d}  \n");
         // An exact match wins over a loose one.
         assert_eq!(edited("'a' \u{2018}a\u{2019}", &[edit("'a'", "b")]), "b \u{2018}a\u{2019}");
+    }
+
+    #[test]
+    fn what_a_loose_edit_leaves_alone_keeps_its_typography() {
+        // Whole lines stay, and so does the unchanged part of a changed line.
+        let original = "# \u{201c}One\u{201d}  \r\nIt\u{2019}s \u{201c}good\u{201d} \u{2014} ok\u{2026}\r\n\r\nlast \u{2018}line\u{2019}  \r\nend\r\n";
+        let old = "# \"One\"\nIt's \"good\" - ok...\n\nlast 'line'";
+        let new = "# \"One\"\nIt's \"great\" - ok...\n\"new\"\n\nlast 'line'";
+        assert_eq!(
+            edited(original, &[edit(old, new)]),
+            "# \u{201c}One\u{201d}  \r\nIt\u{2019}s \u{201c}great\u{201d} \u{2014} ok\u{2026}\r\n\"new\"\r\n\r\nlast \u{2018}line\u{2019}  \r\nend\r\n"
+        );
+        // Also at the start and the end, and where the text gets shorter.
+        let quoted = "a \u{201c}b\u{201d}  c";
+        assert_eq!(edited(quoted, &[edit("\"b\"  c", "\"b\"")]), "a \u{201c}b\u{201d}");
+        assert_eq!(edited(quoted, &[edit("a \"b", "a \"xb")]), "a \u{201c}xb\u{201d}  c");
+        let spaced = "x\u{a0}= 1  \ny";
+        assert_eq!(edited(spaced, &[edit("x = 1", "x = 12")]), "x\u{a0}= 12\ny");
+        // A sign that stands for several others cannot be split, so the new text wins.
+        assert_eq!(edited("wait\u{2026}", &[edit("wait...", "wait..")]), "wait..");
+        let everywhere = Edit { all: true, ..edit("\"a\"", "\"b\"") };
+        let result = apply("\u{201c}a\u{201d}, \u{201c}a\u{201d}", &[everywhere]).unwrap();
+        assert_eq!(
+            (result.text.as_str(), result.count),
+            ("\u{201c}b\u{201d}, \u{201c}b\u{201d}", 2)
+        );
+    }
+
+    #[test]
+    fn a_long_loose_edit_changes_only_its_lines() {
+        let line = |n: usize| format!("line {n}: \u{201c}{}\u{201d}\n", "word ".repeat(12));
+        let original: String = (0..2_000).map(line).collect();
+        let plain = original.replace(['\u{201c}', '\u{201d}'], "\"");
+        let new = plain.replace("line 7:", "LINE 7:").replace("line 1999:", "LINE 1999:");
+        let expected = original.replace("line 7:", "LINE 7:").replace("line 1999:", "LINE 1999:");
+        assert!(edited(&original, &[edit(&plain, &new)]) == expected);
     }
 
     #[test]
