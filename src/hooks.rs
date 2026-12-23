@@ -18,7 +18,7 @@ use serde_json::{Map, Value, json};
 
 use crate::{
     paths,
-    permissions::rules::{Base, Rule, claude_tool},
+    permissions::rules::{Base, Rule, claude_agent, claude_tool},
     proc::{self, Shell},
     util::first_line,
 };
@@ -565,15 +565,6 @@ pub fn suggestions(rules: &[String]) -> Value {
         "behavior": "allow",
         "destination": "localSettings",
     }])
-}
-
-/// What Claude Code calls a built-in type of subagent.
-pub fn claude_agent(kind: &str) -> &str {
-    match kind {
-        "general" => "general-purpose",
-        "explore" => "Explore",
-        other => other,
-    }
 }
 
 /// The input of a tool call as Claude Code's tools would have it, for hook scripts written for it.

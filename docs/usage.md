@@ -42,9 +42,10 @@ You can go on writing. What happens to a message depends on how you send it:
 field. Pressing Esc twice in an empty field goes back to an [earlier prompt](sessions.md#going-back).
 
 When the agent needs an answer, a dialog takes the place of the field, once you have stopped typing.
-The arrow keys, a number or `y` go to a choice, and only **Enter** takes it. Anything else that you
-write is an answer in words: the agent may not do what it wanted, and reads why. So nothing that you
-type approves something by accident. **Esc** says no and stops the agent.
+The arrow keys, a number or `y` go to a choice, and only **Enter** takes it, also if you have put
+`send` on [another key](#keys). Anything else that you write is an answer in words: the agent may not
+do what it wanted, and reads why. So nothing that you type approves something by accident. **Esc** says
+no and stops the agent.
 
 The title of the window shows `●` while the agent works and `?` while it waits for you. If your
 terminal reports that it is not in front, it also rings the bell; `"bell": false` in the

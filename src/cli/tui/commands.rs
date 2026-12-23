@@ -9,7 +9,7 @@ use super::{
     keys::{ACTIONS, Action},
 };
 use crate::{
-    agent::{Agent, Level, When},
+    agent::{Agent, CommandInfo, Level, When},
     cli::export::{self, CAUTION},
     config::{self, Trust},
     paths::{self, PROJECT_DIR},
@@ -72,6 +72,12 @@ pub const BUILT_IN: &[Command] = &[
 
 pub fn find(name: &str) -> Option<&'static Command> {
     BUILT_IN.iter().find(|command| command.name == name || command.aliases.contains(&name))
+}
+
+/// Whether the user can start it. What they made themselves takes the place of a command that is
+/// built in, but a project that they do not trust cannot do that, for example with `/trust`.
+pub fn is_in_reach(command: &CommandInfo) -> bool {
+    command.trusted || find(&command.name).is_none()
 }
 
 /// Splits `/name arguments`. A path like `/usr/bin` is something else.
@@ -282,22 +288,17 @@ impl App {
             }
         }
         text.push_str("\n| Command | What it does |\n|---|---|\n");
-        for command in BUILT_IN {
-            let _ = writeln!(
-                text,
-                "| {} | {} |",
-                plain(&usage(command.name, command.hint)),
-                command.about
-            );
+        let own = self.agent.as_ref().map_or_else(Vec::new, Agent::commands);
+        let own: Vec<CommandInfo> = own.into_iter().filter(is_in_reach).collect();
+        let is_replaced = |name: &str| own.iter().any(|command| command.name == name);
+        for command in BUILT_IN.iter().filter(|command| !is_replaced(command.name)) {
+            let name = usage(command.name, command.hint);
+            let _ = writeln!(text, "| {} | {} |", plain(&name), command.about);
         }
-        if let Some(agent) = &self.agent {
-            for command in agent.commands() {
-                if find(&command.name).is_none() {
-                    let about = first_line(&command.description, 100);
-                    let name = usage(&command.name, &command.hint);
-                    let _ = writeln!(text, "| {} | {} |", plain(&name), plain(&about));
-                }
-            }
+        for command in &own {
+            let about = first_line(&command.description, 100);
+            let name = usage(&command.name, &command.hint);
+            let _ = writeln!(text, "| {} | {} |", plain(&name), plain(&about));
         }
         text.push_str("\n- `@path` mentions a file, and attaches an image\n");
         text.push_str("- `!command` runs a command in your shell. The agent sees it with your next message; with `!!` it does not\n");

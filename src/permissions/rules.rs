@@ -11,6 +11,19 @@ use super::{
 };
 use crate::paths;
 
+/// The built-in types of subagents, and what they are called in Claude Code.
+const AGENTS: &[(&str, &str)] = &[("general", "general-purpose"), ("explore", "Explore")];
+
+/// The name that a type of subagents has here.
+pub fn canonical_agent(name: &str) -> &str {
+    AGENTS.iter().find(|(_, theirs)| *theirs == name).map_or(name, |(ours, _)| ours)
+}
+
+/// The name that it has in Claude Code.
+pub fn claude_agent(name: &str) -> &str {
+    AGENTS.iter().find(|(ours, _)| *ours == name).map_or(name, |(_, theirs)| theirs)
+}
+
 /// Maps the tool names of Claude Code and pi to the names used here.
 pub fn canonical_tool(name: &str) -> String {
     match name.to_ascii_lowercase().as_str() {
@@ -133,9 +146,12 @@ impl Rule {
             }
     }
 
-    /// For tools whose rules name one thing, such as `Agent(explore)`.
-    pub fn matches_name(&self, tool: &str, name: &str) -> bool {
-        self.covers(tool) && self.spec.as_deref().is_none_or(|spec| wildcard(spec, name))
+    /// Whether the rule is about a type of subagents, as in `Agent(explore)`. Both of its names
+    /// count.
+    pub fn matches_agent(&self, tool: &str, kind: &str) -> bool {
+        let names = [canonical_agent(kind), claude_agent(kind)];
+        let fits = |spec: &str| names.iter().any(|name| wildcard(spec, name));
+        self.covers(tool) && self.spec.as_deref().is_none_or(fits)
     }
 
     /// Whether the rule allows this command. Strict: anything unusual does not match.
@@ -428,6 +444,21 @@ mod tests {
             ("Read(//data/**)", "/data/x/y")
         };
         assert!(rule(text).matches_path("read", Path::new(path)));
+    }
+
+    #[test]
+    fn both_names_of_an_agent_type_count() {
+        for (text, kind, fits) in [
+            ("Agent(explore)", "Explore", true),
+            ("Agent(Explore)", "explore", true),
+            ("Task(general-purpose)", "general", true),
+            ("Agent(Exp*)", "explore", true),
+            ("Agent", "tester", true),
+            ("Agent(explore)", "general", false),
+            ("Agent(tester)", "Tester", false),
+        ] {
+            assert_eq!(rule(text).matches_agent("agent", kind), fits, "{text}: {kind}");
+        }
     }
 
     #[test]

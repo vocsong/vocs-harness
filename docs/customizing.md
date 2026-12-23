@@ -90,7 +90,8 @@ be simpler. In particular: $ARGUMENTS
 ```
 
 `/review error handling` sends it. A file in a subfolder, such as `commands/db/migrate.md`, becomes
-`/db:migrate`.
+`/db:migrate`. A command or a skill of yours with the name of a [built-in one](usage.md#slash-commands) takes
+its place. In a project, that needs [trust](permissions.md#trust).
 
 What follows applies to commands and skills alike.
 

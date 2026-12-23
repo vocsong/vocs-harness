@@ -628,24 +628,23 @@ impl App {
     }
 
     fn read_commands(&mut self) {
-        let built_in = commands::BUILT_IN.iter().map(|command| complete::Command {
+        let own = self.agent.as_ref().map_or_else(Vec::new, Agent::commands);
+        let own: Vec<_> = own.into_iter().filter(commands::is_in_reach).collect();
+        let is_replaced = |name: &str| own.iter().any(|command| command.name == name);
+        let built_in = commands::BUILT_IN.iter().filter(|command| !is_replaced(command.name));
+        let built_in = built_in.map(|command| complete::Command {
             name: command.name.into(),
             aliases: command.aliases,
             hint: command.hint.into(),
             about: command.about.into(),
         });
         self.commands = built_in.collect();
-        let Some(agent) = &self.agent else { return };
-        for command in agent.commands() {
-            if commands::find(&command.name).is_none() {
-                self.commands.push(complete::Command {
-                    name: command.name,
-                    aliases: &[],
-                    hint: command.hint,
-                    about: command.description,
-                });
-            }
-        }
+        self.commands.extend(own.into_iter().map(|command| complete::Command {
+            name: command.name,
+            aliases: &[],
+            hint: command.hint,
+            about: command.description,
+        }));
     }
 
     /// Prints everything again.
@@ -679,6 +678,13 @@ impl App {
         self.answering.is_some()
     }
 
+    /// Whether nobody can have read the question yet. The next key could still be the one that
+    /// sends what is in the field.
+    fn is_early(&self) -> bool {
+        let seen = if self.editor.is_empty() { SEEN } else { PAUSE };
+        self.answering.is_some_and(|since| since.elapsed() < seen)
+    }
+
     fn key(&mut self, key: &KeyEvent) {
         let action = self.stage.keys.action(key);
         match action {
@@ -698,10 +704,12 @@ impl App {
             return self.menu_key(key, action);
         }
         if self.answers() {
-            // The next key could still be the one that sends what is in the field.
-            let seen = if self.editor.is_empty() { SEEN } else { PAUSE };
-            let is_early = self.answering.is_some_and(|since| since.elapsed() < seen);
-            if is_early && !matches!(action, Some(Action::Stop | Action::Cancel)) {
+            if self.is_early() && !matches!(action, Some(Action::Stop | Action::Cancel)) {
+                // Whoever goes on typing means the field, so the question waits for the next pause.
+                if action.is_none() && typed(key).is_some() {
+                    self.answering = None;
+                    self.field_key(key, None);
+                }
                 return;
             }
             if let Some(dialog) = self.dialogs.pop_front() {
@@ -807,7 +815,10 @@ impl App {
             return menu.insert(text);
         }
         if self.answers() {
-            return self.dialogs[0].menu.insert(text);
+            if !self.is_early() {
+                return self.dialogs[0].menu.insert(text);
+            }
+            self.answering = None;
         }
         self.typed = Some(Instant::now());
         // Files that are dropped on a terminal arrive like this.
@@ -895,11 +906,18 @@ impl App {
             return self.shell(&agent, command.trim_start_matches('!').trim(), private);
         }
         if let Some((name, arguments)) = commands::split(text) {
-            if let Some(command) = commands::find(name) {
-                return self.command(&agent, command, arguments);
-            }
-            if let Some(command) = agent.commands().iter().find(|command| command.name == name) {
+            let own = agent.command(name);
+            if let Some(command) = own.as_ref().filter(|command| commands::is_in_reach(command)) {
                 return self.expand(&agent, command.kind, written, when);
+            }
+            if let Some(command) = commands::find(name) {
+                if own.is_some() {
+                    let text = format!(
+                        "This project has a /{name} of its own. It takes the place of this one once you trust the project: /trust"
+                    );
+                    self.note(Level::Info, text);
+                }
+                return self.command(&agent, command, arguments);
             }
             self.note(Level::Warning, format!("There is no command /{name}. /help shows them."));
             self.editor.put_back(&written.text, written.images);

@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use crossterm::event::KeyEvent;
+use crossterm::event::{KeyCode, KeyEvent};
 
 use super::{
     editor::Editor,
@@ -201,6 +201,9 @@ impl Menu {
     }
 
     pub fn key(&mut self, event: &KeyEvent, action: Option<Action>) -> Reply {
+        // Enter answers, whatever it does in the field for prompts.
+        let is_enter = event.code == KeyCode::Enter && event.modifiers.is_empty();
+        let action = if is_enter { Some(Action::Send) } else { action };
         let Some(action) = action else {
             if let Some(c) = typed(event) {
                 self.type_in(c);
@@ -275,12 +278,10 @@ impl Menu {
         match self.named(&typed) {
             Some(choice) => {
                 self.at = choice;
-                if self.writes() {
-                    return;
-                }
-                match self.ticked {
-                    Some(_) => self.tick(),
-                    None => self.typed = typed,
+                if self.ticked.is_some() && !self.writes() {
+                    self.tick();
+                } else {
+                    self.typed = typed;
                 }
             }
             None if self.field().is_some() => self.insert(&typed),
@@ -299,7 +300,12 @@ impl Menu {
 
     /// Takes typed or pasted text. This never chooses anything by itself.
     pub fn insert(&mut self, text: &str) {
-        let typed = std::mem::take(&mut self.typed);
+        let mut typed = std::mem::take(&mut self.typed);
+        // `4 spaces` is an answer in words, although the 4 went to the choice with the field at
+        // first. With `4use spaces`, somebody has chosen it and then written.
+        if self.writes() && text.starts_with(char::is_alphabetic) {
+            typed.clear();
+        }
         if !self.writes() {
             if let Some(filter) = &mut self.filter {
                 filter.insert(text.lines().next().unwrap_or_default());
@@ -322,6 +328,18 @@ impl Menu {
         self.width = width.saturating_sub(5);
         let mut cursor = None;
         let mut lines = self.title.wrap(width, &Line::default());
+        let mut note = Vec::new();
+        if !self.note.is_empty() {
+            note.push(Line::default());
+            note.extend(self.note.wrap(width, &Line::default()));
+        }
+        let mut hint = Vec::new();
+        if !self.hint.is_empty() {
+            hint.push(Line::default());
+            let lines = self.hint.lines().map(|line| Line::new(line, DIM));
+            hint.extend(lines.flat_map(|line| line.wrap(width, &Line::default())));
+        }
+        let body = self.body.as_ref().map_or_else(Vec::new, |body| body(width));
         let mut end = Vec::new();
         if let Some(filter) = &self.filter {
             let (field, (_, column)) = filter.view(width.saturating_sub(2), 1, 0);
@@ -335,21 +353,22 @@ impl Menu {
             let room = height.saturating_sub(lines.len() + 3).clamp(3, ROWS);
             end.extend(self.list(width, room));
         } else {
-            self.numbered(width, &mut end, &mut cursor);
+            self.numbered(width, usize::MAX, &mut end, &mut cursor);
+            // What it is about has to stay in sight. If there is little room, only the choice that
+            // the cursor is at is there in full.
+            let about = if body.is_empty() { 0 } else { body.len().min(3) + 2 };
+            let around = lines.len() + about + note.len() + 1 + hint.len();
+            if around + end.len() > height {
+                let others = self.choices.len().saturating_sub(1);
+                let room = height.saturating_sub(around + others).max(2);
+                end.clear();
+                self.numbered(width, room, &mut end, &mut cursor);
+            }
         }
-        if !self.hint.is_empty() {
-            end.push(Line::default());
-            let lines = self.hint.lines().map(|line| Line::new(line, DIM));
-            end.extend(lines.flat_map(|line| line.wrap(width, &Line::default())));
-        }
-        let mut note = Vec::new();
-        if !self.note.is_empty() {
-            note.push(Line::default());
-            note.extend(self.note.wrap(width, &Line::default()));
-        }
+        end.extend(hint);
 
-        if let Some(body) = &self.body {
-            let all = body(width);
+        if self.body.is_some() {
+            let all = body;
             if !all.is_empty() {
                 lines.push(Line::default());
             }
@@ -414,8 +433,15 @@ impl Menu {
         lines
     }
 
-    /// The few choices of a question, each in full.
-    fn numbered(&self, width: usize, lines: &mut Vec<Line>, cursor: &mut Option<(usize, usize)>) {
+    /// The few choices of a question. The current one gets up to `room` lines, and all others as well
+    /// if there is no limit, or else one line each.
+    fn numbered(
+        &self,
+        width: usize,
+        room: usize,
+        lines: &mut Vec<Line>,
+        cursor: &mut Option<(usize, usize)>,
+    ) {
         let indent = Line::from("     ");
         let field = |lines: &mut Vec<Line>, cursor: &mut Option<(usize, usize)>, current: bool| {
             let (rows, (row, column)) = self.text.view(width.saturating_sub(5), 6, 0);
@@ -441,18 +467,30 @@ impl Menu {
         for (place, choice) in self.choices.iter().enumerate() {
             let is_current = place == self.at;
             let style = if is_current { ACCENT } else { PLAIN };
+            let is_short = room < usize::MAX && !is_current;
             let mut line = Line::new(if is_current { "› " } else { "  " }, ACCENT.bold());
             line.push(format!("{}. ", place + 1), style);
             if let Some(ticked) = self.ticked.as_ref().filter(|_| !choice.takes_text) {
                 line.push(if ticked.contains(&place) { "[x] " } else { "[ ] " }, style);
             }
-            line.push(tidy(&choice.label), style);
-            lines.extend(line.wrap(width, &indent));
+            let label = tidy(&choice.label);
+            if is_short {
+                line.push(label.replace('\n', " "), style);
+                lines.push(line.cut(width));
+                continue;
+            }
+            line.push(label, style);
+            let mut rows = line.wrap(width, &indent);
             if !choice.detail.is_empty() {
                 let mut detail = indent.clone();
                 detail.push(tidy(&choice.detail).replace('\n', " "), DIM);
-                lines.extend(detail.wrap(width, &indent));
+                rows.extend(detail.wrap(width, &indent));
             }
+            if rows.len() > room {
+                rows.truncate(room - 1);
+                rows.push(Line::new("     …", DIM));
+            }
+            lines.extend(rows);
             if choice.takes_text && (is_current || !self.text.is_empty()) {
                 field(lines, cursor, is_current);
             }
@@ -523,6 +561,10 @@ mod tests {
         let mut menu = approval();
         menu.press(KeyCode::Up);
         assert_eq!(menu.press(KeyCode::Enter), Reply::Chosen(vec![2], String::new()));
+        // Also if the user has put something else on it for their prompts.
+        let enter = KeyEvent::from(KeyCode::Enter);
+        let reply = approval().key(&enter, Some(Action::NewLine));
+        assert_eq!(reply, Reply::Chosen(vec![0], String::new()));
         // A number goes to its choice.
         let mut menu = approval();
         menu.write("2");
@@ -560,8 +602,11 @@ mod tests {
         for typed in ["n", "No", "3"] {
             assert_eq!(chosen(typed), Reply::Chosen(vec![2], String::new()), "{typed:?}");
         }
-        // The number of the field is not a part of the text.
+        // The number of the field is not a part of the text, unless it reads like one.
         assert_eq!(chosen("3use yarn"), Reply::Chosen(vec![2], "use yarn".into()));
+        for text in ["3 spaces", "33", "3. of them", "3%"] {
+            assert_eq!(chosen(text), Reply::Chosen(vec![2], text.into()));
+        }
         // What was typed before another key is over.
         let mut menu = approval().confirms();
         menu.write("y");

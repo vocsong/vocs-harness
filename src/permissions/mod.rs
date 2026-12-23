@@ -835,7 +835,7 @@ impl Engine {
                             || hints.changes.iter().any(|path| about("edit", path))))
             }
             Access::Fetch { host } => rule.matches_domain(tool, host),
-            Access::Agent { kind } => rule.matches_name(tool, kind),
+            Access::Agent { kind } => rule.matches_agent(tool, kind),
             Access::None | Access::External { .. } => rule.matches_tool(tool),
         }
     }

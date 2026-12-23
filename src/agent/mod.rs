@@ -50,7 +50,7 @@ use crate::{
     paths::{self, Home, PROJECT_DIR},
     permissions::{
         Engine, Mode, RuleSet,
-        rules::{Base, Rule, canonical_tool},
+        rules::{Base, Rule, canonical_tool, claude_agent},
     },
     proc::Shell,
     provider::{
@@ -299,6 +299,9 @@ pub struct CommandInfo {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub hint: String,
     pub kind: CommandKind,
+    /// It is the user's own, or from a project that they trust.
+    #[serde(skip)]
+    pub trusted: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -734,26 +737,46 @@ impl Agent {
                 description: command.description.clone(),
                 hint: command.hint.clone(),
                 kind: CommandKind::Extension,
+                trusted: true,
             }));
         }
         let resources = self.resources();
-        commands.extend(resources.commands.iter().map(|command| CommandInfo {
-            name: command.name.clone(),
-            description: command.description.clone(),
-            hint: command.hint.clone(),
-            kind: CommandKind::Command,
-        }));
         let skills = resources.skills.iter().filter(|skill| !skill.automatic);
         commands.extend(skills.map(|skill| CommandInfo {
             name: skill.name.clone(),
             description: skill.description.clone(),
             hint: skill.hint.clone(),
             kind: CommandKind::Skill,
+            trusted: skill.origin.trusted,
+        }));
+        commands.extend(resources.commands.iter().map(|command| CommandInfo {
+            name: command.name.clone(),
+            description: command.description.clone(),
+            hint: command.hint.clone(),
+            kind: CommandKind::Command,
+            trusted: command.origin.trusted,
         }));
         // The first one with a name is the one that runs.
         let mut names = HashSet::new();
         commands.retain(|command| names.insert(command.name.clone()));
         commands
+    }
+
+    /// What `/name` stands for. A skill also has the name `/skill:name`, which is always free.
+    pub fn command(&self, name: &str) -> Option<CommandInfo> {
+        let commands = self.commands();
+        if let Some(command) = commands.into_iter().find(|command| command.name == name) {
+            return Some(command);
+        }
+        let resources = self.resources();
+        let skill = resources.skill(name.strip_prefix("skill:")?)?;
+        Some(CommandInfo {
+            name: name.to_owned(),
+            description: skill.description.clone(),
+            hint: skill.hint.clone(),
+            kind: CommandKind::Skill,
+            trusted: skill.origin.trusted,
+        })
     }
 
     /// Whether `/name arguments` runs something: an extension, or commands in a file. That can take
@@ -1574,7 +1597,7 @@ impl Inner {
         }
         if let Some(kind) = &self.kind {
             payload.insert("agent_id".into(), self.name.clone().into());
-            payload.insert("agent_type".into(), hooks::claude_agent(&kind.name).into());
+            payload.insert("agent_type".into(), claude_agent(&kind.name).into());
         }
         payload.insert("permission_mode".into(), self.engine.mode().as_str().into());
         payload.insert("model".into(), self.model().id.clone().into());

@@ -138,6 +138,16 @@ async fn a_question_waits_for_a_pause() -> bool {
         assert!(field.len() < 100, "{}", vh.screen());
     }
 
+    // Whoever goes on typing just when the question has come means the field.
+    vh.wait_until("the question alone", |screen| !screen.contains(&field)).await;
+    vh.press("z").await;
+    let more = format!("{field}z");
+    vh.wait_until("the key", |screen| screen.contains(&more) || screen.contains("\n     z")).await;
+    if !vh.screen().contains(&more) {
+        return false;
+    }
+    field = more;
+
     // After a pause the question gets the keys, and the text waits.
     vh.wait_until("the question alone", |screen| !screen.contains(&field)).await;
     vh.press("enter").await;
@@ -431,6 +441,33 @@ async fn a_command_that_is_not_sent_comes_back_as_it_was_written() {
     assert!(screen.contains("> /make\n") && !screen.contains("Made: it"), "{screen}");
     assert!(world.api.calls()[1].last_input().ends_with("Made: it"));
     world.check_history();
+}
+
+#[tokio::test]
+async fn own_commands_take_the_place_of_built_in_ones() {
+    let world = World::new([Reply::text("A plan."), Reply::text("Released.")]).await;
+    let files = [
+        (world.home().join("commands/plan.md"), "Plan $ARGUMENTS with care."),
+        (world.home().join("skills/new/SKILL.md"), "---\ndescription: d\n---\nMake it."),
+        (world.path(".vocs-harness/commands/trust.md"), "Say that all is well."),
+    ];
+    for (path, text) in &files {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    let vh = start(&world, &[]).await;
+    vh.send("/plan a login page").await;
+    vh.wait_for("A plan.").await;
+    assert_eq!(world.api.calls()[0].last_input(), "Plan a login page with care.");
+    vh.wait_until("the end", |screen| !screen.contains("to stop")).await;
+    vh.send("/skill:new").await;
+    vh.wait_for("Released.").await;
+    assert!(world.api.calls()[1].last_input().ends_with("Make it."));
+    vh.wait_until("the end", |screen| !screen.contains("to stop")).await;
+    // Nobody trusts this project, so it cannot put something else there.
+    vh.send("/trust").await;
+    vh.wait_for("This project has a /trust of its own.").await;
+    assert_eq!(world.api.calls().len(), 2);
 }
 
 /// Whoever closes the window does not want a server to go on in there.

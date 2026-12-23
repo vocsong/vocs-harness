@@ -73,7 +73,8 @@ pub fn session_choices(sessions: &[Summary]) -> Vec<Choice> {
 pub fn trust_menu(folder: &str, risks: &[String], choices: Vec<Choice>) -> Menu {
     let risks: Vec<String> = risks.iter().map(|risk| reveal(risk)).collect();
     let title = format!("Do you trust the settings of this project? ({})", tidy(folder));
-    Menu::new(title, choices).body(Box::new(move |width| {
+    let menu = Menu::new(title, choices).hint("enter to choose · esc to leave it open");
+    menu.body(Box::new(move |width| {
         let mut lines = Line::from(
             "It comes with settings that take effect only if you trust it. This project:",
         )

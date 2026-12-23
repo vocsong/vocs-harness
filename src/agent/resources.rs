@@ -17,7 +17,7 @@ use crate::{
     paths::{self, Home, PROJECT_DIR},
     permissions::{
         Mode,
-        rules::{Base, path_globs, slashes, split_rules},
+        rules::{Base, canonical_agent, path_globs, slashes, split_rules},
     },
     read,
     types::Effort,
@@ -386,8 +386,9 @@ impl Resources {
                 ));
                 continue;
             };
+            // One for `Explore` takes the place of the built-in type, as in Claude Code.
             let mut kind = AgentKind {
-                name: name.to_owned(),
+                name: canonical_agent(name).to_owned(),
                 description: description.to_owned(),
                 prompt: body.trim().to_owned(),
                 ..AgentKind::default()
@@ -406,12 +407,7 @@ impl Resources {
     }
 
     pub fn agent(&self, name: &str) -> Option<&AgentKind> {
-        // Claude Code's names for the built-in types.
-        let name = match name {
-            "general-purpose" => "general",
-            "Explore" => "explore",
-            name => name,
-        };
+        let name = canonical_agent(name);
         self.agents.iter().find(|agent| agent.name == name)
     }
 
@@ -517,12 +513,20 @@ impl Resources {
         text.map_err(|error| format!("Cannot read {}: {error}", paths::tilde(path)))
     }
 
+    /// A skill that the user can start.
+    pub fn skill(&self, name: &str) -> Option<&Skill> {
+        self.skills.iter().find(|skill| skill.name == name && !skill.automatic)
+    }
+
+    /// Of a skill and a command with the same name, it is the skill, as in Claude Code.
     fn find(&self, name: &str) -> Option<(&Path, Origin, Option<&Skill>)> {
+        if let Some(skill) = self.skill(name) {
+            return Some((&skill.path, skill.origin, Some(skill)));
+        }
         if let Some(command) = self.commands.iter().find(|command| command.name == name) {
             return Some((&command.path, command.origin, None));
         }
-        let name = name.strip_prefix("skill:").unwrap_or(name);
-        let skill = self.skills.iter().find(|skill| skill.name == name && !skill.automatic)?;
+        let skill = self.skill(name.strip_prefix("skill:")?)?;
         Some((&skill.path, skill.origin, Some(skill)))
     }
 
@@ -997,6 +1001,23 @@ mod tests {
         let caveat = draft.caveat.unwrap();
         assert!(caveat.contains("hooks") && caveat.contains("vh trust"), "{caveat}");
         assert!(caveat.contains("it keeps your model"), "{caveat}");
+    }
+
+    #[test]
+    fn an_own_type_can_replace_a_built_in_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home(dir.path().join("home"));
+        write(
+            &home.0,
+            "agents/x.md",
+            "---\nname: Explore\ndescription: Mine\nmodel: haiku\n---\nx",
+        );
+        let resources = Resources::load(&home, dir.path(), Sources::default());
+        assert_eq!(resources.agents.len(), 2);
+        for name in ["Explore", "explore"] {
+            let kind = resources.agent(name).unwrap();
+            assert_eq!((kind.description.as_str(), kind.model.as_deref()), ("Mine", Some("haiku")));
+        }
     }
 
     #[test]

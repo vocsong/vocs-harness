@@ -19,6 +19,7 @@ use crate::{
     paths::{self, PROJECT_DIR},
     permissions::Mode,
     tools::{preview, text_arg},
+    util::first_line,
 };
 
 /// A question of the agent, with the place for the answer.
@@ -101,7 +102,9 @@ fn approval(request: &ApprovalRequest, cwd: &Path) -> Menu {
         let words: Vec<String> = suggestions.iter().map(|rule| in_words(rule, command)).collect();
         let words = reveal(&words.join(" and "));
         choices.push(Choice::new(format!("Yes, and allow {words} in this session"), ""));
-        let rules = format!("adds {} to {PROJECT_DIR}/settings.local.json", suggestions.join(", "));
+        // The rule for a script would have all of it once more.
+        let rules: Vec<String> = suggestions.iter().map(|rule| first_line(rule, 100)).collect();
+        let rules = format!("adds {} to {PROJECT_DIR}/settings.local.json", rules.join(", "));
         choices.push(Choice::new(
             format!("Yes, and always allow {words} in this project"),
             reveal(&rules),
@@ -381,6 +384,32 @@ mod tests {
     fn approve(request: ApprovalRequest, cwd: &Path) -> (Dialog, oneshot::Receiver<Approval>) {
         let (sender, answer) = oneshot::channel();
         (Dialog::new(Ask::Approval(request, sender), cwd, false), answer)
+    }
+
+    /// Nobody can agree to something that is not on the screen.
+    #[test]
+    fn a_long_script_leaves_room_for_the_question() {
+        let script: Vec<String> = (1..=60).map(|line| format!("echo line {line} of it")).collect();
+        let script = script.join("\n");
+        let rule = format!("Bash({script})");
+        let input = json!({"command": script});
+        let asked = || request("bash", input.clone(), "is too complex to check", &[&rule]);
+        for (width, height) in [(80, 23), (40, 20), (120, 39)] {
+            for (at, choice) in ["", "2", "3", "4"].into_iter().enumerate() {
+                let (dialog, _answer) = approve(asked(), Path::new("/p"));
+                let dialog = dialog.write(choice).unwrap();
+                let mut menu = dialog.menu;
+                let lines: Vec<String> =
+                    menu.view(width, height).0.iter().map(Line::text).collect();
+                let screen = lines.join("\n");
+                assert!(lines.len() <= height, "{width}x{height}: {}\n{screen}", lines.len());
+                let current = format!("› {}. ", at + 1);
+                for text in ["Run this command?", "echo line 1 of it", "1. Yes", "4. No", &current]
+                {
+                    assert!(screen.contains(text), "{width}x{height}, no {text}:\n{screen}");
+                }
+            }
+        }
     }
 
     #[test]
