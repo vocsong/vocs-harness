@@ -37,6 +37,7 @@ use self::resources::{AgentKind, Resources, Sources};
 use crate::{
     checkpoints::{self, Change, Files},
     config::{self, Loaded, Settings},
+    docs,
     extensions::{self, Extensions, Place},
     hooks::{self, Event, Hooks, Occasion},
     mcp::{Host, McpTool, OnProblem, Servers},
@@ -352,7 +353,7 @@ impl Agent {
         let resources = Resources::load(&options.home, &cwd, sources);
         warnings.extend(resources.warnings.iter().cloned());
         engine.add_readable(&options.home.join("logs"));
-        engine.add_readable(&options.home.join("docs"));
+        engine.add_readable(&docs::folder(&options.home));
         for skill in &resources.skills {
             engine.add_readable(skill.path.parent().unwrap_or(&skill.path));
         }
@@ -437,7 +438,11 @@ impl Agent {
         agent.inner.shared.extensions.attach(agent.downgrade());
         tokio::task::spawn_blocking({
             let home = agent.inner.shared.home.clone();
-            move || clean_up(&home)
+            move || {
+                // Without the manual, the agent only knows less about the harness.
+                let _ = docs::install(&home);
+                clean_up(&home);
+            }
         });
         Ok(agent)
     }

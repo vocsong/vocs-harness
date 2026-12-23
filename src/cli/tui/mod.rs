@@ -19,6 +19,9 @@ mod terminal;
 pub(super) mod text;
 mod tree;
 
+#[cfg(test)]
+pub(crate) use self::{commands::BUILT_IN, keys::ACTIONS};
+
 use std::io::{self, Stdout};
 
 use tokio::sync::mpsc;
@@ -149,7 +152,7 @@ async fn trust(
     Ok(Some(()))
 }
 
-pub async fn run(args: &StartArgs) -> anyhow::Result<u8> {
+pub(super) async fn run(args: &StartArgs) -> anyhow::Result<u8> {
     let home = Home::from_env();
     let mut run = args.run.clone();
     let cwd = super::setup::working_dir(&run)?;

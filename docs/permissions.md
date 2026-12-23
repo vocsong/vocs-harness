@@ -1,0 +1,158 @@
+# Permissions
+
+The agent reads your project freely and asks before it changes a file, runs a command that could
+change something, or fetches from the internet. You decide with modes and rules how often it has to
+ask.
+
+> [!WARNING]
+> This is not a sandbox. A command that you allow runs with all your rights, and so do hooks, MCP
+> servers and extensions. For work that you would not trust on your own machine, use a container or a
+> virtual machine.
+
+## Modes
+
+Shift+Tab goes to the next one. `/mode`, `--permission-mode` and the
+[setting](settings.md) `permissionMode` choose one.
+
+| Mode | |
+| --- | --- |
+| `default` | asks before it changes files or runs other commands than harmless ones |
+| `acceptEdits` | edits files in the working folder without asking. Commands still ask |
+| `plan` | changes nothing: reading, harmless commands and subagents only. The agent presents a plan, and you choose the mode in which it goes on |
+| `dontAsk` | never asks, and refuses what would need approval. For scripts |
+| `bypassPermissions` | never asks, and runs everything that no rule forbids. `--yolo` is short for it |
+
+Shift+Tab only leads to `bypassPermissions` in a session that was started with it. A session that you
+resume never comes back in `dontAsk` or `bypassPermissions` by itself.
+
+`deny` and `ask` rules hold in every mode.
+
+## Being asked
+
+| Answer | |
+| --- | --- |
+| Yes | this call, once |
+| Yes, and allow … in this session | adds the rule that is shown, until the session ends |
+| Yes, and always allow … in this project | saves the rule for this project |
+| No, and tell the agent what to do instead | the agent hears that you declined, and goes on with what you write. If you write nothing or press Esc, it stops |
+
+Rules for the project go into `.vocs-harness/settings.local.json`.
+
+## Rules
+
+```json
+{
+  "permissions": {
+    "allow": ["Bash(npm test:*)", "Bash(cargo build:*)", "WebFetch(domain:docs.rs)", "mcp__github__get_*"],
+    "ask": ["Bash(git push:*)"],
+    "deny": ["Read(.env)", "Read(~/.aws/**)", "Edit(migrations/**)"]
+  }
+}
+```
+
+A rule is the name of a tool, and in parentheses what it is about. `deny` beats `ask`, and `ask` beats
+`allow`, wherever the rules come from. They have the syntax of Claude Code, whose tool names work
+here, too.
+
+### Commands
+
+`Bash(npm test:*)` and `Bash(npm test *)` cover `npm test` with any arguments. A `*` elsewhere stands
+for any text. Without a `*`, the command has to be exactly that. `Bash` alone means every command.
+
+- In `npm test && rm -rf build`, each command needs to be allowed.
+- `deny` and `ask` rules also look behind wrappers such as `sudo` and `timeout`, into quotes and into
+  `$(…)`. An `allow` rule never does: a command that is too complex to check asks.
+- On Windows, commands run in Git Bash. If there is none, they run in PowerShell; then nothing is
+  taken for harmless, and only rules for the exact command or for all of `Bash` allow something.
+
+### Files
+
+`Read(…)` covers every tool that reads files, and `Edit(…)` every tool that changes them.
+
+| Pattern | Means |
+| --- | --- |
+| `.env` | files and folders with this name, at any depth |
+| `src/**`, `./src` | in the working folder. A folder covers what is in it |
+| `/src/**` | from the root of the project. In your own settings: from `~/.vocs-harness` |
+| `~/notes/**` | in your home folder |
+| `//etc/hosts`, `C:/data/**` | an absolute path |
+
+`deny` and `ask` rules for files also apply to files that a command names: with `Read(.env)` denied,
+`cat .env`, `cat < .env`, `cp .en* x` and `git show HEAD:.env` are refused. This is a best effort. A
+script, or `grep -r` over a whole folder, can still read the file.
+
+### Everything else
+
+| Rule | Covers |
+| --- | --- |
+| `WebFetch(domain:docs.rs)`, `WebFetch(domain:*.example.com)` | pages of a host |
+| `mcp__github`, `mcp__github__get_*`, `mcp__github__create_issue` | the tools of an [MCP server](mcp.md) |
+| `Agent(explore)` | a type of [subagent](customizing.md#subagents) |
+| `my_tool` | a tool of an [extension](extensions.md) |
+
+## What needs no approval
+
+**Reading** in the working folder and in folders that you added with `--add-dir` or
+`additionalDirectories`. Elsewhere, reading asks.
+
+**Harmless commands**, if they stay in those folders:
+
+- `ls`, `cat`, `head`, `tail`, `wc`, `grep`, `diff`, `jq`, `cut`, `tr`, `stat`, `du`, `echo`, `pwd` and
+  others that can only print,
+- `rg`, `fd`, `find`, `sort`, `tree`, `date`, `file`, `sed -n '1,20p'` and others, as long as they get
+  no option that writes or runs something,
+- `git status`, `log`, `diff`, `show`, `blame`, `grep`, `ls-files` and others that only read,
+- `--version` of common tools.
+
+A command asks although it looks harmless if its words are only known when it runs (`cat $FILE`), if
+it sets a variable that could change which program runs, or if its structure is too complex to check.
+
+**Git** can be told to run programs by the settings of a repository. If a repository does that, git
+asks there even for `git status`, until you [trust](#trust) the project or allow that exact command.
+
+## Protected files
+
+Some files decide what programs do later. Changing them always asks, also with `acceptEdits` and with
+an `Edit` rule that covers them:
+
+- settings of agents and editors: `.vocs-harness`, `.claude`, `.claude.json`, `.mcp.json`, `.pi`,
+  `.codex`, `.cursor`, `.vscode`, `.idea`, `.devcontainer`
+- git: `.git`, `.gitconfig`, `.gitmodules`, `.husky`, lefthook and pre-commit files
+- the start files of shells, `.envrc`, `.ssh`
+- settings that let package managers and build tools run something: `.npmrc`, `.yarnrc.yml`,
+  `.pnpmfile.cjs`, `bunfig.toml`, `.cargo`, `.mvn`, `.bazelrc` and others
+
+## Trust
+
+A project can bring settings that run programs on your machine. They stay off until you trust the
+project:
+
+- hooks, MCP servers and extensions
+- `allow` rules, more folders, another mode, model, shell, provider or environment
+- git settings of the repository that name programs or lead to other computers
+
+`vh` asks when a project has something like that, and shows what it is. You can also decide with:
+
+```sh
+vh trust              # this folder and everything in it
+vh trust --revoke
+vh trust --list
+vh --trust            # just this once
+```
+
+An untrusted project can make things stricter, with `deny` and `ask` rules, but never looser. Its
+instructions, skills, commands and agent types are text for the model and load anyway.
+
+Trust in a repository does not extend to the git settings of another repository inside it.
+
+## For the careful
+
+- `deny` rules for commands stop the obvious ways, not every way. If something must not happen, do not
+  give the agent the means: keep production credentials out of its reach.
+- A [hook](hooks.md) can check calls in ways that rules cannot. It can approve a call instead of you,
+  but it cannot overrule a `deny` or `ask` rule.
+- `find -L` and `grep -R` follow links that lead out of the project.
+- On Windows, a path on another computer (`\\server\share`) counts as outside, and nothing contacts
+  that computer before you approve.
+- Git older than 2.38 does not know one of the switches that keep it from using a repository that
+  hides in another one.

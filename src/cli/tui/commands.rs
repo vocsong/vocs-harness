@@ -65,7 +65,7 @@ pub const BUILT_IN: &[Command] = &[
     command("skills", &[], "", "show the skills"),
     command("agents", &[], "", "show the types of subagents"),
     command("init", &[], "", "let the agent write an AGENTS.md for this project"),
-    command("trust", &[], "", "trust this project's hooks, servers, extensions and rules"),
+    command("trust", &[], "", "trust this project: its hooks, servers, extensions and rules"),
     command("reload", &[], "", "read instructions, skills, commands and extensions again"),
     command("quit", &["exit"], "", "quit"),
 ];

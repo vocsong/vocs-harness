@@ -7,6 +7,7 @@ use std::{path::Path, time::Duration};
 
 use super::resources::{Instructions, Resources, Skill};
 use crate::{
+    docs,
     proc::{self, Rest, Shell},
     util::{ellipsize, plural},
 };
@@ -25,6 +26,8 @@ pub struct Facts<'a> {
     /// Whether to list the agent types and skills.
     pub agents: bool,
     pub skills: bool,
+    /// Where the manual of the harness is, if the model should know.
+    pub manual: Option<std::path::PathBuf>,
     /// What git would do here that the user has not agreed to.
     pub git_risk: Option<String>,
     /// What MCP servers and extensions have to say.
@@ -82,6 +85,13 @@ async fn environment(facts: &Facts<'_>) -> String {
     lines.push(format!("System: {os} ({})", std::env::consts::ARCH));
     lines.push(format!("Shell: {shell}"));
     lines.push(format!("Date: {}", jiff::ZonedDateTime::now().date()));
+    if let Some(dir) = &facts.manual {
+        lines.push(format!(
+            "Manual of vh, the program that runs you: {} ({}). Read the page that fits if the user asks about vh, or wants to set it up or extend it: settings, permissions, hooks, skills, MCP servers, extensions.",
+            dir.display(),
+            docs::names().join(", ")
+        ));
+    }
     format!("<environment>\n{}\n</environment>", lines.join("\n"))
 }
 
@@ -170,6 +180,7 @@ mod tests {
             resources: &resources,
             agents: false,
             skills: true,
+            manual: Some("manual".into()),
             git_risk: None,
             more: vec!["<extra/>".into()],
         };
@@ -178,6 +189,7 @@ mod tests {
         assert!(text.contains("Git: not a repository"), "{text}");
         assert!(text.contains("AGENTS.md\">\nBe nice.\n</instructions>"));
         assert!(text.contains("- one: about one") && !text.contains("two"));
+        assert!(text.contains("runs you: manual (acp.md, customizing.md, "), "{text}");
         assert!(!text.contains("<agent_types>") && text.ends_with("<extra/>"));
     }
 

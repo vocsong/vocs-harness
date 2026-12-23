@@ -192,7 +192,7 @@ pub fn trust(revoke: bool, all: bool, dir: Option<PathBuf>) -> anyhow::Result<u8
         format!("No longer trusted: {}", dir.display())
     } else {
         format!(
-            "Trusted: {}\nIts hooks, MCP servers, extensions and allow rules now take effect.",
+            "Trusted: {}\nIts hooks, MCP servers, extensions, allow rules and git programs now take effect.",
             dir.display()
         )
     });

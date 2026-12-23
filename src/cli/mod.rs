@@ -9,7 +9,7 @@ mod mcp;
 mod print;
 mod rpc;
 mod setup;
-mod tui;
+pub(crate) mod tui;
 
 use std::{
     io::{IsTerminal, Write},
@@ -30,7 +30,7 @@ use crate::{permissions::Mode, types::Effort};
     after_help = "Examples:\n  vh                                   start in this folder\n  vh \"fix the failing test\"            start with a prompt\n  vh -c                                go on with the last session\n  vh -p \"what does main.rs do?\"        print the answer and exit\n  git diff | vh -p \"review this\"       read more input from a pipe\n  vh -m sonnet:high @notes.md \"do it\"  choose a model and attach a file",
     args_conflicts_with_subcommands = true
 )]
-struct Cli {
+pub(crate) struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
     #[command(flatten)]
@@ -126,7 +126,7 @@ struct RunArgs {
     /// Open another folder as well
     #[arg(long, value_name = "DIR", help_heading = "Permissions")]
     add_dir: Vec<PathBuf>,
-    /// Use this project's hooks, MCP servers, extensions and allow rules, just this once
+    /// Trust this project, just this once: its hooks, MCP servers, extensions, allow rules and git programs
     #[arg(long, help_heading = "Permissions")]
     trust: bool,
 
@@ -185,7 +185,7 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Trust this folder's hooks, MCP servers, extensions and allow rules
+    /// Trust a folder: its hooks, MCP servers, extensions, allow rules and git programs
     Trust {
         /// Take the trust back
         #[arg(long)]

@@ -105,7 +105,7 @@ impl Stdio {
         let mut command = proc::program(program);
         command
             .args(&config.args)
-            .env("CLAUDE_PROJECT_DIR", cwd)
+            .env("CLAUDE_PROJECT_DIR", crate::paths::project_root(cwd))
             .envs(&config.env)
             .current_dir(cwd);
         Process::spawn(command, CANCELLED, None, |_| handler)

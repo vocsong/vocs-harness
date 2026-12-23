@@ -42,9 +42,12 @@ native binary called `vh`.
     only the live area at the bottom is redrawn.
 15. **Machine interfaces.** `-p` (text, json, stream-json), `rpc` (JSONL, shaped like pi's) and `acp`
     (Agent Client Protocol, for Vocs Code, Zed and others).
-16. **A harmless command is one that is understood.** The check follows `cd` through a line, knows
+16. **The manual is in the program.** Its pages are written to `~/.vocs-harness/docs`, and the agent knows
+    where they are, so it can answer questions about itself and set itself up. Tests compare the pages
+    with the code: every setting, command, key, option and event has to be described.
+17. **A harmless command is one that is understood.** The check follows `cd` through a line, knows
     what the shell makes of words, and asks when it cannot tell which file or program is meant.
-17. **Git settings need trust, too.** A repository can name programs that run on `git status`. The
+18. **Git settings need trust, too.** A repository can name programs that run on `git status`. The
     harness reads those settings without git, and neither it nor a harmless command runs git there
     until the user agrees. Instruction files of such a project cannot include files from outside.
 
@@ -112,7 +115,7 @@ native binary called `vh`.
 - [x] S7
 - [x] S8
 - [x] S9
-- [ ] S10
+- [x] S10
 
 ## Out of scope
 

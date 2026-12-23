@@ -4,6 +4,7 @@ pub mod agent;
 pub mod checkpoints;
 pub mod cli;
 pub mod config;
+pub mod docs;
 pub mod extensions;
 pub mod git;
 pub mod hooks;

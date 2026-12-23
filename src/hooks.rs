@@ -218,11 +218,14 @@ pub struct Hooks {
     config: BTreeMap<String, Vec<HookConfig>>,
     shell: Shell,
     cwd: PathBuf,
+    /// The project's settings are there, so its scripts are as well.
+    root: PathBuf,
 }
 
 impl Hooks {
     pub fn new(config: BTreeMap<String, Vec<HookConfig>>, shell: Shell, cwd: PathBuf) -> Self {
-        Self { config, shell, cwd }
+        let root = paths::project_root(&cwd);
+        Self { config, shell, cwd, root }
     }
 
     pub fn has(&self, event: Event) -> bool {
@@ -261,7 +264,8 @@ impl Hooks {
         let input: Arc<str> = Value::Object(payload).to_string().into();
         let work = |hook: &HookCommand| {
             let (hook, input) = (hook.clone(), input.clone());
-            answer(self.shell.clone(), self.cwd.clone(), event, hook, input)
+            let place = (self.cwd.clone(), self.root.clone());
+            answer(self.shell.clone(), place, event, hook, input)
         };
         for hook in hooks.iter().filter(|hook| hook.in_background()) {
             let (work, later) = (work(hook), later.clone());
@@ -327,12 +331,12 @@ fn matches(matcher: Option<&str>, names: &[&str]) -> Result<bool, String> {
 /// Runs one hook and reads its answer.
 async fn answer(
     shell: Shell,
-    cwd: PathBuf,
+    (cwd, root): (PathBuf, PathBuf),
     event: Event,
     hook: HookCommand,
     input: Arc<str>,
 ) -> Outcome {
-    let result = run(shell, &cwd, event, &hook, &input).await;
+    let result = run(shell, &cwd, &root, event, &hook, &input).await;
     let problem = match result.and_then(|result| read(event, &hook, &result)) {
         Ok(outcome) => return outcome,
         Err(problem) => format!("The {event:?} hook `{}` failed: {problem}", hook.name()),
@@ -351,6 +355,7 @@ async fn answer(
 async fn run(
     shell: Shell,
     cwd: &Path,
+    root: &Path,
     event: Event,
     hook: &HookCommand,
     input: &str,
@@ -358,7 +363,7 @@ async fn run(
     if !hook.is_command() {
         return Err(format!("hooks of the type \"{}\" do not run here", hook.kind));
     }
-    let dir = cwd.to_string_lossy();
+    let dir = root.to_string_lossy();
     let fill =
         |text: &str| text.replace("${CLAUDE_PROJECT_DIR}", &dir).replace("${VH_PROJECT_DIR}", &dir);
     let mut command = match &hook.args {
@@ -874,8 +879,8 @@ mod tests {
             ..HookCommand::default()
         };
         let outcome = run(hooks("PreToolUse", "", vec![hook]), Event::PreToolUse, "bash").await;
-        let dir = std::env::temp_dir().to_string_lossy().into_owned();
-        assert_eq!(outcome.block.unwrap(), format!("a b $HOME '\"|{dir}"));
+        let root = paths::project_root(&std::env::temp_dir());
+        assert_eq!(outcome.block.unwrap(), format!("a b $HOME '\"|{}", root.display()));
     }
 
     #[tokio::test]

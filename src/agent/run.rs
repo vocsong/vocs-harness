@@ -12,6 +12,7 @@ use super::{
     prompt::{self, Facts},
 };
 use crate::{
+    docs,
     hooks::Event,
     permissions::Mode,
     provider::{Delta, ErrorKind, ProviderError, Request, StreamEvent, stream_with_retries},
@@ -279,13 +280,15 @@ impl Inner {
             mcp.settle(MCP_WAIT).await;
             more.extend(mcp.describe());
         }
+        let can_look = has("read") || has("bash");
         let facts = Facts {
             cwd: &self.cwd,
             extra_dirs: &self.extra_dirs,
             shell: &self.shared.shell,
             resources: &resources,
             agents: has("agent"),
-            skills: has("read") || has("bash"),
+            skills: can_look,
+            manual: (self.kind.is_none() && can_look).then(|| docs::folder(&self.shared.home)),
             git_risk: self.engine.git_risks(&self.cwd).into_iter().next(),
             more,
         };
