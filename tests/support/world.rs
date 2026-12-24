@@ -9,7 +9,6 @@ use std::{
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
-use tempfile::TempDir;
 use tokio::sync::mpsc::UnboundedReceiver;
 use vocs_harness::{
     agent::{
@@ -23,7 +22,7 @@ use vocs_harness::{
     types::Message,
 };
 
-use super::{MockApi, PATIENCE, Reply, call};
+use super::{Folder, MockApi, PATIENCE, Reply, call};
 
 /// Someone at the keyboard who has made up their mind in advance.
 #[derive(Default)]
@@ -69,8 +68,8 @@ impl Frontend for Person {
 
 pub struct World {
     pub api: MockApi,
-    pub home: TempDir,
-    pub work: TempDir,
+    pub home: Folder,
+    pub work: Folder,
     pub settings: Value,
 }
 
@@ -83,12 +82,7 @@ impl World {
         let mut settings = api.settings();
         // The tests must not depend on what the user of this machine has set up.
         settings["compat"] = json!({"claude": false});
-        Self {
-            api,
-            home: tempfile::tempdir().unwrap(),
-            work: tempfile::tempdir().unwrap(),
-            settings,
-        }
+        Self { api, home: Folder::new(), work: Folder::new(), settings }
     }
 
     pub fn set(mut self, key: &str, value: Value) -> Self {

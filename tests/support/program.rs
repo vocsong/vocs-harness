@@ -7,11 +7,10 @@ use std::{
 };
 
 use serde_json::Value;
-use tempfile::TempDir;
 use tokio::{io::AsyncWriteExt, process::Command};
 use vocs_harness::paths::Home;
 
-use super::{MockApi, Reply};
+use super::{Folder, MockApi, Reply};
 
 /// The names of the variables that hold keys of the person who runs the tests. No test may use them.
 pub fn credentials() -> impl Iterator<Item = String> {
@@ -23,15 +22,14 @@ pub fn credentials() -> impl Iterator<Item = String> {
 pub struct World {
     pub api: MockApi,
     /// The user's home folder. Ours is inside it.
-    pub user: TempDir,
-    pub work: TempDir,
+    pub user: Folder,
+    pub work: Folder,
 }
 
 impl World {
     pub async fn new(replies: impl IntoIterator<Item = Reply>) -> Self {
         let api = MockApi::scripted(replies).await;
-        let world =
-            Self { api, user: tempfile::tempdir().unwrap(), work: tempfile::tempdir().unwrap() };
+        let world = Self { api, user: Folder::new(), work: Folder::new() };
         std::fs::create_dir_all(world.home().0).unwrap();
         std::fs::write(world.home().join("settings.json"), world.api.settings().to_string())
             .unwrap();
