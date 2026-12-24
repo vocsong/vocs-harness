@@ -78,7 +78,8 @@ async fn a_rewind_also_undoes_what_a_hook_formatted() {
         Reply::text("done"),
     ])
     .await;
-    let format = json!({"type": "command", "command": "sed -i 's/  */ /g' a.txt"});
+    let format =
+        json!({"type": "command", "command": "sed 's/  */ /g' a.txt > b.txt && cat b.txt > a.txt"});
     let hooks = json!({"PostToolUse": [{"matcher": "Edit|Write", "hooks": [format]}]});
     let world = world.set("hooks", hooks);
     world.write("a.txt", "x = 0");
@@ -288,6 +289,10 @@ async fn a_compaction_that_nobody_waits_for_stops() {
     });
     until(&mut events, |event| matches!(event, AgentEvent::RunStart)).await;
     agent.send("in between", When::Later);
+    // Or the next prompt would get the reply that never ends.
+    while world.api.calls().len() < 2 {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
     work.abort();
     let end = until(&mut events, |event| matches!(event, AgentEvent::RunEnd { .. })).await;
     let AgentEvent::RunEnd { outcome, unsent } = end else { unreachable!() };

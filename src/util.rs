@@ -48,13 +48,14 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         Some(parent) => std::fs::create_dir_all(parent).and_then(|()| std::fs::File::create(&temp)),
         None => std::fs::File::create(&temp),
     };
-    // A cleanup, also that of another `vh`, can remove the folder as long as it is empty. While
-    // Windows does that, it lets nobody in, and macOS says that something is invalid.
+    // A cleanup, also that of another `vh`, can remove the folder as long as it is empty. Then it
+    // is there one moment and gone the next. While Windows does that, it lets nobody in, and macOS
+    // says that something is invalid.
     let create = || {
         use std::io::ErrorKind::{AlreadyExists, InvalidInput, NotFound, PermissionDenied};
         let is_passing = |error: &std::io::Error| {
-            error.kind() == NotFound
-                || (cfg!(windows) && matches!(error.kind(), PermissionDenied | AlreadyExists))
+            matches!(error.kind(), NotFound | AlreadyExists)
+                || (cfg!(windows) && error.kind() == PermissionDenied)
                 || (cfg!(target_os = "macos") && error.kind() == InvalidInput)
         };
         let mut tries = 0;
