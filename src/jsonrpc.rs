@@ -363,8 +363,12 @@ impl Peer {
                     None => Poll::Pending,
                 });
                 let result = result.await;
-                if lock(&peer.state).served.remove(&key).is_some() {
-                    peer.respond(&id, result);
+                {
+                    // In one step: once nothing is listed any more, the connection may end.
+                    let mut state = lock(&peer.state);
+                    if state.served.remove(&key).is_some() {
+                        peer.respond(&id, result);
+                    }
                 }
                 let _ = sent.send(());
             }
@@ -531,6 +535,10 @@ mod tests {
                     tokio::task::yield_now().await;
                     Ok(json!("news"))
                 }
+                "long" => {
+                    tokio::task::yield_now().await;
+                    Ok(json!("x".repeat(1 << 20)))
+                }
                 "later" => {
                     tokio::time::sleep(Duration::from_millis(30)).await;
                     Ok(json!("later"))
@@ -549,7 +557,7 @@ mod tests {
         }
 
         fn finishes(&self, method: &str) -> bool {
-            method == "later"
+            matches!(method, "later" | "long")
         }
 
         fn unreadable(&self, line: &str) {
@@ -630,8 +638,20 @@ mod tests {
     }
 
     /// A script can write all of its requests and close the input at once.
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn requests_are_finished_after_the_end_of_the_input() {
+        // An answer must not get lost between the end of the work and the end of the connection. It
+        // takes longer to put together if it is long.
+        for round in 0..30 {
+            let (mut ours, theirs) = tokio::io::duplex(1 << 20);
+            let long = "{\"id\":1,\"method\":\"long\"}\n";
+            let _server =
+                Peer::start(long.as_bytes(), theirs, CANCEL, |_| Arc::new(Echo::default()));
+            let mut output = String::new();
+            let reading = ours.read_to_string(&mut output);
+            tokio::time::timeout(Duration::from_secs(60), reading).await.unwrap().unwrap();
+            assert!(output.ends_with("x\"}\n"), "round {round}: {} bytes", output.len());
+        }
         let echo = Arc::new(Echo::default());
         let input = "{\"id\":1,\"method\":\"later\"}\n{\"id\":2,\"method\":\"forever\"}\n";
         let (mut ours, theirs) = tokio::io::duplex(1024);

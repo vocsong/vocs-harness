@@ -361,6 +361,8 @@ mod tests {
         found.extend(burst.end());
         let show = |input: Input| match input {
             Input::Paste(text) => format!("paste {text:?}"),
+            // It has another name on macOS.
+            Input::Key(key) if key.code == KeyCode::Enter => "Enter".to_owned(),
             Input::Key(key) => format!("{}", key.code),
             other => format!("{other:?}"),
         };

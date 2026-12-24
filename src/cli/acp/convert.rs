@@ -123,7 +123,12 @@ pub fn prompt(blocks: &[Value], cwd: &Path) -> Result<UserInput, String> {
 /// `@src/main.rs#L10-20` for a file, and the address for anything else.
 fn mention(uri: &str, cwd: &Path) -> String {
     match paths::from_uri(uri) {
-        Some(path) => {
+        Some(mut path) => {
+            // An editor can know the folder by another name: through a link, or a short one.
+            if !path.starts_with(cwd) && !paths::is_foreign(&path, cwd) {
+                let real = paths::real_path(&path);
+                path = if real.starts_with(cwd) { real } else { path };
+            }
             let part = uri.split_once('#').map(|(_, part)| format!("#{part}"));
             format!("@{}{}", paths::display(&path, cwd), part.unwrap_or_default())
         }
