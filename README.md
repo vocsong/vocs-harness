@@ -98,6 +98,9 @@ cargo clippy --all-targets
 cargo run --example mock_api    # a stand-in for the Claude API, to try vh without a key
 ```
 
+[`scripts/acp-sdk.mjs`](scripts/acp-sdk.mjs) drives `vh acp` with the official ACP SDK. Its first lines
+say how to run it.
+
 How it is built, and why, is in the [specification](docs/specs/2026-12-23-vocs-harness.md).
 
 ## License

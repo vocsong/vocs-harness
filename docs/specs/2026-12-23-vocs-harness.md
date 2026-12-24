@@ -120,8 +120,8 @@ native binary called `vh`.
 - **A scripted provider** in-process for loop logic that does not depend on the wire.
 - **Temp folders and real processes** for tools, hooks, MCP, extensions and checkpoints.
 - **A virtual terminal** for the renderer, and a pseudo-terminal running the real binary for A23.
-- **A client written for the tests** for A22, in `tests/acp.rs`. The published ACP SDK is run against
-  the release build by hand, because a test would have to download it first.
+- **A client written for the tests** for A22, in `tests/acp.rs`. The published ACP SDK is run by hand
+  with `scripts/acp-sdk.mjs`, because a test would have to download it first.
 
 ## Slices
 
